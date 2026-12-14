@@ -1,0 +1,137 @@
+# Vanguard Proxy Design
+
+Vanguard Proxy is an internal gateway for Midwess services. It takes Kong's service-to-route model and targets lower request latency and memory use for internal workloads. [Hero](https://github.com/midwess/hero/tree/1eef4706c54a89eba46c0340dfda01b79bfe639b) is a reference for existing use cases. Services integrate through Vanguard's own Rust client library. The gateway design below is planned; the [SEC workspace crate](libs/sec/Cargo.toml) has already been imported from Cosin.
+
+## Runtime and Listeners
+
+| Port | Listener | Responsibility |
+| --- | --- | --- |
+| `8001` | Actix Web, private admin listener | HTTP/JSON registration, lookup, and removal |
+| `8000` | Hyper proxy listener | HTTP and native gRPC forwarding, including cleartext HTTP/2 and gRPC trailers |
+
+Both listeners and their request tasks run on one Tokio current-thread runtime. Drive the Actix service from that runtime and use a local executor for Hyper. Use SEC's owner-thread model for shared resources and typed handlers. Its local pool defaults to one worker; the gateway does not need a separate pool for either listener. Scheduler operations return `sec::Result`; handlers that return a domain value or error can use `ReturnValue` and `Returned<T>`.
+
+Bound connections, pending admin writes, and request-head reads. Inspect the URL and relevant headers for routing and middleware. Never collect, retain, or spill an entire proxied body. Stream request and response bodies with backpressure and reuse upstream connections. A slow client or upstream must yield without blocking other requests. The admin API uses JSON; proxy request and response bodies retain their application format.
+
+The imported [connection crate](libs/connection/src/lib.rs) replays a bounded prefix already read during raw socket inspection, then reads directly from the underlying socket. Incidental body bytes in that prefix are passed through without inspection. Use an HTTP codec for request boundaries, keep-alive, and multiplexed HTTP/2 streams; the raw connection wrapper is not a body parser. The same crate contains Cosin's temporary-file pool behind the `file-pool` feature on Unix. The proxy stream never uses it for request or response bodies.
+
+## Memory Budget
+
+- **Idle:** Aim for 5 MB and stay at or below 8 MB RSS with both listeners ready, a representative routing snapshot loaded, and the minimum required idle connections. Lower is better.
+- **Peak:** Stay at or below 50 MB RSS through normal traffic and bursts. Bound connections, concurrent HTTP/2 streams, queued work, and buffered bytes. Apply backpressure or reject excess work before allocating beyond those limits. Keep sufficient headroom for the runtime and allocator.
+- **After a burst:** Release burst-only state as requests and streams finish. Trim idle buffers and connections as load falls, without waiting for a long idle timeout or requiring a restart. Once the burst workload has drained, return to at most 8 MB by the first one-second post-drain sample.
+- **Measurement:** Measure the Vanguard release process, including its runtime, allocator, routing state, and PostgreSQL and middleware client pools. Exclude the separate PostgreSQL and middleware processes. Use process RSS and the OS-reported peak RSS where available. Dropping Rust allocations does not prove RSS fell; verify reclamation on the deployment target.
+
+## Service Registration and Storage
+
+- Provide a standalone Vanguard Rust SDK for service and middleware registration. The SDK owns the HTTP/JSON admin protocol and structured route types; callers do not need Hero or hand-written admin requests.
+- `PUT /services/{name}` idempotently registers or replaces a service and its complete route set in one transaction. `GET /services/{name}` reads the registered definition. `DELETE /services/{name}` removes it and its associated configuration. Service registration and middleware binding can be reconciled independently so repeating service registration does not detach middleware.
+- A service definition includes its upstream targets, routes, and enabled built-in plugin names. A route can match supported predicates such as host, path, method, headers, and source CIDR. A host predicate is optional; requests still follow the transport's header and authority rules.
+- Use PostgreSQL with SeaORM entities and migrations. Persist services, routes, regional upstream targets, and region rules. Use foreign keys for ownership and cascading deletes where records belong to a service. Keep enabled plugin names on the service row, for example as `TEXT[]`.
+
+## Regional Routing
+
+1. Resolve the client IP from the socket peer. Read a forwarded client IP only from a configured trusted proxy using its expected forwarding format. Route configuration decides whether to use the IP for matching or regional selection.
+2. Match the route. A host-independent route can use path, method, or source CIDR and can be reached through the gateway's IP address. Use explicit IPv4 and IPv6 CIDR-to-region rules for internal traffic. Two clients calling the same host and path can select different regions.
+3. Select a healthy upstream in the chosen region. Start with round-robin within each region. If the client IP has no mapping or the selected region has no healthy targets, apply the configured fallback order. Select once per HTTP request or gRPC stream; an established stream stays on the chosen upstream.
+
+## Built-In Plugins and Config Reloads
+
+- Register the complete set of built-in plugin handlers in SEC at startup. Code defines each plugin's behavior and execution order. Services select optional plugins by name; an empty list adds no optional plugins, and an unknown name rejects the registration. There is no plugin table or plugin CRUD API.
+- At startup, load and validate the database configuration, then compile it into one routing snapshot exposed as a SEC `World` resource. Store routes, regional rules, per-service plugin selections, and middleware bindings in the snapshot. SEC `World` stores one resource per Rust type, so individual rows are not inserted as separate resources.
+- Serialize admin mutations on the owner thread. Compile the candidate configuration before committing it, then publish the new snapshot after commit and before replying. A rejected or rolled-back update leaves the previous snapshot active. Once a write commits, publish it even if the admin caller has disconnected.
+- Proxy requests use the current snapshot without querying Postgres or rebuilding the SEC schedule. Keep live upstream health and round-robin counters separate so an unrelated config update does not reset them.
+
+### Kong Reference for Plugin Implementation
+
+Before implementing or changing a built-in plugin, review the closest [Kong plugin implementation](https://github.com/Kong/kong/tree/master/kong/plugins), its schema, documentation, and [tests](https://github.com/Kong/kong/tree/master/spec/03-plugins) at a recorded release or commit. Trace where it runs, how it interacts with other plugins, and which defaults and failure paths affect callers. For example, CORS work should check preflight short-circuiting and response-header behavior, including when the upstream returns an error.
+
+Turn applicable Kong cases into Vanguard tests and compare outcomes against the referenced Kong release where practical. Record intentional differences and gaps, including when no direct Kong counterpart exists. This requirement applies only to built-in plugin behavior. Plugins must still follow Vanguard's streaming and memory constraints; the gateway runtime and the SDK's middleware callback protocol keep their own design.
+
+## Service Middleware
+
+Use Axum's actual middleware API in the SDK: `middleware::from_fn` and `from_fn_with_state`, `Request`, `Next`, and `IntoResponse`. Support `State` for application dependencies and `Extension<GatewayContext>` for verified gateway metadata. Compose layers locally with Tower's `ServiceBuilder`, in its normal request order, and register the whole chain as one binding. The SDK mounts the callback on a private Axum router and registers its reachable address for the named service. Callers can mount it on an existing private Axum listener without writing callback routes or admin requests.
+
+```rust
+use axum::{
+    extract::{Request, State},
+    http::header::SET_COOKIE,
+    middleware::{self, Next},
+    response::{IntoResponse, Response},
+};
+use tower::ServiceBuilder;
+
+async fn authorize(State(auth): State<AuthState>, mut request: Request, next: Next) -> Response {
+    let session = match auth.check(request.headers()).await {
+        Ok(session) => session,
+        Err(rejection) => return rejection.into_response(),
+    };
+    session.apply_upstream_headers(request.headers_mut());
+
+    let mut response = next.run(request).await;
+    for cookie in session.replacement_cookies {
+        response.headers_mut().append(SET_COOKIE, cookie);
+    }
+    response
+}
+
+client
+    .middleware(
+        "Orders",
+        ServiceBuilder::new()
+            .layer(middleware::from_fn_with_state(auth, authorize))
+            .layer(middleware::from_fn(audit_request)),
+    )
+    .await?;
+```
+
+`next.run(request)` runs the next local layer. The final SDK service returns a placeholder response with a private approval marker in its extensions. Layers can decorate this response with headers. It does not call the real upstream, so middleware cannot inspect its response status or body. Returning a response without the marker short-circuits forwarding, even if that response is `2xx`. A layer that calls `next.run` can still short-circuit by returning a new response instead of the approval response.
+
+The middleware service owns its functions, state, layer configuration, and execution order. Vanguard stores only the association from the target service to its middleware service's callback and the settings needed to reach it. It never receives or persists function references, function names, or individual layer definitions. For `Orders`, Vanguard makes one authenticated callback; the SDK runs the full chain and returns one decision. Registration permissions are scoped to the named service. A service requiring middleware fails closed if its callback is missing, unreachable, or times out.
+
+1. Match the request to a service. Pass all requests covered by its middleware binding to the callback before forwarding upstream. Send the request method, authority, path and query, relevant end-to-end headers and credentials, and gateway-derived context such as client IP and matched service. Trust client-supplied values only as request inputs; gateway-derived context is separate.
+2. The SDK translates the local outcome into an approval with permitted request header edits and response headers, or a short-circuit response. A callback failure is distinct from either outcome. Vanguard reserves control of routing, authority, and transport framing. Forwarded identity headers are stripped from the incoming request before being set from a trusted callback result.
+3. On approval, Vanguard selects the regional target and forwards the request once. It also applies approved response headers before starting the response body. The callback receives request metadata only. Vanguard does not collect or send the body to middleware, so approval works the same way for regular HTTP requests, native gRPC, and large uploads.
+
+Start with one callback binding per target service. Changes to the chain stay in the middleware service and need no Vanguard config update if the callback stays the same. Keep built-in plugins registered in SEC at startup and the middleware dispatch step generic. A binding change updates the compiled snapshot without rebuilding the SEC schedule. Use pooled callback connections and measure the round trip for services that enable middleware.
+
+### Authentication Middleware
+
+JWT validation and browser session renewal are applications of the middleware API. A shared auth service can register the same handler for multiple services. The handler owns credential formats, validates credentials for the matched service, and handles issuance, refresh, and revocation itself or through its identity provider. Vanguard uses the middleware's decision and does not depend on JWT libraries, signing keys, or another service's database.
+
+- Follow Cosin's bearer precedence and cookie renewal behavior (`../cosin/api/src/http/authentication.rs`, `../cosin/api/src/http/cookie.rs`). Invalid bearer credentials do not trigger cookie fallback. The auth handler can renew a missing or confirmed-expired browser access cookie when a valid refresh credential is available and the session authority approves. The handler is responsible for origin checks, CSRF protection, and session matching.
+- On approval, the handler can remove consumed bearer or session-cookie credentials from the upstream request, attach verified identity, and return replacement `Set-Cookie` headers. Keep unrelated cookies. Services trust that identity only on authenticated connections from Vanguard and retain their own business authorization. Login exceptions, if needed, are explicit.
+
+## Logging and Request Timing
+
+Add logging as each gateway path is implemented. Use [`midwess-hero` with only its `logger` feature](https://github.com/midwess/hero/blob/1eef4706c54a89eba46c0340dfda01b79bfe639b/docs/features/logger.md) to initialize the gateway's structured logfmt output and honor `RUST_LOG`. The SDK can use the `log` facade without installing a process logger. Hero is the logging dependency; service registration still uses the Vanguard SDK.
+
+Follow the useful parts of [Kong's access logs](https://developer.konghq.com/plugins/file-log/#log-format-definitions): one completion event per request, request IDs, route and service identity, the selected upstream, and separate latency measurements for the gateway and upstream. Keep the fields compact:
+
+- **Correlation and outcome:** Emit `request.complete` with a gateway-owned request ID, protocol, method, route, service, selected region and upstream when known, HTTP status, and final gRPC status when available. Return the request ID to the client and propagate it to middleware and upstreams. Distinguish an upstream response from a gateway response, middleware rejection, timeout, or disconnect. A dropped stream still records a terminal outcome.
+- **Gateway timing:** Measure `gateway_us` from the point the proxy receives the parsed request head to the start of the first upstream attempt. Include route matching, middleware, and region selection; record `middleware_us` separately when invoked. For locally answered requests, stop at local response readiness and omit upstream timings.
+- **Upstream and stream timing:** Measure `upstream_ttfb_us` from the start of the final upstream attempt to receipt of upstream response headers; it can include connection setup and request upload, so it is not backend compute time. Record `response_stream_us` from response-header readiness to the last chunk or trailers handed off to the downstream transport, or termination. Record `total_us` from request-head receipt to that same terminal point. Use a monotonic clock; omit phases that did not occur.
+- **Operational events:** Log startup and listener bindings, migration outcomes, admin updates and snapshot revisions, upstream health changes and regional fallback, and middleware failures. Use stable error categories. Log retry details only where retries are supported. Keep detailed events filterable by target.
+
+Use an allowlist of log fields. Prefer route names or patterns over raw URLs, and omit query values, bodies, cookies, bearer tokens, and arbitrary header dumps. Count bytes or inspect gRPC status only through normal streaming; do not collect a body or log per chunk. Keep log records and repeated-error aggregation bounded. Use the process log sink by default and leave Hero's synchronous file tee disabled in production. Test for output backpressure on the single event loop; if an off-thread logger is needed, use a bounded queue and count dropped records. Evaluate memory and latency with production logging enabled.
+
+## Verification
+
+- Confirm both listeners run handlers on the same thread and a slow gRPC stream does not block admin updates or other proxy traffic. Verify tonic receives upstream gRPC status trailers.
+- Send the same host and path from two source CIDRs and verify selection of different regional pools. Cover an unmapped client IP, a region without healthy targets, and a host-independent route accessed by IP.
+- Verify repeat registration, rollback, restart from persisted configuration, and rejection of unknown plugins. Verify enabled plugins run in code-defined order and disabled plugins do not run.
+- For each built-in plugin, record the Kong reference and verify the selected edge cases through Vanguard's normal request path.
+- Verify SDK registration and rebinding, and that requests reach the upstream once after approval. Confirm rejection, callback failure, and missing middleware never reach the upstream. Cover native gRPC streaming, metadata-only callbacks, and approved request and response header edits.
+- Verify prefetched bytes arrive once and in order, including incidental body bytes, and that a slow client can send the rest after the upstream has already received the first chunk.
+- Verify ordinary Axum layers compose in SDK order, receive state and request context, and can short-circuit with an `IntoResponse` value. Verify that two local layers use one callback and that neither registration nor persisted config contains function or layer metadata. Check that only the SDK's approval response can trigger forwarding.
+- Verify auth middleware for bearer rejection, expired or absent browser access cookies, and successful refresh. Confirm replacement cookies reach the caller and consumed credentials do not reach the upstream.
+- Verify that a known delay in middleware or an upstream appears in the corresponding timing field, and that gRPC completion uses the final status rather than just the HTTP status. Verify one completion event for normal, rejected, timed-out, and disconnected requests, with credentials absent from the output. Exercise log-sink backpressure without unbounded buffering.
+- Measure cold idle, peak, and post-burst RSS under repeated HTTP and gRPC bursts, including slow peers and overload. Pass only if ready idle is at most 8 MB, peak is at most 50 MB, and the first one-second sample after each drain is at most 8 MB.
+- Compare release builds with Kong on the same host under equivalent HTTP and gRPC traffic. Measure throughput, p50/p99 latency, and steady-state and peak memory before claiming a gain.
+
+## Open Decisions
+
+- Route precedence when predicates overlap and region selection when CIDR rules overlap.
+- Health-check policy and the response when every configured fallback is unavailable.
+- The callback wire format and how Vanguard authenticates callback endpoints and upstream connections.
+- Which auth service to register first, whether existing Cosin cookies need to work unchanged, and whether the initial release needs gRPC-Web.

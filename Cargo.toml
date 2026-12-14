@@ -1,0 +1,12 @@
+[package]
+name = "vanguard-proxy"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[workspace]
+members = ["libs/connection", "libs/sec", "libs/sec/stream-events"]
+resolver = "3"
+
+[dependencies]
+vanguard-connection = { path = "libs/connection" }

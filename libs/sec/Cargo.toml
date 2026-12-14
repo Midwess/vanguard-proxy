@@ -1,0 +1,57 @@
+[package]
+name = "sec"
+version = "0.1.0"
+edition = "2024"
+license-file = "LICENSE"
+publish = false
+
+[features]
+parallel-pools = ["dep:async-executor", "dep:async-task", "dep:rayon"]
+
+[dependencies]
+async-channel = { version = "2.5", default-features = false }
+async-executor = { version = "1", optional = true }
+async-task = { version = "4", optional = true }
+bumpalo = { version = "3", features = ["boxed"] }
+futures-buffered = "0.2.14"
+futures-channel = "0.3"
+futures-lite = "2"
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
+tokio = { version = "1", default-features = false, features = ["net", "rt", "time"] }
+pin-project-lite = "0.2"
+rayon = { version = "1", optional = true }
+reusable-box-future = "0.2"
+scoped-tls = "1"
+sec-stream-events = { path = "stream-events" }
+smallvec = { version = "1", features = ["union"] }
+thiserror = { version = "2", default-features = false }
+
+[lints.clippy]
+borrowed_box = "allow"
+
+[dev-dependencies]
+tokio = { version = "1", default-features = false, features = ["io-util"] }
+
+[[bench]]
+name = "local_admission"
+harness = false
+
+[[bench]]
+name = "orchestrator"
+harness = false
+
+[[bench]]
+name = "handler_polling"
+harness = false
+
+[[bench]]
+name = "orchestrator_polling"
+harness = false
+
+[[bench]]
+name = "pool_lifecycle"
+harness = false
+
+[[bench]]
+name = "connection_storm"
+harness = false

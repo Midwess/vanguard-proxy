@@ -1,0 +1,6 @@
+Compallm Router connection module and temporary-file pool
+Copyright 2026 The Compallm Contributors
+
+The connection module, its tests, and the temporary-file pool were imported
+from the Compallm repository (the local Cosin checkout), revision 1e18af9c,
+and modified for Vanguard Proxy. See LICENSE for the Elastic License 2.0 text.

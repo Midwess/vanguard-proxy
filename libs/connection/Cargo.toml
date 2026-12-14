@@ -1,0 +1,21 @@
+[package]
+name = "vanguard-connection"
+version = "0.1.0"
+edition = "2024"
+license-file = "LICENSE"
+publish = false
+
+[features]
+file-pool = ["dep:crossbeam-queue", "dep:tempfile", "tokio/rt"]
+
+[dependencies]
+http = "1"
+socket2 = "0.6"
+tokio = { version = "1", default-features = false, features = ["io-util", "net"] }
+
+[target.'cfg(unix)'.dependencies]
+crossbeam-queue = { version = "0.3", optional = true }
+tempfile = { version = "3", optional = true }
+
+[dev-dependencies]
+tokio = { version = "1", default-features = false, features = ["macros", "rt", "time"] }

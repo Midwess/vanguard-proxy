@@ -1,0 +1,5 @@
+Vanguard Proxy's original code is licensed under the MIT License. See LICENSE.
+
+The imported components in libs/sec and libs/connection retain the Elastic
+License 2.0. See each component's LICENSE and NOTICE for its terms and
+attribution.

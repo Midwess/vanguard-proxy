@@ -1,0 +1,6 @@
+Compallm SEC
+Copyright 2026 The Compallm Contributors
+
+SEC was imported from the Compallm repository (the local Cosin checkout),
+revision 1e18af9c. The typed return API follows Osant SEC at revision 254a492.
+The import was modified for Vanguard Proxy. See LICENSE for Elastic License 2.0.
