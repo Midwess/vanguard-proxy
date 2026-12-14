@@ -5,7 +5,13 @@ edition = "2024"
 license = "MIT"
 
 [workspace]
-members = ["libs/connection", "libs/sec", "libs/sec/stream-events"]
+members = [
+    "libs/config",
+    "libs/connection",
+    "libs/postgres",
+    "libs/sec",
+    "libs/sec/stream-events",
+]
 resolver = "3"
 
 [dependencies]

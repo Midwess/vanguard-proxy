@@ -2,8 +2,11 @@
 <module type="EMPTY_MODULE" version="4">
   <component name="NewModuleRootManager">
     <content url="file://$MODULE_DIR$">
+      <sourceFolder url="file://$MODULE_DIR$/libs/config/src" isTestSource="false" />
       <sourceFolder url="file://$MODULE_DIR$/libs/connection/src" isTestSource="false" />
       <sourceFolder url="file://$MODULE_DIR$/libs/connection/tests" isTestSource="true" />
+      <sourceFolder url="file://$MODULE_DIR$/libs/postgres/src" isTestSource="false" />
+      <sourceFolder url="file://$MODULE_DIR$/libs/postgres/tests" isTestSource="true" />
       <sourceFolder url="file://$MODULE_DIR$/libs/sec/benches" isTestSource="true" />
       <sourceFolder url="file://$MODULE_DIR$/libs/sec/src" isTestSource="false" />
       <sourceFolder url="file://$MODULE_DIR$/libs/sec/stream-events/src" isTestSource="false" />

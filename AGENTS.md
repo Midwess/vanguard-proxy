@@ -75,6 +75,10 @@ flows:
       - https://matklad.github.io/2021/09/04/fast-rust-builds.html
 
 conventions:
+  database:
+    must:
+      - Use SeaORM or SeaQuery builders for all database queries and migrations. Never write raw SQL or use raw SQL execution or expression helpers.
+      - Use application-generated ULIDs for surrogate IDs and the matching type for their foreign keys. Natural keys can stay as-is.
   architecture:
     must:
       - Keep service and route configuration separate from request matching and upstream forwarding. Introduce abstractions when they take ownership of real behavior.

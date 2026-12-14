@@ -1,0 +1,14 @@
+[package]
+name = "vanguard-postgres"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[dependencies]
+sea-orm = { version = "2.0", default-features = false, features = ["macros", "runtime-tokio-rustls", "sqlx-postgres", "with-ipnetwork", "with-json"] }
+sea-orm-migration = { version = "2.0", default-features = false, features = ["runtime-tokio-rustls", "sqlx-postgres"] }
+thiserror = "2"
+tokio = { version = "1", default-features = false, features = ["macros", "rt"] }
+ulid = "3"
+url = "2"
+vanguard-config = { path = "../config" }
