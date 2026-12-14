@@ -1,0 +1,26 @@
+[package]
+name = "vanguard-admin"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[lib]
+path = "server.rs"
+
+[dependencies]
+actix-http = { version = "3.23", default-features = false }
+actix-service = "2"
+actix-web = { version = "4.23", default-features = false }
+base64 = "0.22"
+log = { version = "0.4", features = ["kv"] }
+sea-orm = { version = "2.0", default-features = false }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+tokio = { version = "1", default-features = false, features = ["net"] }
+tokio-util = { version = "0.7", default-features = false, features = ["rt"] }
+ulid = "3"
+url = "2"
+vanguard-config = { path = "../libs/config" }
+vanguard-connection = { path = "../libs/connection", features = ["listener"] }
+vanguard-postgres = { path = "../libs/postgres" }

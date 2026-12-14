@@ -1,12 +1,16 @@
 use sea_orm_migration::prelude::*;
 
 mod m20261214_000001_create_gateway_config;
+mod m20261215_000001_add_config_revision;
 
 /// The ordered Vanguard PostgreSQL migrations.
 pub struct Migrator;
 
 impl MigratorTrait for Migrator {
     fn migrations() -> Vec<Box<dyn MigrationTrait>> {
-        vec![Box::new(m20261214_000001_create_gateway_config::Migration)]
+        vec![
+            Box::new(m20261214_000001_create_gateway_config::Migration),
+            Box::new(m20261215_000001_add_config_revision::Migration),
+        ]
     }
 }

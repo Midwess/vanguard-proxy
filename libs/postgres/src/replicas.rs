@@ -73,30 +73,49 @@ pub async fn register(
     service_id: &str,
     registration: ReplicaRegistration<'_>,
 ) -> Result<(), DbErr> {
+    save(db, service_id, registration, false).await
+}
+
+/// Inserts a replica and its memberships, rejecting an existing replica ID.
+pub async fn create(
+    db: &impl TransactionTrait,
+    service_id: &str,
+    registration: ReplicaRegistration<'_>,
+) -> Result<(), DbErr> {
+    save(db, service_id, registration, true).await
+}
+
+async fn save(
+    db: &impl TransactionTrait,
+    service_id: &str,
+    registration: ReplicaRegistration<'_>,
+    create: bool,
+) -> Result<(), DbErr> {
     let id = registration.id.to_string();
     let (ip, url) = match registration.address.0 {
         Address::DetectedIp(ip) => (Some(ip.into()), None),
         Address::Url(url) => (None, Some(url.into())),
     };
     let tx = db.begin().await?;
-    replicas::Entity::insert(replicas::ActiveModel {
+    let mut insert = replicas::Entity::insert(replicas::ActiveModel {
         service_id: Set(service_id.to_owned()),
         id: Set(id.clone()),
         ip: Set(ip),
         url: Set(url),
         weight: Set(registration.weight),
-    })
-    .on_conflict(
-        OnConflict::columns([replicas::Column::ServiceId, replicas::Column::Id])
-            .update_columns([
-                replicas::Column::Ip,
-                replicas::Column::Url,
-                replicas::Column::Weight,
-            ])
-            .to_owned(),
-    )
-    .exec_without_returning(&tx)
-    .await?;
+    });
+    if !create {
+        insert = insert.on_conflict(
+            OnConflict::columns([replicas::Column::ServiceId, replicas::Column::Id])
+                .update_columns([
+                    replicas::Column::Ip,
+                    replicas::Column::Url,
+                    replicas::Column::Weight,
+                ])
+                .to_owned(),
+        );
+    }
+    insert.exec_without_returning(&tx).await?;
 
     replica_group_memberships::Entity::delete_many()
         .filter(replica_group_memberships::Column::ServiceId.eq(service_id))

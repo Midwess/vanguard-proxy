@@ -2,6 +2,9 @@
 
 use std::env::{self, VarError};
 
+mod proxy;
+pub use proxy::ProxyConfig;
+
 /// PostgreSQL connection settings. The default matches the local Compose service.
 pub struct DatabaseConfig {
     url: String,

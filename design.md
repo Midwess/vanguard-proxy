@@ -12,6 +12,8 @@ Vanguard Proxy is an internal gateway for Midwess services. It takes Kong's serv
 
 All listeners and their request tasks run on one Tokio current-thread runtime. Drive the Actix service from that runtime and use a local executor for Hyper. Use SEC's owner-thread model for shared resources and typed handlers. Its local pool defaults to one worker; the gateway does not need separate pools for its listeners. Scheduler operations return `sec::Result`; handlers that return a domain value or error can use `ReturnValue` and `Returned<T>`.
 
+Start the [gateway application](proxy/server.rs) with `cargo run` from the workspace root. Its entry point starts Hyper and invokes the separate [Actix Web admin crate](admin/server.rs) on the same runtime. The cleartext listeners bind to `127.0.0.1` by default. Override them with `VANGUARD_PROXY_ADDR` and `VANGUARD_ADMIN_ADDR`. Enable admin on one instance and set `VANGUARD_ADMIN_ENABLED=false` on proxy-only replicas. `GET /healthz` checks admin liveness without querying Postgres. The proxy listener returns `404` until route loading and forwarding are wired in.
+
 Bound connections, pending admin writes, and request-head reads. Inspect the URL and relevant headers for routing and middleware. Never collect, retain, or spill an entire proxied body. Stream request and response bodies with backpressure and reuse upstream connections. A slow client or upstream must yield without blocking other requests. The admin API uses JSON; proxy request and response bodies retain their application format.
 
 The imported [connection crate](libs/connection/src/lib.rs) replays a bounded prefix already read during raw socket inspection, then reads directly from the underlying socket. Incidental body bytes in that prefix are passed through without inspection. Use an HTTP codec for request boundaries, keep-alive, and multiplexed HTTP/2 streams; the raw connection wrapper is not a body parser. The same crate contains Cosin's temporary-file pool behind the `file-pool` feature on Unix. The proxy stream never uses it for request or response bodies.
@@ -43,9 +45,22 @@ The imported [connection crate](libs/connection/src/lib.rs) replays a bounded pr
 
 By default, detect the replica IP from the registration connection using the trusted proxy policy. Connect to that IP but use the service's shared URL for protocol, port, HTTP authority, and TLS server name. A replica that needs its own URL must submit `{"detect_ip": false, "url": "https://replica.internal:8443/"}` along with its group memberships. Supplying a URL without opting out, or opting out without a URL, is invalid. The database stores exactly one address form and an address change must start fresh health state for the new endpoint.
 
+### Admin API
+
+The admin JSON API follows [Kong's collection and entity conventions](https://developer.konghq.com/admin-api/). `GET` collections accept `size` and an opaque `offset`, and return `{ "data": [...], "offset": ..., "next": ... }`. Collections accept `POST` for creation (`201`). Entity paths accept `GET`, partial `PATCH`, and idempotent `DELETE` (`204`). Named entities can be read, patched, or deleted by name or ID. Use names for `PUT` upserts, except replicas, which use their stable replica ULID. Errors contain a `message` field.
+
+| Collections | Entity key |
+| --- | --- |
+| `/services` and `/caller-groups` | Name or ULID |
+| `/services/{service}/routes` | Route name or ULID |
+| `/services/{service}/routes/{route}/replica-groups` | Group name or ULID |
+| `/services/{service}/replicas` | Replica ULID |
+
+`/services/{service}/middleware` is a singleton with `GET`, `PUT`, `PATCH`, and `DELETE`. Define caller-group membership with the caller group's `networks` array, and replica membership with the replica's `group_ids` array. Service `PUT` requires the complete `routes` array; omitting `replica_groups` in a retained route preserves its groups, while an explicit empty array deletes them. Replica registration currently takes the socket peer address directly; forwarded-header trust configuration is future work.
+
 ### Local PostgreSQL
 
-Run `docker compose up -d --wait postgres`, then `cargo run -p vanguard-postgres --bin migrate -- up`. The local Compose service and Rust configuration default to `postgres://admin:shh@127.0.0.1:5432/vanguard_proxy`. To use another host port, set `POSTGRES_PORT` when starting Compose and set `DATABASE_URL` to the matching URL before running migrations.
+Run `mocker compose up -d --wait postgres`, then `cargo run -p vanguard-postgres --bin migrate -- up`. The local Compose service and Rust configuration default to `postgres://admin:shh@127.0.0.1:5432/vanguard_proxy`. To use another host port, set `POSTGRES_PORT` when starting Mocker and set `DATABASE_URL` to the matching URL before running migrations.
 
 Migration sources live in `libs/postgres/migrations/`. After applying schema changes locally, regenerate the entities with SeaORM CLI 2.0.4:
 
@@ -68,7 +83,8 @@ The [Kong Upstream reference](https://developer.konghq.com/gateway/entities/upst
 
 - Register the complete set of built-in plugin handlers in SEC at startup. Code defines each plugin's behavior and execution order. Services select optional plugins by name; an empty list adds no optional plugins, and an unknown name rejects the registration. There is no plugin table or plugin CRUD API.
 - At startup, load and validate the database configuration, then compile it into one routing snapshot exposed as a SEC `World` resource. Store routes, caller CIDR groups, replica groups and addresses, per-service plugin selections, and middleware bindings in the snapshot. SEC `World` stores one resource per Rust type, so individual rows are not inserted as separate resources.
-- Serialize admin mutations on the owner thread. Compile the candidate configuration before committing it, then publish the new snapshot after commit and before replying. A rejected or rolled-back update leaves the previous snapshot active. Once a write commits, publish it even if the admin caller has disconnected.
+- Run a single admin writer. Use PostgreSQL transactions for overlapping requests and lock the service row for writes to its child records. Admin advances the shared revision and emits a PostgreSQL `NOTIFY` on `vanguard_config` in the same transaction. A rolled-back write emits no notification and leaves the revision unchanged. `GET /config/revision` returns the current revision.
+- Proxy-only instances use a read-only database role. Subscribe with `LISTEN` before reading the initial revision, then read and compile each snapshot in one read-only repeatable-read transaction. Notifications trigger reloads; check the stored revision after reconnect and periodically to catch missed notices. Publish only newer, valid snapshots on the owner thread. Proxy snapshot loading is still to be wired into the listener.
 - Proxy requests use the current snapshot without querying Postgres or rebuilding the SEC schedule. Keep live upstream health and round-robin counters separate so an unrelated config update does not reset them.
 
 ### Kong Reference for Plugin Implementation

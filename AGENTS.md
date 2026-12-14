@@ -79,6 +79,7 @@ conventions:
     must:
       - Use SeaORM or SeaQuery builders for all database queries and migrations. Never write raw SQL or use raw SQL execution or expression helpers.
       - Use application-generated ULIDs for surrogate IDs and the matching type for their foreign keys. Natural keys can stay as-is.
+      - Coordinate writes across gateway instances in PostgreSQL. Use record locks when a read-modify-write needs them, and advance the shared configuration revision in the same transaction as the change.
   architecture:
     must:
       - Keep service and route configuration separate from request matching and upstream forwarding. Introduce abstractions when they take ownership of real behavior.
@@ -130,9 +131,11 @@ conventions:
       - https://github.com/rust-lang/hashbrown
   concurrency:
     must:
-      - Prefer single-owner state or a short lock. Introduce lock-free coordination only after measuring contention and specifying ownership, progress, and reclamation.
+      - Use single-owner state on the local event loop and PostgreSQL transactions for shared persistent state. Do not use an application-level Mutex to coordinate work.
+      - Reuse buffers and borrow values when practical. Keep allocation and retention bounded, especially on the proxy path.
+      - Introduce lock-free coordination only after measuring contention and specifying ownership, progress, and reclamation.
       - Use Relaxed for independent counters. For publication, document the release operation and the acquire that observes it before reading the published data.
-      - Keep blocking work off shared async executor threads. Bound queued bytes and release synchronous lock guards before awaiting.
+      - Keep blocking work off shared async executor threads. Bound queued bytes.
       - Batch cross-thread handoffs when profiling shows wakeup overhead. Check fairness and cancellation latency under load.
       - Borrow a slice for synchronous consumption. Use Bytes slices for shared owned payloads when copying dominates. Copy a small long-lived slice if it pins a large backing allocation.
       - Share immutable routing configuration where ownership permits. Keep mutable connection and stream state scoped to its owner.

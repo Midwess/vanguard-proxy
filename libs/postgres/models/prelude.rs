@@ -2,6 +2,7 @@
 
 pub use super::caller_group_networks::Entity as CallerGroupNetworks;
 pub use super::caller_groups::Entity as CallerGroups;
+pub use super::gateway_revision::Entity as GatewayRevision;
 pub use super::middleware_bindings::Entity as MiddlewareBindings;
 pub use super::replica_group_memberships::Entity as ReplicaGroupMemberships;
 pub use super::replica_groups::Entity as ReplicaGroups;

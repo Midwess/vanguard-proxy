@@ -1,18 +1,12 @@
-[package]
-name = "vanguard-proxy"
-version = "0.1.0"
-edition = "2024"
-license = "MIT"
-
 [workspace]
 members = [
+    "admin",
     "libs/config",
     "libs/connection",
     "libs/postgres",
     "libs/sec",
     "libs/sec/stream-events",
+    "proxy",
 ]
+default-members = ["proxy"]
 resolver = "3"
-
-[dependencies]
-vanguard-connection = { path = "libs/connection" }
