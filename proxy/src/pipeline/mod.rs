@@ -20,9 +20,10 @@ pub use phase::Phase;
 use crate::{
     body::{Completion, OpenExchange, RequestBody, ResponseBody},
     routing::Router,
+    tunnel::UpstreamUpgrade,
     upstream::{
         forward::{self, ForwardError},
-        headers::remove_hop_by_hop,
+        headers::{is_websocket_upgrade, remove_hop_by_hop, set_websocket_upgrade},
         health::Health,
         pool::Pool,
         tls::UpstreamTls,
@@ -148,7 +149,11 @@ impl RequestPipeline {
                 && let Ok(mut head) = exchange.write::<RequestHead>()
             {
                 // From here on the head describes the upstream request.
+                let websocket = is_websocket_upgrade(head.parts.version, head.headers());
                 remove_hop_by_hop(head.headers_mut());
+                if websocket {
+                    set_websocket_upgrade(head.headers_mut());
+                }
             }
             if let Err(error) = self.schedule.dispatch(&phase, exchange, world).await {
                 ::log::error!(event = "proxy.pipeline_failed", phase:? = phase, error:% = error; "request pipeline failed");
@@ -163,11 +168,13 @@ impl RequestPipeline {
                 break;
             }
         }
+        let mut upgrade = None;
         let (answer, (head, body)) = match reply {
             Some(reply) => (Answer::Gateway, local(reply)),
             None => match self.forward(exchange, body).await {
                 Ok(response) => {
-                    let (parts, body) = response.into_parts();
+                    let (mut parts, body) = response.into_parts();
+                    upgrade = parts.extensions.remove::<UpstreamUpgrade>();
                     let head = ResponseHead {
                         status: parts.status,
                         headers: parts.headers,
@@ -201,6 +208,10 @@ impl RequestPipeline {
         let mut response = Response::new(Completion::new(body, open));
         *response.status_mut() = status;
         *response.headers_mut() = headers;
+        if let Some(upgrade) = upgrade {
+            // The client connection joins it to the client's side once the 101 is sent.
+            response.extensions_mut().insert(upgrade);
+        }
         response
     }
 
@@ -384,9 +395,10 @@ fn local(reply: LocalReply) -> (ResponseHead, ResponseBody) {
 fn answer_for(error: &ForwardError) -> Answer {
     match error {
         ForwardError::Timeout => Answer::Timeout,
-        ForwardError::Connect(_) | ForwardError::Upstream(_) | ForwardError::InvalidTarget => {
-            Answer::UpstreamFailed
-        }
+        ForwardError::Connect(_)
+        | ForwardError::Upstream(_)
+        | ForwardError::UnexpectedUpgrade
+        | ForwardError::InvalidTarget => Answer::UpstreamFailed,
     }
 }
 
@@ -397,7 +409,7 @@ fn forward_error(error: ForwardError, route_id: &str) -> LocalReply {
             StatusCode::GATEWAY_TIMEOUT,
             "The upstream server is timing out",
         ),
-        ForwardError::Connect(_) | ForwardError::Upstream(_) => (
+        ForwardError::Connect(_) | ForwardError::Upstream(_) | ForwardError::UnexpectedUpgrade => (
             StatusCode::BAD_GATEWAY,
             "An invalid response was received from the upstream server",
         ),

@@ -256,14 +256,16 @@ pub async fn connect(
 /// The HTTP handshake on an established stream.
 async fn handshake<S>(protocol: Protocol, stream: S) -> io::Result<Sender>
 where
-    S: AsyncRead + AsyncWrite + Unpin + 'static,
+    // `Send` because an upgraded connection is boxed as `Send`.
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     let io = TokioIo::new(stream);
     match protocol {
         Protocol::Http1 => {
             let (sender, connection) = http1::handshake(io).await.map_err(io::Error::other)?;
             tokio::task::spawn_local(async move {
-                if let Err(error) = connection.await {
+                // After a `101`, the connection is handed to the response's upgrade.
+                if let Err(error) = connection.with_upgrades().await {
                     log::debug!(event = "upstream.connection_failed", error:% = error; "upstream connection ended with an error");
                 }
             });

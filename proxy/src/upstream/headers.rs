@@ -1,10 +1,10 @@
 //! Header rules every forwarded message follows, whatever plugins are enabled.
 
 use hyper::{
-    HeaderMap,
+    HeaderMap, Version,
     header::{
-        CONNECTION, HeaderName, PROXY_AUTHENTICATE, PROXY_AUTHORIZATION, TE, TRANSFER_ENCODING,
-        UPGRADE,
+        CONNECTION, COOKIE, HeaderName, HeaderValue, PROXY_AUTHENTICATE, PROXY_AUTHORIZATION, TE,
+        TRANSFER_ENCODING, UPGRADE,
     },
 };
 
@@ -46,6 +46,43 @@ pub fn remove_hop_by_hop(headers: &mut HeaderMap) {
         .all(|value| value.as_bytes().eq_ignore_ascii_case(b"trailers"));
     if !trailers_only {
         headers.remove(TE);
+    }
+}
+
+/// Whether an HTTP/1.1 message asks to switch to WebSockets. Like Kong, Vanguard passes
+/// on only the `websocket` upgrade; any other `Upgrade` is dropped with the hop-by-hop
+/// headers.
+pub fn is_websocket_upgrade(version: Version, headers: &HeaderMap) -> bool {
+    version == Version::HTTP_11
+        && headers
+            .get(UPGRADE)
+            .is_some_and(|value| value.as_bytes().eq_ignore_ascii_case(b"websocket"))
+}
+
+/// Asks the next hop to switch to WebSockets, after `remove_hop_by_hop` removed the
+/// previous hop's fields.
+pub fn set_websocket_upgrade(headers: &mut HeaderMap) {
+    headers.insert(CONNECTION, HeaderValue::from_static("upgrade"));
+    headers.insert(UPGRADE, HeaderValue::from_static("websocket"));
+}
+
+/// Joins `cookie` fields an HTTP/2 client sent separately into the one field an HTTP/1.1
+/// message carries, with "; " between them (RFC 9113 §8.2.3).
+pub fn join_cookies(headers: &mut HeaderMap) {
+    let mut values = headers.get_all(COOKIE).iter();
+    if values.next().is_none() || values.next().is_none() {
+        return;
+    }
+    let mut joined = Vec::new();
+    for value in headers.get_all(COOKIE) {
+        if !joined.is_empty() {
+            joined.extend_from_slice(b"; ");
+        }
+        joined.extend_from_slice(value.as_bytes());
+    }
+    // Joining valid field values with "; " keeps the value valid.
+    if let Ok(joined) = HeaderValue::from_bytes(&joined) {
+        headers.insert(COOKIE, joined);
     }
 }
 
@@ -125,5 +162,20 @@ mod tests {
         let before = map.clone();
         remove_hop_by_hop(&mut map);
         assert_eq!(map, before);
+    }
+
+    #[test]
+    fn cookie_fields_join_for_http1() {
+        let mut split = headers(&[("cookie", "a=1"), ("cookie", "b=2"), ("cookie", "c=3")]);
+        join_cookies(&mut split);
+        let values: Vec<_> = split.get_all(COOKIE).iter().collect();
+        assert_eq!(values, ["a=1; b=2; c=3"]);
+
+        let mut single = headers(&[("cookie", "a=1; b=2")]);
+        join_cookies(&mut single);
+        assert_eq!(
+            single.get_all(COOKIE).iter().collect::<Vec<_>>(),
+            ["a=1; b=2"]
+        );
     }
 }
