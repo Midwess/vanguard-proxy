@@ -1,5 +1,6 @@
 //! Supervises thread-local Hyper workers, one router refresher, and the admin service.
 
+mod body;
 mod http;
 mod pipeline;
 mod plugins;

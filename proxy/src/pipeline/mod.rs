@@ -5,6 +5,7 @@
 
 mod balance;
 pub(crate) mod exchange;
+mod log;
 mod phase;
 mod route;
 #[cfg(test)]
@@ -12,15 +13,21 @@ mod tests;
 
 pub use phase::Phase;
 
-use crate::{routing::Router, upstream::headers::remove_hop_by_hop};
-use exchange::{LocalReply, LocalResponse, MatchedRoute, RequestHead, ResponseHead};
+use crate::{body::Completion, routing::Router, upstream::headers::remove_hop_by_hop};
+use exchange::{
+    LocalReply, LocalResponse, MatchedRoute, Outcome, RequestHead, RequestTimings, ResponseHead,
+    Termination,
+};
+use futures_util::FutureExt;
 use http_body_util::Full;
-use hyper::{Request, Response, StatusCode, body::Bytes};
+use hyper::{Method, Request, Response, StatusCode, body::Bytes};
 use sec::{Components, Orchestrator};
-use std::{mem, net::IpAddr};
+use std::{mem, net::IpAddr, rc::Rc, time::Instant};
 
 /// Phases that run before a response exists, in order, until one answers locally.
 const REQUEST_PHASES: [Phase; 3] = [Phase::Route, Phase::Access, Phase::Balance];
+
+pub type ResponseBody = Completion<Full<Bytes>>;
 
 pub struct RequestPipeline {
     schedule: Orchestrator,
@@ -33,6 +40,7 @@ impl RequestPipeline {
         let schedule = Orchestrator::new(sec::orchestrator! {
             on Phase::Route { async route::select; }
             on Phase::Balance { async balance::select; }
+            on Phase::Log { async log::complete; }
         })?;
         Ok(Self::with_schedule(router, schedule))
     }
@@ -41,14 +49,22 @@ impl RequestPipeline {
         Self { schedule, router }
     }
 
-    pub async fn handle<B>(&self, request: Request<B>, peer: IpAddr) -> Response<Full<Bytes>> {
+    pub async fn handle<B>(
+        self: &Rc<Self>,
+        request: Request<B>,
+        peer: IpAddr,
+    ) -> Response<ResponseBody> {
+        let received = Instant::now();
         let (parts, _body) = request.into_parts();
+        let head_only = parts.method == Method::HEAD;
         let mut exchange = Components::default();
         exchange.insert_bundle((
             RequestHead { parts, peer },
             MatchedRoute::default(),
             LocalResponse::default(),
             ResponseHead::default(),
+            RequestTimings { received },
+            Termination::default(),
         ));
         let world = self.router.world();
 
@@ -61,7 +77,7 @@ impl RequestPipeline {
                 remove_hop_by_hop(head.headers_mut());
             }
             if let Err(error) = self.schedule.dispatch(&phase, &mut exchange, world).await {
-                log::error!(event = "proxy.pipeline_failed", phase:? = phase, error:% = error; "request pipeline failed");
+                ::log::error!(event = "proxy.pipeline_failed", phase:? = phase, error:% = error; "request pipeline failed");
                 reply = Some(unexpected_error());
                 break;
             }
@@ -78,44 +94,78 @@ impl RequestPipeline {
             headers,
             body,
         } = reply.unwrap_or_else(|| {
-            log::error!(event = "proxy.pipeline_failed", error = "no phase produced a response"; "request pipeline failed");
+            ::log::error!(event = "proxy.pipeline_failed", error = "no phase produced a response"; "request pipeline failed");
             unexpected_error()
         });
+        ::log::debug!(event = "proxy.local_response", status = status.as_u16(); "answered locally");
 
-        let matched = exchange
-            .read::<MatchedRoute>()
-            .is_ok_and(|route| route.get().is_some());
-        let head = if matched {
-            self.respond(&mut exchange, ResponseHead { status, headers })
-                .await
-        } else {
-            ResponseHead { status, headers }
-        };
-        log::debug!(event = "proxy.local_response", status = head.status.as_u16(); "answered locally");
-
-        let mut response = Response::new(Full::new(body));
-        *response.status_mut() = head.status;
-        *response.headers_mut() = head.headers;
+        let (status, headers) = self
+            .respond(&mut exchange, ResponseHead { status, headers })
+            .await;
+        let mut response = Response::new(Completion::new(
+            Full::new(body),
+            Rc::clone(self),
+            exchange,
+            head_only,
+        ));
+        *response.status_mut() = status;
+        *response.headers_mut() = headers;
         response
     }
 
-    /// Lets `Response` handlers edit the head of a response for a matched route.
-    async fn respond(&self, exchange: &mut Components, head: ResponseHead) -> ResponseHead {
-        match exchange.write::<ResponseHead>() {
-            Ok(mut slot) => *slot = head,
-            Err(_) => return head,
+    /// Stores the response head in the exchange, lets `Response` handlers edit it for a
+    /// matched route, and hands the headers back. The status stays for the `Log` phase.
+    async fn respond(
+        &self,
+        exchange: &mut Components,
+        head: ResponseHead,
+    ) -> (StatusCode, hyper::HeaderMap) {
+        let fallback = match exchange.write::<ResponseHead>() {
+            Ok(mut slot) => {
+                *slot = head;
+                None
+            }
+            Err(_) => Some(head),
+        };
+        if let Some(head) = fallback {
+            return (head.status, head.headers);
         }
-        if let Err(error) = self
-            .schedule
-            .dispatch(&Phase::Response, exchange, self.router.world())
-            .await
+        let matched = exchange
+            .read::<MatchedRoute>()
+            .is_ok_and(|route| route.get().is_some());
+        if matched
+            && let Err(error) = self
+                .schedule
+                .dispatch(&Phase::Response, exchange, self.router.world())
+                .await
         {
-            log::error!(event = "proxy.pipeline_failed", phase = "Response", error:% = error; "response phase failed");
+            ::log::error!(event = "proxy.pipeline_failed", phase = "Response", error:% = error; "response phase failed");
         }
-        exchange
-            .write::<ResponseHead>()
-            .map(|mut slot| mem::take(&mut *slot))
-            .unwrap_or_default()
+        match exchange.write::<ResponseHead>() {
+            Ok(mut slot) => (slot.status, mem::take(&mut slot.headers)),
+            Err(_) => (StatusCode::INTERNAL_SERVER_ERROR, hyper::HeaderMap::new()),
+        }
+    }
+
+    /// Records how the exchange ended and runs the `Log` phase exactly once.
+    pub(crate) fn complete(&self, mut exchange: Components, outcome: Outcome) {
+        if let Ok(mut termination) = exchange.write::<Termination>() {
+            termination.set(outcome);
+        }
+        // Called from `Drop`, so the dispatch is polled once; `Log` handlers never await.
+        match self
+            .schedule
+            .dispatch(&Phase::Log, &mut exchange, self.router.world())
+            .now_or_never()
+        {
+            Some(Ok(())) => {}
+            Some(Err(error)) => {
+                ::log::error!(event = "proxy.log_failed", error:% = error; "log phase failed");
+            }
+            None => {
+                ::log::error!(event = "proxy.log_failed", error = "a log handler awaited"; "log phase failed");
+            }
+        }
     }
 }
 

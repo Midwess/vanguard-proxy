@@ -2,13 +2,13 @@
 
 use super::{
     Phase, RequestPipeline,
-    exchange::{LocalResponse, RequestHead, ResponseHead},
+    exchange::{LocalResponse, Outcome, RequestHead, ResponseHead, Termination},
 };
 use crate::routing::{Router, Snapshot};
 use http_body_util::BodyExt;
 use hyper::{Request, StatusCode, header::HeaderValue};
 use sec::{Flow, Mut, Orchestrator, Read, orchestrator};
-use std::{io, net::IpAddr, sync::Arc};
+use std::{cell::RefCell, io, net::IpAddr, rc::Rc, sync::Arc};
 use vanguard_postgres::{
     models::{routes, services},
     routing::SnapshotRows,
@@ -35,7 +35,7 @@ async fn mark_response(mut response: Mut<'_, ResponseHead>) -> sec::Result<()> {
     Ok(())
 }
 
-fn pipeline() -> RequestPipeline {
+fn pipeline() -> Rc<RequestPipeline> {
     let snapshot = Snapshot::compile(SnapshotRows {
         revision: 1,
         services: vec![services::Model {
@@ -62,9 +62,30 @@ fn pipeline() -> RequestPipeline {
         on Phase::Access { async deny_on_header; }
         on Phase::Balance { async super::balance::select; }
         on Phase::Response { async mark_response; }
+        on Phase::Log { async record_completion; }
     })
     .unwrap();
-    RequestPipeline::with_schedule(Router::new(Arc::new(snapshot)), schedule)
+    Rc::new(RequestPipeline::with_schedule(
+        Router::new(Arc::new(snapshot)),
+        schedule,
+    ))
+}
+
+thread_local! {
+    /// Completion records from this test's thread; each `#[tokio::test]` has its own.
+    static COMPLETIONS: RefCell<Vec<(StatusCode, Outcome)>> = const { RefCell::new(Vec::new()) };
+}
+
+async fn record_completion(
+    response: Read<'_, ResponseHead>,
+    termination: Read<'_, Termination>,
+) -> sec::Result<()> {
+    COMPLETIONS.with_borrow_mut(|records| records.push((response.status, termination.outcome())));
+    Ok(())
+}
+
+fn completions() -> Vec<(StatusCode, Outcome)> {
+    COMPLETIONS.with_borrow(Clone::clone)
 }
 
 struct Answer {
@@ -73,7 +94,7 @@ struct Answer {
     body: String,
 }
 
-async fn send(pipeline: &RequestPipeline, path: &str, header: Option<&str>) -> Answer {
+async fn send(pipeline: &Rc<RequestPipeline>, path: &str, header: Option<&str>) -> Answer {
     let mut request = Request::builder().uri(path).header("host", "gateway");
     if let Some(header) = header {
         request = request.header(header, "1");
@@ -156,7 +177,10 @@ async fn hop_by_hop_headers_are_gone_before_balance() {
         on Phase::Balance { async reject_hop_by_hop; }
     })
     .unwrap();
-    let pipeline = RequestPipeline::with_schedule(base.router.clone(), schedule);
+    let pipeline = Rc::new(RequestPipeline::with_schedule(
+        base.router.clone(),
+        schedule,
+    ));
     let request = Request::builder()
         .uri("/orders")
         .header("host", "gateway")
@@ -171,4 +195,61 @@ async fn hop_by_hop_headers_are_gone_before_balance() {
         .handle(request, "192.0.2.10".parse().unwrap())
         .await;
     assert_eq!(response.status(), StatusCode::OK);
+}
+
+mod completion {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_fully_sent_response_records_one_finished_completion() {
+        let answer = send(&pipeline(), "/orders/1", None).await;
+        assert_eq!(answer.status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            completions(),
+            [(StatusCode::SERVICE_UNAVAILABLE, Outcome::Finished)]
+        );
+    }
+
+    #[tokio::test]
+    async fn unmatched_requests_are_recorded_too() {
+        send(&pipeline(), "/missing", None).await;
+        assert_eq!(completions(), [(StatusCode::NOT_FOUND, Outcome::Finished)]);
+    }
+
+    #[tokio::test]
+    async fn a_response_dropped_before_its_body_ends_records_client_gone() {
+        let pipeline = pipeline();
+        let request = Request::builder().uri("/orders/1").body(()).unwrap();
+        let response = pipeline
+            .handle(request, "192.0.2.10".parse().unwrap())
+            .await;
+        assert!(
+            completions().is_empty(),
+            "recorded before the response was sent"
+        );
+        drop(response);
+        assert_eq!(
+            completions(),
+            [(StatusCode::SERVICE_UNAVAILABLE, Outcome::ClientGone)]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_head_response_dropped_without_a_body_counts_as_finished() {
+        let pipeline = pipeline();
+        let request = Request::builder()
+            .method("HEAD")
+            .uri("/orders/1")
+            .body(())
+            .unwrap();
+        drop(
+            pipeline
+                .handle(request, "192.0.2.10".parse().unwrap())
+                .await,
+        );
+        assert_eq!(
+            completions(),
+            [(StatusCode::SERVICE_UNAVAILABLE, Outcome::Finished)]
+        );
+    }
 }

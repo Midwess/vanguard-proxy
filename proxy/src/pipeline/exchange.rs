@@ -7,7 +7,7 @@ use hyper::{
     header::{CONTENT_TYPE, HeaderValue},
     http::request,
 };
-use std::net::IpAddr;
+use std::{net::IpAddr, time::Instant};
 
 /// The client's request head, moved out of Hyper's request without copying headers.
 /// The body never enters the exchange; it stays with the forwarder.
@@ -104,5 +104,46 @@ impl Default for ResponseHead {
             status: StatusCode::OK,
             headers: HeaderMap::new(),
         }
+    }
+}
+
+/// When the gateway received the parsed request head; the start of every timing.
+pub struct RequestTimings {
+    pub received: Instant,
+}
+
+/// How the exchange ended, from the downstream side.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Outcome {
+    /// The whole response, including trailers, was handed to the client transport.
+    Finished,
+    /// The client went away before the response body ended.
+    ClientGone,
+    /// The response body failed while streaming.
+    UpstreamError,
+}
+
+impl Outcome {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Outcome::Finished => "finished",
+            Outcome::ClientGone => "client_gone",
+            Outcome::UpstreamError => "upstream_error",
+        }
+    }
+}
+
+/// Set once by the response body observer before the `Log` phase runs.
+#[derive(Default)]
+pub struct Termination(Option<Outcome>);
+
+impl Termination {
+    pub fn set(&mut self, outcome: Outcome) {
+        self.0 = Some(outcome);
+    }
+
+    /// The recorded outcome; `Log` handlers only run after it is set.
+    pub fn outcome(&self) -> Outcome {
+        self.0.unwrap_or(Outcome::Finished)
     }
 }
