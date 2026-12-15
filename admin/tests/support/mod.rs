@@ -2,7 +2,7 @@
 #![allow(dead_code)]
 
 use http_body_util::{BodyExt, Full};
-use hyper::{Method, Request, StatusCode, body::Bytes, client::conn::http1};
+use hyper::{HeaderMap, Method, Request, StatusCode, body::Bytes, client::conn::http1};
 use hyper_util::rt::TokioIo;
 use serde_json::{Value, json};
 use std::{env, error::Error, net::SocketAddr};
@@ -25,6 +25,18 @@ impl Admin {
         path: &str,
         body: Option<Value>,
     ) -> (StatusCode, Value) {
+        let (status, _, json) = self.request(method, path, &[], body).await;
+        (status, json)
+    }
+
+    /// Like `call`, with extra request headers and the response headers.
+    pub async fn request(
+        &self,
+        method: Method,
+        path: &str,
+        headers: &[(&str, &str)],
+        body: Option<Value>,
+    ) -> (StatusCode, HeaderMap, Value) {
         let stream = TcpStream::connect(self.addr)
             .await
             .expect("admin reachable");
@@ -36,6 +48,9 @@ impl Admin {
             .method(method)
             .uri(path)
             .header("host", "admin");
+        for (name, value) in headers {
+            request = request.header(*name, *value);
+        }
         let body = match body {
             Some(body) => {
                 request = request.header("content-type", "application/json");
@@ -48,6 +63,7 @@ impl Admin {
             .await
             .expect("response");
         let status = response.status();
+        let headers = response.headers().clone();
         let bytes = response
             .into_body()
             .collect()
@@ -59,7 +75,7 @@ impl Admin {
         } else {
             serde_json::from_slice(&bytes).expect("JSON body")
         };
-        (status, json)
+        (status, headers, json)
     }
 
     pub async fn revision(&self) -> i64 {
