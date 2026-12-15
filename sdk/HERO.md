@@ -85,3 +85,19 @@ admin
 ## Middleware
 
 Hero has no counterpart for Vanguard's service middleware. To protect a service with Axum middleware, register a binding with `AdminClient::put_middleware` and serve `vanguard_sdk::middleware::callback` at its `callback_url` on a private listener (see the `middleware` module documentation). Supply `signing_secret` when several instances of the middleware service share the callback URL. Otherwise keep the secret from the response that created the binding.
+
+## Reaching the Gateway
+
+Hero calls one Kong URL. On Railway, reach Vanguard through the proxy directory instead, so calls stay in the caller's region and skip stopped instances:
+
+```rust
+use vanguard_sdk::{DirectoryOptions, GatewayHttp, ProxyDirectory};
+
+// Region from RAILWAY_REPLICA_REGION; optional VANGUARD_REGION_ORDER and VANGUARD_PROXY_FALLBACK.
+let directory = ProxyDirectory::new("http://vanguard-admin.railway.internal:8001", DirectoryOptions::from_env())?;
+let gateway = GatewayHttp::new(directory.clone());
+let response = gateway.send(request).await?; // http::Request<Bytes>, path and Host kept
+```
+
+For gRPC, enable the `tonic` feature and replace `GrpcGatewayChannel` with `GatewayChannel::new(directory)`. Call `channel().await?` for each RPC, as Hero calls `connect()` today; that call also refreshes the instance list when it is due.
+

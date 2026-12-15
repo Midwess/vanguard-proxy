@@ -5,6 +5,8 @@ mod calendar;
 #[cfg(test)]
 mod conformance;
 #[cfg(test)]
+mod discovery_tests;
+#[cfg(test)]
 mod fixtures;
 mod http;
 mod logging;
