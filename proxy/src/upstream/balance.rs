@@ -13,11 +13,31 @@ use std::collections::{HashMap, HashSet};
 pub struct Balancer {
     /// The newest snapshot revision the state was pruned against.
     revision: Option<i64>,
-    routes: HashMap<Box<str>, TierCursors>,
+    routes: HashMap<Box<str>, RouteRotation>,
 }
 
-/// Current weights by tier priority, then replica ID.
-type TierCursors = HashMap<i32, HashMap<Box<str>, i64>>;
+#[derive(Default)]
+struct RouteRotation {
+    /// Current weights by tier priority, then replica ID.
+    tiers: HashMap<i32, HashMap<Box<str>, i64>>,
+    /// The priority of the tier the last pick came from.
+    serving: Option<i32>,
+}
+
+/// The chosen replica, and whether this pick moved the route to another tier.
+pub struct Pick {
+    pub replica: ReplicaIndex,
+    pub change: Option<TierChange>,
+}
+
+/// A change of the tier serving a route on this worker; reported once per change.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TierChange {
+    /// Requests went to a tier below the route's highest one.
+    Fallback { tier: i32, preferred: i32 },
+    /// Requests are back on the route's highest tier.
+    Recovered { tier: i32 },
+}
 
 impl Balancer {
     /// Chooses a replica from the highest tier with an eligible replica.
@@ -25,17 +45,19 @@ impl Balancer {
         &mut self,
         route: &SelectedRoute,
         mut eligible: impl FnMut(ReplicaIndex) -> bool,
-    ) -> Option<ReplicaIndex> {
+    ) -> Option<Pick> {
         if self.revision.is_none_or(|seen| seen < route.revision()) {
             self.prune(route.snapshot());
         }
         let route_id = route.matched().route_id;
         if !self.routes.contains_key(route_id) {
-            self.routes.insert(route_id.into(), HashMap::new());
+            self.routes
+                .insert(route_id.into(), RouteRotation::default());
         }
-        let tiers = self.routes.get_mut(route_id).expect("inserted above");
+        let rotation = self.routes.get_mut(route_id).expect("inserted above");
+        let preferred = route.tiers().first()?.priority();
         for tier in route.tiers() {
-            let currents = tiers.entry(tier.priority()).or_default();
+            let currents = rotation.tiers.entry(tier.priority()).or_default();
             let mut total = 0;
             let mut best: Option<(ReplicaIndex, i64)> = None;
             for &index in tier.replicas() {
@@ -57,7 +79,18 @@ impl Balancer {
                 *currents
                     .get_mut(&*route.replica(index).id)
                     .expect("tracked above") -= total;
-                return Some(index);
+                let tier = tier.priority();
+                let previous = rotation.serving.replace(tier);
+                let change = match previous {
+                    Some(previous) if previous == tier => None,
+                    _ if tier != preferred => Some(TierChange::Fallback { tier, preferred }),
+                    Some(_) => Some(TierChange::Recovered { tier }),
+                    None => None,
+                };
+                return Some(Pick {
+                    replica: index,
+                    change,
+                });
             }
         }
         None
@@ -67,12 +100,12 @@ impl Balancer {
     fn prune(&mut self, snapshot: &Snapshot) {
         self.revision = Some(snapshot.revision);
         let live: HashSet<(&str, i32, &str)> = snapshot.tier_members().collect();
-        self.routes.retain(|route, tiers| {
-            tiers.retain(|&priority, currents| {
+        self.routes.retain(|route, rotation| {
+            rotation.tiers.retain(|&priority, currents| {
                 currents.retain(|replica, _| live.contains(&(&**route, priority, &**replica)));
                 !currents.is_empty()
             });
-            !tiers.is_empty()
+            !rotation.tiers.is_empty()
         });
     }
 
@@ -80,7 +113,7 @@ impl Balancer {
     fn tracked_replicas(&self) -> usize {
         self.routes
             .values()
-            .flat_map(HashMap::values)
+            .flat_map(|rotation| rotation.tiers.values())
             .map(HashMap::len)
             .sum()
     }
@@ -159,7 +192,8 @@ mod tests {
                     .pick(route, |index: ReplicaIndex| {
                         eligible(&route.replica(index).id)
                     })
-                    .expect("an eligible replica");
+                    .expect("an eligible replica")
+                    .replica;
                 route.replica(index).id.to_string()
             })
             .collect()
@@ -215,7 +249,40 @@ mod tests {
                 .iter()
                 .all(|p| p == "primary")
         );
-        assert_eq!(balancer.pick(&route, |_| false), None);
+        assert!(balancer.pick(&route, |_| false).is_none());
+    }
+
+    #[test]
+    fn reports_each_tier_fallback_and_recovery_once() {
+        let snapshot = snapshot(1, &[("primary", 1, 10), ("backup", 1, 0)]);
+        let route = route(&snapshot);
+        let mut balancer = Balancer::default();
+        let mut changes = |eligible: fn(&str) -> bool| -> Vec<Option<TierChange>> {
+            (0..3)
+                .map(|_| {
+                    balancer
+                        .pick(&route, |index| eligible(&route.replica(index).id))
+                        .expect("an eligible replica")
+                        .change
+                })
+                .collect()
+        };
+        assert_eq!(changes(|_| true), [None, None, None]);
+        assert_eq!(
+            changes(|id| id != "primary"),
+            [
+                Some(TierChange::Fallback {
+                    tier: 0,
+                    preferred: 10
+                }),
+                None,
+                None
+            ]
+        );
+        assert_eq!(
+            changes(|_| true),
+            [Some(TierChange::Recovered { tier: 10 }), None, None]
+        );
     }
 
     #[test]

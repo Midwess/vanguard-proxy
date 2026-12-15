@@ -2,7 +2,7 @@ use super::exchange::{LocalResponse, MatchedRoute, UpstreamTarget};
 use crate::{
     routing::{Dial, Replica},
     upstream::{
-        balance::Balancer,
+        balance::{Balancer, TierChange},
         dns::{AddressBook, AddressCursors},
         health::Health,
     },
@@ -31,7 +31,15 @@ pub async fn select(
     let picked = balancer.borrow_mut().pick(route, |index| {
         reachable(route.replica(index), &book, untried)
     });
-    let chosen = picked.and_then(|index| {
+    if let Some(change) = picked.as_ref().and_then(|pick| pick.change) {
+        log_tier_change(
+            route.matched().service.name.as_str(),
+            route.matched().route,
+            change,
+        );
+    }
+    let chosen = picked.and_then(|pick| {
+        let index = pick.replica;
         cursors
             .borrow_mut()
             .next(route.replica(index), &book, untried)
@@ -45,6 +53,18 @@ pub async fn select(
     };
     target.set(index, address);
     Ok(Flow::Continue)
+}
+
+/// Logged once per change on each worker, not per request.
+fn log_tier_change(service: &str, route: &str, change: TierChange) {
+    match change {
+        TierChange::Fallback { tier, preferred } => {
+            log::warn!(event = "upstream.tier_fallback", service = service, route = route, tier = tier, preferred_tier = preferred; "requests fell back to a lower replica tier");
+        }
+        TierChange::Recovered { tier } => {
+            log::info!(event = "upstream.tier_recovered", service = service, route = route, tier = tier; "requests are back on the preferred replica tier");
+        }
+    }
 }
 
 /// Whether the replica has an address this request may still dial.

@@ -915,3 +915,20 @@ mod hero_shapes {
             .await;
     }
 }
+
+#[test]
+fn upstream_failures_have_stable_categories() {
+    use crate::upstream::forward::ForwardError;
+    use std::io::{Error, ErrorKind};
+    let connect = |kind| ForwardError::Connect(Error::from(kind)).category();
+    assert_eq!(connect(ErrorKind::ConnectionRefused), "connect_refused");
+    assert_eq!(connect(ErrorKind::ConnectionReset), "connect_failed");
+    assert_eq!(
+        connect(ErrorKind::AddrNotAvailable),
+        "local_ports_exhausted"
+    );
+    assert_eq!(connect(ErrorKind::HostUnreachable), "unreachable");
+    assert_eq!(connect(ErrorKind::NetworkUnreachable), "unreachable");
+    assert_eq!(ForwardError::Timeout.category(), "timeout");
+    assert_eq!(ForwardError::InvalidTarget.category(), "invalid_target");
+}

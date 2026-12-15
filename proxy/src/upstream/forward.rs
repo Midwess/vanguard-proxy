@@ -141,6 +141,27 @@ impl ForwardError {
     pub fn before_sending(&self) -> bool {
         matches!(self, ForwardError::Connect(_) | ForwardError::Timeout)
     }
+
+    /// A fixed label for logs and alerts; the `Display` text comes from libraries and may
+    /// change between versions.
+    pub fn category(&self) -> &'static str {
+        match self {
+            ForwardError::Connect(error) => match error.kind() {
+                io::ErrorKind::ConnectionRefused => "connect_refused",
+                io::ErrorKind::AddrNotAvailable => "local_ports_exhausted",
+                io::ErrorKind::HostUnreachable | io::ErrorKind::NetworkUnreachable => "unreachable",
+                _ => "connect_failed",
+            },
+            ForwardError::Timeout => "timeout",
+            ForwardError::Upstream(error) if error.is_parse() => "upstream_protocol",
+            ForwardError::Upstream(error) if error.is_closed() || error.is_incomplete_message() => {
+                "upstream_closed"
+            }
+            ForwardError::Upstream(_) => "upstream_failed",
+            ForwardError::Unsupported(_) => "unsupported_scheme",
+            ForwardError::InvalidTarget => "invalid_target",
+        }
+    }
 }
 
 /// A blocked write (the write timeout) is a timeout, like nginx's; anything else is a

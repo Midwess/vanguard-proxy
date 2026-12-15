@@ -234,7 +234,7 @@ impl RequestPipeline {
                 health.borrow_mut().record_failure(address);
             }
             let matched = route.matched();
-            ::log::warn!(event = "proxy.upstream_connect_failed", service = matched.service.name.as_str(), route = matched.route, address:% = address, attempt = attempt, error:% = failure; "could not connect to upstream replica");
+            ::log::warn!(event = "proxy.upstream_connect_failed", service = matched.service.name.as_str(), route = matched.route, address:% = address, attempt = attempt, category = failure.category(), error:% = failure; "could not connect to upstream replica");
             if !failure.before_sending() || attempt >= retries {
                 return Err(failure);
             }
@@ -379,7 +379,7 @@ fn forward_error(error: ForwardError) -> LocalReply {
         ),
         ForwardError::InvalidTarget => return unexpected_error(),
     };
-    ::log::warn!(event = "proxy.upstream_failed", status = status.as_u16(), error:% = error; "upstream request failed");
+    ::log::warn!(event = "proxy.upstream_failed", status = status.as_u16(), category = error.category(), error:% = error; "upstream request failed");
     let mut local = LocalResponse::default();
     local.message(status, message);
     local.take().expect("message sets a reply")
