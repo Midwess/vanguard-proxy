@@ -274,12 +274,12 @@ enum WireDecision {
         #[serde(default)]
         request_headers: WireEdits,
         #[serde(default)]
-        response_headers: BTreeMap<String, String>,
+        response_headers: BTreeMap<String, HeaderValues>,
     },
     Respond {
         status: u16,
         #[serde(default)]
-        headers: BTreeMap<String, String>,
+        headers: BTreeMap<String, HeaderValues>,
         #[serde(default)]
         body: String,
     },
@@ -289,9 +289,27 @@ enum WireDecision {
 #[serde(deny_unknown_fields)]
 struct WireEdits {
     #[serde(default)]
-    set: BTreeMap<String, String>,
+    set: BTreeMap<String, HeaderValues>,
     #[serde(default)]
     remove: Vec<String>,
+}
+
+/// One value, or several for a header that repeats (such as `Set-Cookie`).
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum HeaderValues {
+    One(String),
+    Many(Vec<String>),
+}
+
+impl HeaderValues {
+    fn iter(&self) -> impl Iterator<Item = &str> {
+        let values = match self {
+            HeaderValues::One(value) => std::slice::from_ref(value),
+            HeaderValues::Many(values) => values.as_slice(),
+        };
+        values.iter().map(String::as_str)
+    }
 }
 
 fn parse(bytes: &[u8]) -> Result<Decision, CallbackError> {
@@ -306,6 +324,7 @@ fn parse(bytes: &[u8]) -> Result<Decision, CallbackError> {
                 set: request_headers
                     .set
                     .iter()
+                    .flat_map(|(name, values)| values.iter().map(move |value| (name, value)))
                     .map(|(name, value)| Ok((request_name(name)?, value_of(value)?)))
                     .collect::<Result<_, CallbackError>>()?,
                 remove: request_headers
@@ -351,14 +370,18 @@ fn header(name: &str, value: &str) -> Result<(HeaderName, HeaderValue), Callback
     Ok((name_of(name)?, value_of(value)?))
 }
 
-fn response_header_map(headers: &BTreeMap<String, String>) -> Result<HeaderMap, CallbackError> {
+fn response_header_map(
+    headers: &BTreeMap<String, HeaderValues>,
+) -> Result<HeaderMap, CallbackError> {
     let mut map = HeaderMap::new();
-    for (name, value) in headers {
-        let (name, value) = header(name, value)?;
-        if FRAMING.contains(&name.as_str()) {
-            return Err(CallbackError::Invalid("framing header"));
+    for (name, values) in headers {
+        for value in values.iter() {
+            let (name, value) = header(name, value)?;
+            if FRAMING.contains(&name.as_str()) {
+                return Err(CallbackError::Invalid("framing header"));
+            }
+            map.append(name, value);
         }
-        map.append(name, value);
     }
     Ok(map)
 }

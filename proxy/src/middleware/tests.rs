@@ -350,3 +350,30 @@ async fn an_approval_that_edits_reserved_headers_fails_closed() {
         })
         .await;
 }
+
+#[tokio::test]
+async fn header_values_may_repeat_as_arrays() {
+    LocalSet::new()
+        .run_until(async {
+            let upstream = TestUpstream::start(Speaks::Http1, Duration::ZERO).await;
+            let callback = Callback::start(
+                StatusCode::OK,
+                json!({
+                    "decision": "approve",
+                    "request_headers": {"set": {"x-role": ["reader", "writer"]}},
+                    "response_headers": {"set-cookie": ["a=1", "b=2"], "vary": ["origin", "cookie"]},
+                }),
+                Duration::ZERO,
+            )
+            .await;
+            let gateway = bound(&upstream, binding(callback.addr, Some(&SECRET))).gateway();
+            let reply = send(&gateway, get("/r")).await;
+            assert_eq!(reply.status, StatusCode::OK);
+            assert_eq!(reply.body["headers"]["x-role"], "reader, writer");
+            let cookies: Vec<_> = reply.headers.get_all("set-cookie").iter().collect();
+            assert_eq!(cookies, ["a=1", "b=2"]);
+            let vary: Vec<_> = reply.headers.get_all("vary").iter().collect();
+            assert_eq!(vary, ["origin", "cookie"]);
+        })
+        .await;
+}

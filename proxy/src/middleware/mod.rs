@@ -55,9 +55,15 @@ pub async fn access(
         }) => {
             let headers = head.headers_mut();
             // Setting replaces every client-supplied value, so an identity header the
-            // callback sets cannot be spoofed by the client.
+            // callback sets cannot be spoofed by the client; repeated names add values.
+            let mut replaced = Vec::new();
             for (name, value) in request_headers.set {
-                headers.insert(name, value);
+                if replaced.contains(&name) {
+                    headers.append(name, value);
+                } else {
+                    headers.insert(name.clone(), value);
+                    replaced.push(name);
+                }
             }
             for name in request_headers.remove {
                 headers.remove(name);
@@ -106,15 +112,23 @@ pub async fn response(
     let Some(approved) = state.middleware_response_headers.take() else {
         return Ok(());
     };
+    // A header map yields each name with its first value, then `None` for the rest.
     let mut current = None;
     for (name, value) in approved {
-        let name = name.or(current).expect("a header map yields a name first");
-        if name == SET_COOKIE {
-            response.headers.append(name.clone(), value);
-        } else {
-            response.headers.insert(name.clone(), value);
+        match name {
+            Some(name) if name != SET_COOKIE => {
+                response.headers.insert(name.clone(), value);
+                current = Some(name);
+            }
+            Some(name) => {
+                response.headers.append(name.clone(), value);
+                current = Some(name);
+            }
+            None => {
+                let name = current.clone().expect("a header map yields a name first");
+                response.headers.append(name, value);
+            }
         }
-        current = Some(name);
     }
     Ok(())
 }
