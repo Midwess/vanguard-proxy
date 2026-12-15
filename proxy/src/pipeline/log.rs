@@ -2,12 +2,13 @@
 //! exchange does not know are left out rather than logged empty.
 
 use super::exchange::{
-    Answer, MatchedRoute, Outcome, PluginState, RequestHead, RequestId, RequestTimings,
-    ResponseHead, Termination, UpstreamTarget,
+    Answer, MatchedRoute, Outcome, PhaseDurations, PluginState, RequestHead, RequestId,
+    RequestTimings, ResponseHead, Termination, UpstreamTarget,
 };
 use hyper::Version;
 use log::kv::{self, Key, Value};
 use sec::Read;
+use std::time::Instant;
 
 /// Client-supplied correlation IDs are logged up to this many bytes.
 const MAX_CORRELATION_ID: usize = 128;
@@ -55,7 +56,7 @@ pub async fn complete(
         status: response.status.as_u16(),
         grpc_status: termination.grpc_status(),
         outcome: outcome(termination.answer(), termination.outcome()),
-        total_us: u64::try_from(timings.received.elapsed().as_micros()).unwrap_or(u64::MAX),
+        durations: timings.durations(Instant::now()),
     };
     emit(&record);
     Ok(())
@@ -70,7 +71,7 @@ struct CompletionRecord<'a> {
     status: u16,
     grpc_status: Option<u32>,
     outcome: &'static str,
-    total_us: u64,
+    durations: PhaseDurations,
 }
 
 /// Known once a route matched; the replica and tier only once one was chosen.
@@ -114,7 +115,17 @@ impl kv::Source for CompletionRecord<'_> {
             visitor.visit_pair(Key::from("grpc_status"), Value::from(status))?;
         }
         visitor.visit_pair(Key::from("outcome"), Value::from(self.outcome))?;
-        visitor.visit_pair(Key::from("total_us"), Value::from(self.total_us))
+        let durations = &self.durations;
+        for (name, value) in [
+            ("gateway_us", durations.gateway_us),
+            ("upstream_ttfb_us", durations.upstream_ttfb_us),
+            ("response_stream_us", durations.response_stream_us),
+        ] {
+            if let Some(value) = value {
+                visitor.visit_pair(Key::from(name), Value::from(value))?;
+            }
+        }
+        visitor.visit_pair(Key::from("total_us"), Value::from(durations.total_us))
     }
 }
 

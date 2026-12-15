@@ -246,3 +246,92 @@ async fn the_clients_caller_group_is_recorded_by_name() {
     assert_eq!(record["caller_group"], "office");
     assert_eq!(record["outcome"], "gateway");
 }
+
+fn micros(record: &Record, field: &str) -> u64 {
+    record
+        .get(field)
+        .unwrap_or_else(|| panic!("{field} missing from {record:?}"))
+        .parse()
+        .unwrap()
+}
+
+#[tokio::test]
+async fn a_forwarded_request_records_every_timing() {
+    LocalSet::new()
+        .run_until(async {
+            let upstream = TestUpstream::start(Speaks::Http1, Duration::ZERO).await;
+            let gateway = Setup::to(base(&upstream, "http")).gateway();
+            take_records();
+            send(&gateway, get("/r")).await;
+            let record = only_record();
+            let total = micros(&record, "total_us");
+            for field in ["gateway_us", "upstream_ttfb_us", "response_stream_us"] {
+                assert!(
+                    micros(&record, field) <= total,
+                    "{field} > total in {record:?}"
+                );
+            }
+            assert!(!record.contains_key("middleware_us"), "no middleware ran");
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn a_local_answer_records_no_upstream_timing() {
+    LocalSet::new()
+        .run_until(async {
+            let upstream = TestUpstream::start(Speaks::Http1, Duration::ZERO).await;
+            let gateway = Setup::to(base(&upstream, "http")).gateway();
+            take_records();
+            send(&gateway, get("/elsewhere")).await;
+            let record = only_record();
+            let total = micros(&record, "total_us");
+            assert!(micros(&record, "gateway_us") <= total);
+            assert!(micros(&record, "response_stream_us") <= total);
+            assert!(!record.contains_key("upstream_ttfb_us"), "{record:?}");
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn a_slow_upstream_head_counts_as_upstream_time_not_gateway_time() {
+    LocalSet::new()
+        .run_until(async {
+            let upstream = TestUpstream::start(Speaks::Http1, Duration::from_millis(200)).await;
+            let gateway = Setup::to(base(&upstream, "http")).gateway();
+            take_records();
+            send(&gateway, get("/r")).await;
+            let record = only_record();
+            assert!(micros(&record, "upstream_ttfb_us") >= 200_000, "{record:?}");
+            assert!(micros(&record, "gateway_us") < 100_000, "{record:?}");
+            assert!(
+                micros(&record, "response_stream_us") < 100_000,
+                "{record:?}"
+            );
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn a_slow_body_counts_as_response_stream_time() {
+    LocalSet::new()
+        .run_until(async {
+            let upstream = TestUpstream::start(Speaks::Http1, Duration::ZERO).await;
+            let gateway = Setup::to(base(&upstream, "http")).gateway();
+            take_records();
+            let request = Request::builder()
+                .uri("/r")
+                .header("x-stall-ms", "300")
+                .body(Bytes::new())
+                .unwrap();
+            send(&gateway, request).await;
+            let record = only_record();
+            assert!(
+                micros(&record, "response_stream_us") >= 300_000,
+                "{record:?}"
+            );
+            assert!(micros(&record, "upstream_ttfb_us") < 100_000, "{record:?}");
+            assert!(micros(&record, "total_us") >= 300_000, "{record:?}");
+        })
+        .await;
+}

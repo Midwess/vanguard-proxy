@@ -123,7 +123,7 @@ impl RequestPipeline {
             MatchedRoute::default(),
             LocalResponse::default(),
             ResponseHead::default(),
-            RequestTimings { received },
+            RequestTimings::new(received),
             Termination::default(),
             UpstreamTarget::default(),
             PluginState::default(),
@@ -182,6 +182,9 @@ impl RequestPipeline {
         }
 
         let (status, headers) = self.respond(exchange, head).await;
+        if let Ok(mut timings) = exchange.write::<RequestTimings>() {
+            timings.responded(Instant::now());
+        }
         let mut response = Response::new(Completion::new(body, open));
         *response.status_mut() = status;
         *response.headers_mut() = headers;
@@ -217,6 +220,9 @@ impl RequestPipeline {
         let mut attempt = 0;
         let connection = loop {
             let (replica, address) = target;
+            if let Ok(mut timings) = exchange.write::<RequestTimings>() {
+                timings.attempt_started(Instant::now());
+            }
             let failure =
                 match forward::connect(&pool, &route, route.replica(replica), address).await {
                     Ok(connection) => break connection,
@@ -272,6 +278,11 @@ impl RequestPipeline {
             body,
         )
         .await;
+        if response.is_ok()
+            && let Ok(mut timings) = exchange.write::<RequestTimings>()
+        {
+            timings.upstream_head_received(Instant::now());
+        }
         match &response {
             Ok(_) => health.borrow_mut().record_success(address),
             Err(ForwardError::Timeout) => health.borrow_mut().record_failure(address),

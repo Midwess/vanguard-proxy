@@ -230,9 +230,68 @@ impl Default for ResponseHead {
     }
 }
 
-/// When the gateway received the parsed request head; the start of every timing.
+/// Monotonic instants of the exchange's phases, from receipt of the parsed request head.
+/// The `Log` phase turns them into durations ending at the terminal point.
 pub struct RequestTimings {
-    pub received: Instant,
+    received: Instant,
+    /// The start of the first and of the final upstream connection attempt.
+    attempts: Option<(Instant, Instant)>,
+    /// When the upstream's response head arrived.
+    upstream_head: Option<Instant>,
+    /// When the response head, upstream or local, was ready for the client.
+    responded: Option<Instant>,
+}
+
+/// Durations in microseconds at the terminal point; phases that did not occur are `None`.
+#[derive(Debug)]
+pub struct PhaseDurations {
+    /// From receipt to the first upstream attempt, or to a local answer's readiness.
+    pub gateway_us: Option<u64>,
+    /// From the start of the final upstream attempt to the upstream's response head.
+    pub upstream_ttfb_us: Option<u64>,
+    /// From response-head readiness to the terminal point.
+    pub response_stream_us: Option<u64>,
+    pub total_us: u64,
+}
+
+impl RequestTimings {
+    pub fn new(received: Instant) -> Self {
+        Self {
+            received,
+            attempts: None,
+            upstream_head: None,
+            responded: None,
+        }
+    }
+
+    pub fn attempt_started(&mut self, at: Instant) {
+        let first = self.attempts.map_or(at, |(first, _)| first);
+        self.attempts = Some((first, at));
+    }
+
+    pub fn upstream_head_received(&mut self, at: Instant) {
+        self.upstream_head = Some(at);
+    }
+
+    pub fn responded(&mut self, at: Instant) {
+        self.responded = Some(at);
+    }
+
+    pub fn durations(&self, end: Instant) -> PhaseDurations {
+        let micros = |from: Instant, to: Instant| {
+            u64::try_from(to.saturating_duration_since(from).as_micros()).unwrap_or(u64::MAX)
+        };
+        let gateway_end = self.attempts.map(|(first, _)| first).or(self.responded);
+        PhaseDurations {
+            gateway_us: gateway_end.map(|at| micros(self.received, at)),
+            upstream_ttfb_us: self
+                .attempts
+                .zip(self.upstream_head)
+                .map(|((_, last), head)| micros(last, head)),
+            response_stream_us: self.responded.map(|at| micros(at, end)),
+            total_us: micros(self.received, end),
+        }
+    }
 }
 
 /// How the exchange ended, from the downstream side.
