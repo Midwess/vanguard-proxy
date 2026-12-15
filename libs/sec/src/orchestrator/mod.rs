@@ -17,3 +17,12 @@ pub use schedule::{
 pub use scoped::{ScopedDispatch, ScopedFuture, ScopedStorage};
 pub use state::{Bundle, Components, Mut, Read, Res, World};
 pub use system::{AsyncComponent, Flow, ReturnValue, Returned, SharedComponents};
+
+mod task_plan;
+pub use task_plan::{Rule, TaskPlan};
+
+mod owners;
+pub use owners::{OwnerSlots, Recall};
+
+mod resource;
+pub use resource::{Exclusive, Lease, Reservation, Resource};

@@ -71,6 +71,7 @@ pub(super) fn run(
             for &block in &blocks {
                 for step in &schedule.events[block].steps {
                     storage.reset();
+                    // Vanguard: `Flow::Stop` finishes the dispatch; see VANGUARD.md.
                     let result = if step.len() == 1 {
                         schedule.systems[step.start]
                             .run(components, world, events, storage)
@@ -107,6 +108,7 @@ pub(super) fn run(
     }
 }
 
+// Vanguard: see VANGUARD.md.
 /// A handler's `Flow::Stop` unwinds the executor like an error; the dispatch itself succeeded.
 fn finish(result: Result<()>) -> Result<()> {
     match result {

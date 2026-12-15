@@ -2854,6 +2854,7 @@ dependencies = [
  "async-channel",
  "atomic-waker",
  "bumpalo",
+ "concurrent-queue",
  "futures-buffered",
  "futures-lite",
  "futures-util",
