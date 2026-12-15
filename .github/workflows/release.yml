@@ -1,0 +1,193 @@
+name: release
+
+# Runs on every push to master. Three jobs run in parallel:
+# - build (amd64) and build (arm64) compile the gateway image on native runners and
+#   smoke-test it against PostgreSQL; publish then tags one multi-arch manifest as
+#   midwesshub/vanguard:latest and midwesshub/vanguard:<short commit>.
+# - sdk publishes vanguard-sdk to crates.io when its version is not there yet.
+# Build flags live in the Dockerfile; design.md, "Container Image", explains them.
+
+on:
+  push:
+    branches: [master]
+  workflow_dispatch:
+    inputs:
+      opt_level:
+        description: Release opt-level (3 favours throughput, s keeps memory lowest)
+        type: choice
+        options: ["3", "s"]
+        default: "3"
+
+permissions:
+  contents: read
+
+# One run at a time per branch, so an older commit never overwrites latest.
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  IMAGE: midwesshub/vanguard
+
+jobs:
+  build:
+    name: build (${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
+    strategy:
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    services:
+      postgres:
+        image: postgres:18-alpine
+        env:
+          POSTGRES_USER: vanguard
+          POSTGRES_PASSWORD: vanguard
+          POSTGRES_DB: vanguard
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U vanguard"
+          --health-interval 2s
+          --health-timeout 5s
+          --health-retries 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - id: meta
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
+        with:
+          images: ${{ env.IMAGE }}
+
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          username: ${{ secrets.DOCKER_HUB_USERNAME }}
+          password: ${{ secrets.DOCKER_HUB_ACCESS_TOKEN }}
+
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      # Pushed by digest only; the publish job tags it once both architectures pass.
+      - id: build
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          platforms: linux/${{ matrix.arch }}
+          build-args: OPT_LEVEL=${{ inputs.opt_level || '3' }}
+          labels: ${{ steps.meta.outputs.labels }}
+          tags: ${{ env.IMAGE }}
+          outputs: type=image,push-by-digest=true,name-canonical=true,push=true
+          cache-from: type=gha,scope=image-${{ matrix.arch }}
+          cache-to: type=gha,mode=max,scope=image-${{ matrix.arch }}
+
+      # Runs the image's own defaults: migrations, both listeners on [::], health, a
+      # 404 from the proxy with no routes, and a clean exit on SIGTERM.
+      - name: Smoke-test the image
+        env:
+          IMAGE_REF: ${{ env.IMAGE }}@${{ steps.build.outputs.digest }}
+          DATABASE_URL: postgres://vanguard:vanguard@127.0.0.1:5432/vanguard
+        run: |
+          docker pull --quiet "$IMAGE_REF"
+          docker run --rm --network host -e DATABASE_URL "$IMAGE_REF" /usr/local/bin/migrate up
+          docker run -d --name gateway --network host -e DATABASE_URL "$IMAGE_REF"
+          trap 'docker logs gateway' EXIT
+          curl -fsS --retry 30 --retry-delay 1 --retry-all-errors http://127.0.0.1:8001/healthz
+          echo
+          status=$(curl -s -o /dev/null -w '%{http_code}' 'http://[::1]:8000/')
+          test "$status" = 404 || { echo "proxy answered $status, expected 404"; exit 1; }
+          docker stats --no-stream --format 'gateway memory (cgroup, idle): {{.MemUsage}}' gateway
+          docker stop --timeout 10 gateway
+          code=$(docker inspect --format '{{.State.ExitCode}}' gateway)
+          test "$code" = 0 || { echo "gateway exited with $code"; exit 1; }
+
+      - name: Export the digest
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/digests"
+          touch "$RUNNER_TEMP/digests/${DIGEST#sha256:}"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: digest-${{ matrix.arch }}
+          path: ${{ runner.temp }}/digests/*
+          if-no-files-found: error
+          retention-days: 1
+
+  publish:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: ${{ runner.temp }}/digests
+          pattern: digest-*
+          merge-multiple: true
+
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          username: ${{ secrets.DOCKER_HUB_USERNAME }}
+          password: ${{ secrets.DOCKER_HUB_ACCESS_TOKEN }}
+
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - id: meta
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
+        with:
+          images: ${{ env.IMAGE }}
+          tags: |
+            type=raw,value=latest,enable={{is_default_branch}}
+            type=sha,prefix=,format=short
+
+      - name: Publish the multi-arch manifest
+        working-directory: ${{ runner.temp }}/digests
+        run: |
+          mapfile -t tags < <(jq -r '.tags[] | "--tag", .' <<< "$DOCKER_METADATA_OUTPUT_JSON")
+          sources=()
+          for digest in *; do sources+=("$IMAGE@sha256:$digest"); done
+          docker buildx imagetools create "${tags[@]}" "${sources[@]}"
+
+      - name: Inspect the published image
+        run: docker buildx imagetools inspect "$IMAGE:${GITHUB_SHA::7}"
+
+  sdk:
+    name: publish vanguard-sdk
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Rust
+        run: rustup toolchain install 1.100 --profile minimal && rustup default 1.100
+
+      # crates.io versions are permanent, so only a version bump in sdk/Cargo.toml publishes.
+      - id: version
+        name: Check crates.io for this version
+        run: |
+          version=$(cargo metadata --no-deps --locked --format-version 1 \
+            | jq -r '.packages[] | select(.name == "vanguard-sdk") | .version')
+          status=$(curl -s -o /dev/null -w '%{http_code}' \
+            -A "$GITHUB_REPOSITORY release workflow" \
+            "https://crates.io/api/v1/crates/vanguard-sdk/$version")
+          case "$status" in
+            200) echo "vanguard-sdk $version is already on crates.io; nothing to publish"
+                 echo "publish=false" >> "$GITHUB_OUTPUT" ;;
+            404) echo "vanguard-sdk $version is new"
+                 echo "publish=true" >> "$GITHUB_OUTPUT" ;;
+            *) echo "crates.io answered $status for vanguard-sdk $version"; exit 1 ;;
+          esac
+
+      # Packages the crate, builds it with every feature from the package alone, uploads.
+      - name: Publish
+        if: steps.version.outputs.publish == 'true'
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+        run: cargo publish -p vanguard-sdk --locked --all-features
