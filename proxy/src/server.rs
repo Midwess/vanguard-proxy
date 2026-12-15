@@ -3,6 +3,8 @@
 mod body;
 mod calendar;
 #[cfg(test)]
+mod conformance;
+#[cfg(test)]
 mod fixtures;
 mod http;
 mod logging;
@@ -19,6 +21,7 @@ mod streaming_tests;
 #[cfg(test)]
 mod tests;
 mod tls;
+mod tunnel;
 mod upstream;
 mod worker;
 

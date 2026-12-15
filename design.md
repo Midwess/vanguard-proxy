@@ -7,8 +7,8 @@ Vanguard Proxy is an internal gateway for Midwess services. It takes Kong's serv
 | Port | Listener | Responsibility |
 | --- | --- | --- |
 | `8001` | Actix Web, private admin listener | HTTP/JSON registration, lookup, and removal |
-| `8000` | Hyper proxy listener | HTTP and native gRPC forwarding, including cleartext HTTP/2 and gRPC trailers |
-| `8443` | Hyper HTTPS proxy listener | TLS termination for HTTP/1.1 and native gRPC over HTTP/2 |
+| `8000` | Hyper proxy listener | HTTP/1.1, cleartext HTTP/2, native gRPC with trailers, WebSockets, and server-sent events |
+| `8443` | Hyper HTTPS proxy listener | TLS termination for the same protocols, with ALPN for `h2` and `http/1.1` |
 
 Like Cosin, Vanguard runs proxy workers on separate OS threads. Each worker owns a Tokio current-thread runtime, a `LocalSet`, and its SEC `World`. The workers accept from cloned handles to the same socket and run each connection on the thread that accepted it. The supervisor runs one Actix admin listener and one PostgreSQL refresh task. `VANGUARD_PROXY_WORKERS` defaults to `1` for the memory target; set a count from `1` to `32`, or `auto` to use available parallelism up to that limit. The global connection budget is divided among the workers; the HTTPS listener has its own budget of the same size. A request is single-hop: it runs from accept to completion on the thread that accepted its connection, with no cross-thread handoff. Each worker compiles its own SEC orchestrator ([`libs/sec`](libs/sec/src/lib.rs), Osant's engine with `Flow` added) and dispatches locally. Scheduler operations return `sec::Result`; handlers that return a domain value or error can use `ReturnValue` and `Returned<T>`.
 
@@ -99,6 +99,13 @@ Hyper handles connection setup and HTTP decoding. The [request pipeline](proxy/s
 | `Log` | Emit `request.complete` once, when the body ends, fails, or is dropped. |
 
 Touch policy: bodies pass through untouched; only routing inputs and enabled plugins read or change headers. Keep SEC scheduling at request boundaries rather than dispatching a handler for every body chunk.
+
+Protocol handling at the boundaries:
+
+- Hop-by-hop headers never cross Vanguard. Like Kong, the one exception is `Upgrade: websocket` on an HTTP/1.1 request to an `http` or `https` replica: Vanguard asks the replica to switch, and on `101` the [connection that carried the request](proxy/src/http.rs) splices both sides in a [tunnel](proxy/src/tunnel.rs). The tunnel keeps the connection's listener slot, closes after the service's `read_timeout` without a byte in either direction, and closes when the gateway stops. Other `Upgrade` values are dropped, and a `101` the request did not ask for is a `502`. WebSockets over HTTP/2 (RFC 8441) are not offered, so browsers use HTTP/1.1 for them, as with Kong.
+- Requests to HTTP/1.1 replicas carry one `cookie` field: separate fields from an HTTP/2 client are joined with `"; "` (RFC 9113 §8.2.3).
+- Each HTTP/2 connection allows 32 concurrent streams. A client that opens more before it reads the gateway's SETTINGS gets `REFUSED_STREAM`, which is safe to retry.
+- The [protocol conformance suite](proxy/src/conformance/mod.rs) checks HTTP/1.1, HTTP/2, gRPC, WebSockets, and server-sent events through the real listeners, over cleartext and TLS, against HTTP/1.1 and h2c replicas.
 
 ## Built-In Plugins and Config Reloads
 

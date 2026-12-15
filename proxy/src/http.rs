@@ -1,14 +1,18 @@
 use crate::{
     pipeline::{RequestPipeline, exchange::Client},
     routing::Listener,
+    tunnel::{Tunnel, UpstreamUpgrade},
 };
-use hyper::{rt::Executor, service::service_fn};
+use hyper::{StatusCode, rt::Executor, service::service_fn, upgrade::OnUpgrade};
 use hyper_util::{
     rt::{TokioIo, TokioTimer},
     server::conn::auto,
 };
 use rustls::ServerConfig;
-use std::{convert::Infallible, io, net::SocketAddr, pin::pin, rc::Rc, sync::Arc, time::Duration};
+use std::{
+    cell::Cell, convert::Infallible, io, net::SocketAddr, pin::pin, rc::Rc, sync::Arc,
+    time::Duration,
+};
 use tokio::{net::TcpListener, sync::watch};
 use tokio_rustls::TlsAcceptor;
 use tokio_util::sync::CancellationToken;
@@ -103,7 +107,8 @@ fn builder() -> auto::Builder<LocalExecutor> {
 }
 
 /// Serves one connection's requests through the pipeline until it closes or the gateway
-/// stops, which lets in-flight requests finish.
+/// stops, which lets in-flight requests finish. A connection switched to WebSockets then
+/// carries its tunnel until that ends.
 async fn connection<I>(
     builder: &auto::Builder<LocalExecutor>,
     io: I,
@@ -112,9 +117,12 @@ async fn connection<I>(
     listener: Listener,
     shutdown: CancellationToken,
 ) where
-    I: hyper::rt::Read + hyper::rt::Write + Unpin + 'static,
+    I: hyper::rt::Read + hyper::rt::Write + Unpin + Send + 'static,
 {
-    let service = service_fn(|req| {
+    let tunnel: Rc<Cell<Option<Tunnel>>> = Rc::default();
+    let service = service_fn(|mut req| {
+        // Present on an HTTP/1.1 request with `Upgrade`; the pipeline never sees it.
+        let client_upgrade = req.extensions_mut().remove::<OnUpgrade>();
         // Open the exchange now, not on first poll, so a dropped request is recorded.
         let handling = pipeline.handle(
             req,
@@ -123,9 +131,19 @@ async fn connection<I>(
                 listener,
             },
         );
-        async move { Ok::<_, Infallible>(handling.await) }
+        let tunnel = Rc::clone(&tunnel);
+        async move {
+            let mut response = handling.await;
+            let upstream_upgrade = response.extensions_mut().remove::<UpstreamUpgrade>();
+            if response.status() == StatusCode::SWITCHING_PROTOCOLS
+                && let (Some(client), Some(upstream)) = (client_upgrade, upstream_upgrade)
+            {
+                tunnel.set(Some(Tunnel::new(client, upstream)));
+            }
+            Ok::<_, Infallible>(response)
+        }
     });
-    let mut connection = pin!(builder.serve_connection(io, service));
+    let mut connection = pin!(builder.serve_connection_with_upgrades(io, service));
     let result = tokio::select! {
         result = &mut connection => result,
         _ = shutdown.cancelled() => {
@@ -135,5 +153,8 @@ async fn connection<I>(
     };
     if let Err(error) = result {
         log::debug!(event = "proxy.connection_failed", error:% = error; "proxy connection ended with an error");
+    }
+    if let Some(tunnel) = tunnel.take() {
+        tunnel.run(&shutdown).await;
     }
 }

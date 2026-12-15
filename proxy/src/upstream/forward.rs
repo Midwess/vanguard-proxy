@@ -4,7 +4,7 @@
 //! bytes stream with Hyper's backpressure in both directions.
 
 use super::{
-    headers::remove_hop_by_hop,
+    headers::{is_websocket_upgrade, join_cookies, remove_hop_by_hop, set_websocket_upgrade},
     pool::{self, Origin, Pool, Protocol, Sender},
     timeouts::{ReadTimeout, timed_out},
     tls::UpstreamTls,
@@ -13,10 +13,11 @@ use crate::{
     body::RequestBody,
     pipeline::exchange::UpstreamRewrite,
     routing::{Replica, Scheme, SelectedRoute},
+    tunnel::UpstreamUpgrade,
 };
 use hyper::{
-    Request, Response, Uri, Version,
-    header::{HOST, HeaderValue},
+    Request, Response, StatusCode, Uri, Version,
+    header::{CONNECTION, HOST, HeaderValue, UPGRADE},
     http::{request, uri::Authority},
 };
 use std::{
@@ -36,6 +37,8 @@ pub enum ForwardError {
     Timeout,
     /// The connection failed after the request started.
     Upstream(hyper::Error),
+    /// The upstream switched protocols although the request did not ask it to.
+    UnexpectedUpgrade,
     /// The forwarded URI could not be built.
     InvalidTarget,
 }
@@ -49,6 +52,9 @@ impl std::fmt::Display for ForwardError {
             }
             ForwardError::Upstream(error) => {
                 write!(formatter, "upstream connection failed: {error}")
+            }
+            ForwardError::UnexpectedUpgrade => {
+                formatter.write_str("the upstream switched protocols unasked")
             }
             ForwardError::InvalidTarget => {
                 formatter.write_str("could not build the upstream request")
@@ -122,16 +128,36 @@ pub async fn send(
 ) -> Result<Response<ReadTimeout>, ForwardError> {
     let Connection { origin, mut sender } = connection;
     let request = upstream_request(route, replica, origin.protocol, parts, rewrite, body)?;
+    let upgrading = is_websocket_upgrade(request.version(), request.headers());
     let read_timeout = millis(route.matched().service.read_timeout_ms);
     let response = sender.send(request);
-    // HTTP/1.1 connections become ready again when this response's body ends.
-    pool.borrow_mut().checkin(origin, sender, Instant::now());
-    let response = timeout(read_timeout, response)
+    // HTTP/1.1 connections become ready again when this response's body ends. A
+    // connection asked to switch protocols is never reused.
+    let upgrading_on = if upgrading {
+        Some(sender)
+    } else {
+        pool.borrow_mut().checkin(origin, sender, Instant::now());
+        None
+    };
+    let mut response = timeout(read_timeout, response)
         .await
         .map_err(|_| ForwardError::Timeout)?
         .map_err(upstream_error)?;
+    drop(upgrading_on);
+    let switched = response.status() == StatusCode::SWITCHING_PROTOCOLS;
+    if switched && !upgrading {
+        return Err(ForwardError::UnexpectedUpgrade);
+    }
+    let upgrade = switched.then(|| UpstreamUpgrade {
+        upgrade: hyper::upgrade::on(&mut response),
+        idle_timeout: read_timeout,
+    });
     let (mut head, body) = response.into_parts();
     remove_hop_by_hop(&mut head.headers);
+    if let Some(upgrade) = upgrade {
+        set_websocket_upgrade(&mut head.headers);
+        head.extensions.insert(upgrade);
+    }
     Ok(Response::from_parts(
         head,
         ReadTimeout::new(body, read_timeout),
@@ -162,6 +188,7 @@ impl ForwardError {
                 "upstream_closed"
             }
             ForwardError::Upstream(_) => "upstream_failed",
+            ForwardError::UnexpectedUpgrade => "upstream_protocol",
             ForwardError::InvalidTarget => "invalid_target",
         }
     }
@@ -235,6 +262,7 @@ fn upstream_request(
             let host = HeaderValue::from_str(authority.as_str())
                 .map_err(|_| ForwardError::InvalidTarget)?;
             parts.headers.insert(HOST, host);
+            join_cookies(&mut parts.headers);
         }
         Protocol::H2 => {
             parts.uri = Uri::builder()
@@ -244,8 +272,10 @@ fn upstream_request(
                 .build()
                 .map_err(|_| ForwardError::InvalidTarget)?;
             parts.version = Version::HTTP_2;
-            // HTTP/2 carries the authority as `:authority`.
+            // HTTP/2 carries the authority as `:authority`, and cannot switch protocols.
             parts.headers.remove(HOST);
+            parts.headers.remove(CONNECTION);
+            parts.headers.remove(UPGRADE);
         }
     }
     Ok(Request::from_parts(parts, body))
