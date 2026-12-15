@@ -13,7 +13,11 @@ mod tests;
 
 pub use phase::Phase;
 
-use crate::{body::Completion, routing::Router, upstream::headers::remove_hop_by_hop};
+use crate::{
+    body::{Completion, OpenExchange},
+    routing::Router,
+    upstream::headers::remove_hop_by_hop,
+};
 use exchange::{
     LocalReply, LocalResponse, MatchedRoute, Outcome, RequestHead, RequestTimings, ResponseHead,
     Termination,
@@ -71,20 +75,25 @@ impl RequestPipeline {
         Self { schedule, router }
     }
 
+    #[cfg(test)]
     pub(crate) fn router(&self) -> &Router {
         &self.router
     }
 
-    pub async fn handle<B>(
+    /// Opens the exchange immediately and returns the future that runs it.
+    ///
+    /// The exchange exists before the first poll, so a request Hyper drops early (a client
+    /// that left) still ends with exactly one completion.
+    pub fn handle<B>(
         self: &Rc<Self>,
         request: Request<B>,
         peer: IpAddr,
-    ) -> Response<ResponseBody> {
+    ) -> impl Future<Output = Response<ResponseBody>> + use<B> {
         let received = Instant::now();
         let (parts, _body) = request.into_parts();
         let head_only = parts.method == Method::HEAD;
-        let mut exchange = Components::default();
-        exchange.insert_bundle((
+        let mut components = Components::default();
+        components.insert_bundle((
             RequestHead { parts, peer },
             MatchedRoute::default(),
             LocalResponse::default(),
@@ -92,6 +101,12 @@ impl RequestPipeline {
             RequestTimings { received },
             Termination::default(),
         ));
+        let open = OpenExchange::new(Rc::clone(self), components, head_only);
+        Rc::clone(self).run(open)
+    }
+
+    async fn run(self: Rc<Self>, mut open: OpenExchange) -> Response<ResponseBody> {
+        let exchange = open.components();
         let world = self.router.world();
 
         let mut reply = None;
@@ -102,7 +117,7 @@ impl RequestPipeline {
                 // From here on the head describes the upstream request.
                 remove_hop_by_hop(head.headers_mut());
             }
-            if let Err(error) = self.schedule.dispatch(&phase, &mut exchange, world).await {
+            if let Err(error) = self.schedule.dispatch(&phase, exchange, world).await {
                 ::log::error!(event = "proxy.pipeline_failed", phase:? = phase, error:% = error; "request pipeline failed");
                 reply = Some(unexpected_error());
                 break;
@@ -126,14 +141,9 @@ impl RequestPipeline {
         ::log::debug!(event = "proxy.local_response", status = status.as_u16(); "answered locally");
 
         let (status, headers) = self
-            .respond(&mut exchange, ResponseHead { status, headers })
+            .respond(exchange, ResponseHead { status, headers })
             .await;
-        let mut response = Response::new(Completion::new(
-            Full::new(body),
-            Rc::clone(self),
-            exchange,
-            head_only,
-        ));
+        let mut response = Response::new(Completion::new(Full::new(body), open));
         *response.status_mut() = status;
         *response.headers_mut() = headers;
         response

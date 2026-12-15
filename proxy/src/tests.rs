@@ -6,14 +6,18 @@ use std::{
     error::Error,
     sync::{
         OnceLock,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     thread::{self, ThreadId},
     time::Duration,
 };
-use tokio::{net::TcpStream, time::timeout};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::TcpStream,
+    time::timeout,
+};
 use vanguard_postgres::{
-    models::{routes, services},
+    models::{plugins, routes, services},
     routing::SnapshotRows,
 };
 
@@ -21,6 +25,8 @@ struct RequestThreads {
     owner: OnceLock<ThreadId>,
     admin: AtomicBool,
     proxy: AtomicBool,
+    /// `request.complete` records emitted on gateway worker threads.
+    completions: AtomicUsize,
 }
 
 impl log::Log for RequestThreads {
@@ -30,6 +36,13 @@ impl log::Log for RequestThreads {
 
     fn log(&self, record: &log::Record<'_>) {
         let current = thread::current();
+        let worker = current
+            .name()
+            .is_some_and(|name| name.starts_with("vanguard-proxy-"));
+        if record.module_path() == Some("vanguard_proxy::pipeline::log") && worker {
+            self.completions.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
         let observed = match record.module_path() {
             Some("vanguard_admin") => {
                 assert_eq!(self.owner.get(), Some(&current.id()));
@@ -37,9 +50,6 @@ impl log::Log for RequestThreads {
             }
             Some("vanguard_proxy::pipeline") => {
                 // Other tests in this process drive the pipeline on their own threads.
-                let worker = current
-                    .name()
-                    .is_some_and(|name| name.starts_with("vanguard-proxy-"));
                 if !worker && self.owner.get() != Some(&current.id()) {
                     return;
                 }
@@ -61,6 +71,7 @@ async fn serves_admin_on_supervisor_and_hyper_on_proxy_worker() -> Result<(), Bo
         owner: OnceLock::new(),
         admin: AtomicBool::new(false),
         proxy: AtomicBool::new(false),
+        completions: AtomicUsize::new(0),
     };
     REQUEST_THREADS.owner.set(thread::current().id()).unwrap();
     log::set_logger(&REQUEST_THREADS).expect("test logger installs once");
@@ -90,7 +101,24 @@ async fn serves_admin_on_supervisor_and_hyper_on_proxy_worker() -> Result<(), Bo
             headers: "{}".parse()?,
             caller_group_id: None,
         }],
-        plugins: Vec::new(),
+        plugins: vec![
+            plugins::Model {
+                id: "correlation".into(),
+                service_id: "orders".into(),
+                route_id: None,
+                name: "correlation-id".into(),
+                config: serde_json::json!({"echo_downstream": true}),
+                enabled: true,
+            },
+            plugins::Model {
+                id: "size".into(),
+                service_id: "orders".into(),
+                route_id: Some("orders-route".into()),
+                name: "request-size-limiting".into(),
+                config: serde_json::json!({"allowed_payload_size": 1}),
+                enabled: true,
+            },
+        ],
         networks: Vec::new(),
     })?;
     let (stop, stopped) = tokio::sync::oneshot::channel();
@@ -155,12 +183,56 @@ async fn serves_admin_on_supervisor_and_hyper_on_proxy_worker() -> Result<(), Bo
             )
             .await?;
         assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert!(response.headers().contains_key("kong-request-id"));
 
+        // An unmatched request runs no plugins.
+        let reply = exchange_raw(proxy, "GET /missing HTTP/1.1\r\nHost: localhost\r\n\r\n").await?;
+        assert!(reply.starts_with("HTTP/1.1 404"), "{reply}");
+        assert!(
+            !reply.to_ascii_lowercase().contains("kong-request-id"),
+            "{reply}"
+        );
+
+        // The size limit answers from the head alone: the client never sends its 10 MB body.
+        let reply = exchange_raw(
+            proxy,
+            "POST /orders HTTP/1.1\r\nHost: localhost\r\nContent-Length: 10485760\r\n\r\n",
+        )
+        .await?;
+        assert!(reply.starts_with("HTTP/1.1 413"), "{reply}");
+        assert!(
+            reply.to_ascii_lowercase().contains("kong-request-id"),
+            "{reply}"
+        );
+        assert!(
+            reply.ends_with(r#"{"message":"Request size limit exceeded"}"#),
+            "{reply}"
+        );
+
+        // A client that leaves right after sending its request still gets one completion.
+        let mut gone = TcpStream::connect(proxy).await?;
+        gone.write_all(b"GET /orders HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .await?;
+        drop(gone);
+
+        // Stopping cancels accepts, so let the departed client's request finish first.
+        timeout(Duration::from_secs(2), async {
+            while REQUEST_THREADS.completions.load(Ordering::Relaxed) < 5 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .map_err(|_| {
+            format!(
+                "completions stuck at {}",
+                REQUEST_THREADS.completions.load(Ordering::Relaxed)
+            )
+        })?;
         stop.send(()).expect("gateway is running");
         Ok::<(), Box<dyn Error>>(())
     };
 
-    timeout(Duration::from_secs(5), async {
+    timeout(Duration::from_secs(8), async {
         tokio::try_join!(
             async {
                 gateway
@@ -178,7 +250,49 @@ async fn serves_admin_on_supervisor_and_hyper_on_proxy_worker() -> Result<(), Bo
 
     assert!(REQUEST_THREADS.admin.load(Ordering::Relaxed));
     assert!(REQUEST_THREADS.proxy.load(Ordering::Relaxed));
+    // h2: /healthz and /orders; h1: /missing, the oversized POST, and the departed client.
+    assert_eq!(REQUEST_THREADS.completions.load(Ordering::Relaxed), 5);
     assert!(TcpStream::connect(admin).await.is_err());
     assert!(TcpStream::connect(proxy).await.is_err());
     Ok(())
+}
+
+/// Writes one raw HTTP/1.1 request and reads the reply until the server closes or 2 s pass.
+async fn exchange_raw(
+    proxy: std::net::SocketAddr,
+    request: &str,
+) -> Result<String, Box<dyn Error>> {
+    let mut stream = TcpStream::connect(proxy).await?;
+    stream.write_all(request.as_bytes()).await?;
+    let mut reply = Vec::new();
+    let mut buffer = [0; 4096];
+    loop {
+        let read = timeout(Duration::from_secs(2), stream.read(&mut buffer))
+            .await
+            .map_err(|_| {
+                format!(
+                    "no reply to {request:?}; read so far {:?}",
+                    String::from_utf8_lossy(&reply)
+                )
+            })??;
+        if read == 0 {
+            break;
+        }
+        reply.extend_from_slice(&buffer[..read]);
+        let text = String::from_utf8_lossy(&reply);
+        if let Some((head, body)) = text.split_once("\r\n\r\n") {
+            let length = head
+                .lines()
+                .find_map(|line| {
+                    line.to_ascii_lowercase()
+                        .strip_prefix("content-length:")
+                        .map(|v| v.trim().to_owned())
+                })
+                .and_then(|value| value.parse::<usize>().ok());
+            if length.is_some_and(|length| body.len() >= length) {
+                break;
+            }
+        }
+    }
+    Ok(String::from_utf8(reply)?)
 }

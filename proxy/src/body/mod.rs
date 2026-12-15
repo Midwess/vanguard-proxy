@@ -2,4 +2,4 @@
 
 mod completion;
 
-pub use completion::Completion;
+pub use completion::{Completion, OpenExchange};

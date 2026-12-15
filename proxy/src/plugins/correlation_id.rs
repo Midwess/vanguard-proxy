@@ -29,6 +29,7 @@ impl Compiled {
         })
     }
 
+    #[cfg(test)]
     pub fn header_name(&self) -> &HeaderName {
         &self.header_name
     }

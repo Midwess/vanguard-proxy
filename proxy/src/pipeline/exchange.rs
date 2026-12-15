@@ -2,7 +2,7 @@
 
 use crate::{plugins::RoutePlugins, routing::SelectedRoute};
 use hyper::{
-    HeaderMap, Method, StatusCode, Uri,
+    HeaderMap, Method, StatusCode,
     body::Bytes,
     header::{CONTENT_TYPE, HeaderValue},
     http::request,
@@ -19,10 +19,6 @@ pub struct RequestHead {
 impl RequestHead {
     pub fn method(&self) -> &Method {
         &self.parts.method
-    }
-
-    pub fn uri(&self) -> &Uri {
-        &self.parts.uri
     }
 
     pub fn headers(&self) -> &HeaderMap {
@@ -86,10 +82,6 @@ impl LocalResponse {
             headers,
             body,
         });
-    }
-
-    pub fn is_set(&self) -> bool {
-        self.0.is_some()
     }
 
     pub fn take(&mut self) -> Option<LocalReply> {

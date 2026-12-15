@@ -253,3 +253,50 @@ mod completion {
         );
     }
 }
+
+mod cancellation {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_request_dropped_before_it_is_polled_still_records_one_completion() {
+        let pipeline = pipeline();
+        let request = Request::builder().uri("/orders/1").body(()).unwrap();
+        drop(pipeline.handle(request, "192.0.2.10".parse().unwrap()));
+        assert_eq!(
+            completions(),
+            [(StatusCode::from_u16(499).unwrap(), Outcome::ClientGone)]
+        );
+    }
+    use std::{future::Future, pin::pin, task::Context};
+
+    async fn wait_forever() -> sec::Result<Flow> {
+        std::future::pending::<()>().await;
+        Ok(Flow::Continue)
+    }
+
+    #[tokio::test]
+    async fn a_request_dropped_mid_phase_records_one_client_closed_completion() {
+        let base = pipeline();
+        let schedule = Orchestrator::new(orchestrator! {
+            on Phase::Route { async super::super::route::select; }
+            on Phase::Access { async wait_forever; }
+            on Phase::Log { async record_completion; }
+        })
+        .unwrap();
+        let pipeline = Rc::new(RequestPipeline::with_schedule(
+            base.router().clone(),
+            schedule,
+        ));
+        {
+            let request = Request::builder().uri("/orders/1").body(()).unwrap();
+            let mut handling = pin!(pipeline.handle(request, "192.0.2.10".parse().unwrap()));
+            let mut cx = Context::from_waker(std::task::Waker::noop());
+            assert!(handling.as_mut().poll(&mut cx).is_pending());
+            assert!(completions().is_empty());
+        }
+        assert_eq!(
+            completions(),
+            [(StatusCode::from_u16(499).unwrap(), Outcome::ClientGone)]
+        );
+    }
+}

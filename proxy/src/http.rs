@@ -49,8 +49,9 @@ pub async fn serve(
                 log::debug!(event = "proxy.nodelay_failed", error:% = error; "could not disable Nagle's algorithm");
             }
             let service = service_fn(|req| {
-                let pipeline = Rc::clone(&pipeline);
-                async move { Ok::<_, Infallible>(pipeline.handle(req, peer.ip()).await) }
+                // Open the exchange now, not on first poll, so a dropped request is recorded.
+                let handling = pipeline.handle(req, peer.ip());
+                async move { Ok::<_, Infallible>(handling.await) }
             });
             let mut connection = pin!(builder.serve_connection(TokioIo::new(stream), service));
             let result = tokio::select! {
