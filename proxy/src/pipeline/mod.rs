@@ -4,6 +4,8 @@
 //! runs relative to I/O. Bodies never enter the exchange.
 
 pub(crate) mod balance;
+#[cfg(test)]
+mod dispatch_timing;
 pub(crate) mod exchange;
 pub(crate) mod log;
 #[cfg(test)]
