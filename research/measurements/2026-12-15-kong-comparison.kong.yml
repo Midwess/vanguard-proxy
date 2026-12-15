@@ -1,0 +1,15 @@
+_format_version: "3.0"
+services:
+  - name: plain
+    url: http://127.0.0.1:19000
+    routes:
+      - name: plain
+        paths: ["/plain"]
+        strip_path: false
+  - name: gplain
+    url: grpc://127.0.0.1:19000
+    routes:
+      - name: gplain
+        protocols: ["grpc"]
+        paths: ["/gplain"]
+        strip_path: false
