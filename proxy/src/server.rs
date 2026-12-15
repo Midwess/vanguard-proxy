@@ -14,6 +14,7 @@ mod middleware;
 mod persistence_tests;
 mod pipeline;
 mod plugins;
+mod registry;
 mod repeats;
 mod routing;
 #[cfg(test)]
@@ -25,6 +26,7 @@ mod tunnel;
 mod upstream;
 mod worker;
 
+use registry::Registry;
 use routing::{Reload, Snapshot};
 use std::{
     io,
@@ -35,7 +37,7 @@ use std::{
 use tokio::{net::TcpListener, signal, sync::watch, task::LocalSet};
 use tokio_util::sync::CancellationToken;
 use upstream::dns::{self, AddressBook, SystemResolver};
-use vanguard_config::{DatabaseConfig, ProxyConfig};
+use vanguard_config::{DatabaseConfig, InstanceConfig, ProxyConfig};
 
 fn main() -> io::Result<()> {
     logging::setup()?;
@@ -50,6 +52,7 @@ fn main() -> io::Result<()> {
 
 fn serve_from_env() -> io::Result<()> {
     let config = ProxyConfig::from_env()?;
+    let instance = InstanceConfig::from_env()?;
     let database = DatabaseConfig::for_proxy()
         .map_err(|_| io::Error::other("invalid proxy database configuration"))?;
     tokio::runtime::Builder::new_current_thread()
@@ -60,8 +63,16 @@ fn serve_from_env() -> io::Result<()> {
             // Resolve replica host names before serving so the first requests can use them.
             let addresses =
                 AddressBook::refresh(&AddressBook::default(), &snapshot, &SystemResolver).await;
-            Gateway::bind(&config)
-                .await?
+            let gateway = Gateway::bind(&config).await?;
+            let registry = Registry::prepare(
+                &instance,
+                &database,
+                gateway.proxy_addr()?,
+                gateway.https_addr()?,
+            )
+            .await;
+            gateway
+                .register(registry)
                 .serve(snapshot, addresses, Some(reload), shutdown_signal())
                 .await
         })
@@ -74,6 +85,8 @@ struct Gateway {
     https: Option<Https>,
     /// Trust for `https` and `grpcs` replicas, shared by every worker.
     upstream_tls: Arc<upstream::tls::UpstreamTls>,
+    /// This instance's row in the proxy instance registry, when it registers.
+    registry: Option<Registry>,
     workers: usize,
 }
 
@@ -116,7 +129,14 @@ impl Gateway {
                 None => None,
             },
             workers: config.proxy_workers.get(),
+            registry: None,
         })
+    }
+
+    /// Keeps this instance in the proxy instance registry while it serves.
+    fn register(mut self, registry: Option<Registry>) -> Self {
+        self.registry = registry;
+        self
     }
 
     fn proxy_addr(&self) -> io::Result<SocketAddr> {
@@ -186,6 +206,11 @@ impl Gateway {
             .run_until(async move {
                 let stop = CancellationToken::new();
                 let _stop_on_exit = stop.clone().drop_guard();
+                // Cancelled on a shutdown signal before draining, or with `stop`.
+                let leave = stop.child_token();
+                let mut registration = self
+                    .registry
+                    .map(|registry| tokio::task::spawn_local(registry.run(leave.clone())));
                 let (snapshots, updates) = watch::channel(Arc::new(snapshot));
                 let (address_book, address_updates) = watch::channel(Arc::new(addresses));
                 let resolving = snapshots.subscribe();
@@ -240,14 +265,25 @@ impl Gateway {
                     workers.and(admin)
                 });
 
-                tokio::select! {
+                let outcome = tokio::select! {
                     result = &mut listeners => result,
                     result = shutdown => {
+                        // Leave the registry first, so clients that refresh while this
+                        // instance drains already skip it.
+                        if let Some(registration) = registration.take() {
+                            leave.cancel();
+                            let _ = registration.await;
+                        }
                         stop.cancel();
-                        listeners.await?;
-                        result
+                        listeners.await.and(result)
                     }
+                };
+                // Stopped for another reason: finish leaving before the runtime ends.
+                if let Some(registration) = registration {
+                    leave.cancel();
+                    let _ = registration.await;
                 }
+                outcome
             })
             .await?;
 

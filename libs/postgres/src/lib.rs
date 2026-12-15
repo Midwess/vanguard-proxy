@@ -1,6 +1,7 @@
 //! SeaORM connections, migrations, and generated PostgreSQL entities.
 
-use sea_orm::{ConnectOptions, Database, DatabaseConnection, DbErr};
+pub use sea_orm::DatabaseConnection;
+use sea_orm::{ConnectOptions, Database, DbErr};
 use std::time::Duration;
 use vanguard_config::DatabaseConfig;
 
@@ -12,6 +13,17 @@ pub mod models;
 pub mod replicas;
 pub mod revision;
 pub mod routing;
+
+/// The PostgreSQL server's host and port from the connection URL.
+pub fn server_address(config: &DatabaseConfig) -> Option<(String, u16)> {
+    let url = url::Url::parse(config.url()).ok()?;
+    let host = match url.host()? {
+        url::Host::Domain(domain) => domain.to_owned(),
+        url::Host::Ipv4(ip) => ip.to_string(),
+        url::Host::Ipv6(ip) => ip.to_string(),
+    };
+    Some((host, url.port().unwrap_or(5432)))
+}
 
 /// Generates a canonical ULID for a new row with a surrogate primary key.
 pub fn new_id() -> String {

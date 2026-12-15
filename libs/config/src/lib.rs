@@ -2,8 +2,10 @@
 
 use std::env::{self, VarError};
 
+mod instance;
 mod proxy;
 mod tls;
+pub use instance::InstanceConfig;
 pub use proxy::ProxyConfig;
 pub use tls::{CertificateFiles, TlsListenerConfig, TlsSettings};
 

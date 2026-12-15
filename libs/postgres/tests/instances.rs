@@ -91,7 +91,7 @@ async fn expired_and_deregistered_instances_are_not_live() -> TestResult {
         .into_iter()
         .map(|row| row.id)
         .collect();
-    assert_eq!(live, [running.id.clone()]);
+    assert_eq!(live, std::slice::from_ref(&running.id));
     // A heartbeat after the lease expired makes the instance live again.
     instances::heartbeat(&db, &expired).await?;
     assert_eq!(instances::live(&db, Some(&region)).await?.len(), 2);
