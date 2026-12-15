@@ -9,6 +9,7 @@ mod ip_restriction;
 mod rate_limiting;
 mod request_size;
 mod request_transformer;
+mod response_transformer;
 
 use crate::{
     pipeline::{

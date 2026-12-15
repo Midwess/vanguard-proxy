@@ -365,3 +365,43 @@ mod request_transformer {
         .is_ok());
     }
 }
+
+mod response_transformer {
+    use super::*;
+
+    #[test]
+    fn fills_kong_defaults() {
+        let config = validate("response-transformer", &json!({})).unwrap();
+        let plain = json!({"json": [], "headers": []});
+        let typed = json!({"json": [], "json_types": [], "headers": []});
+        assert_eq!(
+            config.to_json(),
+            json!({"remove": plain, "rename": plain, "replace": typed, "add": typed, "append": typed})
+        );
+    }
+
+    #[test]
+    fn rejects_body_operations_framing_headers_and_malformed_entries() {
+        for config in [
+            json!({"add": {"json": ["p1:v1"]}}),
+            json!({"append": {"json_types": ["string"]}}),
+            json!({"remove": {"json": ["p1"]}}),
+            json!({"add": {"headers": ["content-length:10"]}}),
+            json!({"replace": {"headers": ["Transfer-Encoding:chunked"]}}),
+            json!({"rename": {"headers": ["x-a:connection"]}}),
+            json!({"add": {"headers": ["x-a"]}}),
+            json!({"rename": {"headers": ["x-a"]}}),
+        ] {
+            assert!(
+                validate("response-transformer", &config).is_err(),
+                "{config} was accepted"
+            );
+        }
+        // Kong ignores a value after a removed header's name.
+        assert!(validate(
+            "response-transformer",
+            &json!({"remove": {"headers": ["h1:v1", "content-length"]}, "append": {"headers": ["h3:v4"]}})
+        )
+        .is_ok());
+    }
+}

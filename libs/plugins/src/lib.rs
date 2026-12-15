@@ -12,6 +12,7 @@ pub mod ip_restriction;
 pub mod rate_limiting;
 pub mod request_size_limiting;
 pub mod request_transformer;
+pub mod response_transformer;
 
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::Value;
@@ -26,6 +27,7 @@ pub enum PluginName {
     RequestSizeLimiting,
     RateLimiting,
     RequestTransformer,
+    ResponseTransformer,
 }
 
 impl PluginName {
@@ -37,6 +39,7 @@ impl PluginName {
         PluginName::RequestSizeLimiting,
         PluginName::RateLimiting,
         PluginName::RequestTransformer,
+        PluginName::ResponseTransformer,
     ];
 
     /// The Kong-compatible plugin name used in the admin API and storage.
@@ -48,6 +51,7 @@ impl PluginName {
             PluginName::RequestSizeLimiting => "request-size-limiting",
             PluginName::RateLimiting => "rate-limiting",
             PluginName::RequestTransformer => "request-transformer",
+            PluginName::ResponseTransformer => "response-transformer",
         }
     }
 }
@@ -85,6 +89,8 @@ pub enum PluginConfig {
     RateLimiting(rate_limiting::Config),
     /// Boxed: its five operation lists make it over twice the size of any other config.
     RequestTransformer(Box<request_transformer::Config>),
+    /// Boxed for the same reason.
+    ResponseTransformer(Box<response_transformer::Config>),
 }
 
 impl PluginConfig {
@@ -96,6 +102,7 @@ impl PluginConfig {
             PluginConfig::RequestSizeLimiting(_) => PluginName::RequestSizeLimiting,
             PluginConfig::RateLimiting(_) => PluginName::RateLimiting,
             PluginConfig::RequestTransformer(_) => PluginName::RequestTransformer,
+            PluginConfig::ResponseTransformer(_) => PluginName::ResponseTransformer,
         }
     }
 
@@ -108,6 +115,7 @@ impl PluginConfig {
             PluginConfig::RequestSizeLimiting(config) => to_value(config),
             PluginConfig::RateLimiting(config) => to_value(config),
             PluginConfig::RequestTransformer(config) => to_value(config),
+            PluginConfig::ResponseTransformer(config) => to_value(config),
         }
     }
 }
@@ -163,6 +171,11 @@ pub fn validate(name: &str, config: &Value) -> Result<PluginConfig, ConfigError>
             let config: request_transformer::Config = parse(config).map_err(invalid)?;
             config.check().map_err(|m| invalid(m.to_owned()))?;
             Ok(PluginConfig::RequestTransformer(Box::new(config)))
+        }
+        PluginName::ResponseTransformer => {
+            let config: response_transformer::Config = parse(config).map_err(invalid)?;
+            config.check().map_err(|m| invalid(m.to_owned()))?;
+            Ok(PluginConfig::ResponseTransformer(Box::new(config)))
         }
     }
 }

@@ -9,6 +9,7 @@ pub(crate) mod ip_restriction;
 pub(crate) mod rate_limiting;
 pub(crate) mod request_size;
 pub(crate) mod request_transformer;
+pub(crate) mod response_transformer;
 #[cfg(test)]
 mod tests;
 
@@ -27,6 +28,7 @@ pub struct RoutePlugins {
     request_size: Option<Arc<request_size::Compiled>>,
     rate_limiting: Option<Arc<rate_limiting::Compiled>>,
     request_transformer: Option<Arc<request_transformer::Compiled>>,
+    response_transformer: Option<Arc<response_transformer::Compiled>>,
 }
 
 impl RoutePlugins {
@@ -38,6 +40,7 @@ impl RoutePlugins {
         request_size: None,
         rate_limiting: None,
         request_transformer: None,
+        response_transformer: None,
     };
 
     pub fn correlation_id(&self) -> Option<&correlation_id::Compiled> {
@@ -64,6 +67,10 @@ impl RoutePlugins {
         self.request_transformer.as_deref()
     }
 
+    pub fn response_transformer(&self) -> Option<&response_transformer::Compiled> {
+        self.response_transformer.as_deref()
+    }
+
     /// Installs a plugin, replacing any plugin of the same name.
     pub fn set(&mut self, plugin: CompiledPlugin) {
         match plugin {
@@ -73,6 +80,7 @@ impl RoutePlugins {
             CompiledPlugin::RequestSize(config) => self.request_size = Some(config),
             CompiledPlugin::RateLimiting(config) => self.rate_limiting = Some(config),
             CompiledPlugin::RequestTransformer(config) => self.request_transformer = Some(config),
+            CompiledPlugin::ResponseTransformer(config) => self.response_transformer = Some(config),
         }
     }
 }
@@ -86,6 +94,7 @@ pub enum CompiledPlugin {
     RequestSize(Arc<request_size::Compiled>),
     RateLimiting(Arc<rate_limiting::Compiled>),
     RequestTransformer(Arc<request_transformer::Compiled>),
+    ResponseTransformer(Arc<response_transformer::Compiled>),
 }
 
 /// Registers per-worker plugin state (counters, generators) in the worker's SEC world.
@@ -117,6 +126,9 @@ pub fn compile(id: &str, name: &str, config: &Value) -> io::Result<CompiledPlugi
         }
         PluginConfig::RequestTransformer(config) => CompiledPlugin::RequestTransformer(Arc::new(
             request_transformer::Compiled::new(&config)?,
+        )),
+        PluginConfig::ResponseTransformer(config) => CompiledPlugin::ResponseTransformer(Arc::new(
+            response_transformer::Compiled::new(&config)?,
         )),
     })
 }

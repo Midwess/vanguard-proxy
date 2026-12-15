@@ -56,6 +56,7 @@ macro_rules! schedule {
                 async $crate::plugins::correlation_id::response;
                 async $crate::plugins::cors::response;
                 async $crate::plugins::rate_limiting::response;
+                async $crate::plugins::response_transformer::response;
             }
             on $crate::pipeline::Phase::Log {
                 async $crate::pipeline::log::complete;
