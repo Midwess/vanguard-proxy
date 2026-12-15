@@ -9,6 +9,10 @@ pub struct Model {
     pub id: String,
     #[sea_orm(column_type = "Text", unique)]
     pub name: String,
+    pub retries: i16,
+    pub connect_timeout_ms: i32,
+    pub write_timeout_ms: i32,
+    pub read_timeout_ms: i32,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]

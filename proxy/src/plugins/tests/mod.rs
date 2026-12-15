@@ -61,6 +61,7 @@ pub(super) fn gateway(rows: Vec<PluginRow<'_>>) -> Rc<RequestPipeline> {
         methods: Vec::new(),
         headers: Value::Object(Map::new()),
         caller_group_id: None,
+        ..crate::fixtures::route()
     };
     let plugins = rows
         .into_iter()
@@ -79,6 +80,7 @@ pub(super) fn gateway(rows: Vec<PluginRow<'_>>) -> Rc<RequestPipeline> {
         services: vec![services::Model {
             id: "orders".into(),
             name: "orders".into(),
+            ..crate::fixtures::service()
         }],
         routes: vec![route("a"), route("b")],
         plugins,

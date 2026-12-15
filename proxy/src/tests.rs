@@ -89,6 +89,7 @@ async fn serves_admin_on_supervisor_and_hyper_on_proxy_worker() -> Result<(), Bo
         services: vec![services::Model {
             id: "orders".into(),
             name: "orders".into(),
+            ..crate::fixtures::service()
         }],
         routes: vec![routes::Model {
             id: "orders-route".into(),
@@ -100,6 +101,7 @@ async fn serves_admin_on_supervisor_and_hyper_on_proxy_worker() -> Result<(), Bo
             methods: Vec::new(),
             headers: "{}".parse()?,
             caller_group_id: None,
+            ..crate::fixtures::route()
         }],
         plugins: vec![
             plugins::Model {

@@ -59,7 +59,19 @@ struct RouteInput {
     headers: BTreeMap<String, Vec<String>>,
     caller_group_id: Option<String>,
     replica_groups: Option<Vec<replica_groups::NamedGroup>>,
+    /// Remove the matched `path_prefix` before forwarding.
+    #[serde(default)]
+    strip_path: bool,
+    /// Forward the client's `Host` instead of the replica's authority.
+    #[serde(default)]
+    preserve_host: bool,
+    /// Listeners the route accepts; empty accepts every listener.
+    #[serde(default)]
+    listeners: Vec<String>,
 }
+
+/// Listener names a route can be restricted to.
+const LISTENERS: [&str; 2] = ["proxy", "proxy_tls"];
 
 impl RouteInput {
     fn validate(&self) -> Result<()> {
@@ -99,6 +111,14 @@ impl RouteInput {
         if let Some(group) = &self.caller_group_id {
             id(group)?;
         }
+        if self
+            .listeners
+            .iter()
+            .any(|listener| !LISTENERS.contains(&listener.as_str()))
+        {
+            return Err(Error::BadRequest("listeners must be proxy or proxy_tls"));
+        }
+        unique(self.listeners.iter(), "duplicate listener")?;
         replica_groups::validate_list(self.replica_groups.as_deref().unwrap_or_default())
     }
 }
@@ -180,6 +200,9 @@ async fn save(
         methods: Set(input.methods),
         headers: Set(json!(input.headers)),
         caller_group_id: Set(input.caller_group_id),
+        strip_path: Set(input.strip_path),
+        preserve_host: Set(input.preserve_host),
+        listeners: Set(input.listeners),
     });
     if !matches!(write, Write::Create) {
         insert = insert.on_conflict(
@@ -191,6 +214,9 @@ async fn save(
                     Column::Methods,
                     Column::Headers,
                     Column::CallerGroupId,
+                    Column::StripPath,
+                    Column::PreserveHost,
+                    Column::Listeners,
                 ])
                 .to_owned(),
         );
@@ -231,7 +257,9 @@ pub(super) async fn all(db: &impl ConnectionTrait, service_id: &str) -> Result<V
 fn view(route: routes::Model, replica_groups: Vec<Value>) -> Value {
     json!({"id": route.id, "name": route.name, "priority": route.priority, "host": route.host,
         "path_prefix": route.path_prefix, "methods": route.methods, "headers": route.headers,
-        "caller_group_id": route.caller_group_id, "replica_groups": replica_groups})
+        "caller_group_id": route.caller_group_id, "strip_path": route.strip_path,
+        "preserve_host": route.preserve_host, "listeners": route.listeners,
+        "replica_groups": replica_groups})
 }
 
 async fn list(
@@ -250,7 +278,8 @@ async fn list(
 
 fn fields(route: routes::Model) -> Value {
     json!({"id":route.id,"name":route.name,"host":route.host,"path_prefix":route.path_prefix,
-        "priority":route.priority,"methods":route.methods,"headers":route.headers,"caller_group_id":route.caller_group_id})
+        "priority":route.priority,"methods":route.methods,"headers":route.headers,"caller_group_id":route.caller_group_id,
+        "strip_path":route.strip_path,"preserve_host":route.preserve_host,"listeners":route.listeners})
 }
 
 async fn get(
@@ -314,7 +343,8 @@ async fn update(
     let existing = find(&tx, &service.id, &route).await?;
     let input: RouteInput = patch(
         json!({"host":existing.host,"path_prefix":existing.path_prefix,"priority":existing.priority,
-        "methods":existing.methods,"headers":existing.headers,"caller_group_id":existing.caller_group_id}),
+        "methods":existing.methods,"headers":existing.headers,"caller_group_id":existing.caller_group_id,
+        "strip_path":existing.strip_path,"preserve_host":existing.preserve_host,"listeners":existing.listeners}),
         body.into_inner(),
     )?;
     input.validate()?;

@@ -10,6 +10,7 @@ fn service() -> services::Model {
     services::Model {
         id: "service".into(),
         name: "orders".into(),
+        ..crate::fixtures::service()
     }
 }
 
@@ -24,6 +25,7 @@ fn route(id: &str, name: &str, priority: i32) -> routes::Model {
         methods: Vec::new(),
         headers: "{}".parse().unwrap(),
         caller_group_id: None,
+        ..crate::fixtures::route()
     }
 }
 
@@ -132,6 +134,7 @@ mod plugins_per_route {
         let billing = services::Model {
             id: "billing".into(),
             name: "billing".into(),
+            ..crate::fixtures::service()
         };
         Snapshot::compile(SnapshotRows {
             revision: 3,

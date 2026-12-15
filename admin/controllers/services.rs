@@ -3,8 +3,8 @@ use super::{
 };
 use actix_web::{HttpRequest, HttpResponse, web};
 use sea_orm::{
-    ConnectionTrait, DatabaseTransaction, EntityTrait, QueryFilter, QuerySelect, Set,
-    TransactionTrait, sea_query::OnConflict,
+    ActiveModelTrait, ConnectionTrait, DatabaseTransaction, EntityTrait, QueryFilter, QuerySelect,
+    Set, TransactionTrait, sea_query::OnConflict,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -30,12 +30,83 @@ pub(super) fn configure(config: &mut web::ServiceConfig) {
 #[serde(deny_unknown_fields)]
 struct ServiceInput {
     routes: Option<Vec<routes::NamedRoute>>,
+    // Inlined rather than `#[serde(flatten)]`, which disables `deny_unknown_fields`.
+    #[serde(default = "default_retries")]
+    retries: u16,
+    #[serde(default = "default_timeout")]
+    connect_timeout_ms: u32,
+    #[serde(default = "default_timeout")]
+    write_timeout_ms: u32,
+    #[serde(default = "default_timeout")]
+    read_timeout_ms: u32,
 }
 
-/// Service fields that `PATCH` may change. Plugins are managed through plugin collections.
+impl ServiceInput {
+    fn limits(&self) -> UpstreamLimits {
+        UpstreamLimits {
+            retries: self.retries,
+            connect_timeout_ms: self.connect_timeout_ms,
+            write_timeout_ms: self.write_timeout_ms,
+            read_timeout_ms: self.read_timeout_ms,
+        }
+    }
+}
+
+/// Upstream attempt limits. Omitted fields take Kong's service defaults.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct ServiceFields {}
+struct UpstreamLimits {
+    /// Connection attempts after the first, made only before any request byte is sent.
+    #[serde(default = "default_retries")]
+    retries: u16,
+    #[serde(default = "default_timeout")]
+    connect_timeout_ms: u32,
+    #[serde(default = "default_timeout")]
+    write_timeout_ms: u32,
+    #[serde(default = "default_timeout")]
+    read_timeout_ms: u32,
+}
+
+fn default_retries() -> u16 {
+    5
+}
+
+fn default_timeout() -> u32 {
+    60_000
+}
+
+impl UpstreamLimits {
+    fn of(service: &services::Model) -> Value {
+        json!({"retries": service.retries, "connect_timeout_ms": service.connect_timeout_ms,
+            "write_timeout_ms": service.write_timeout_ms, "read_timeout_ms": service.read_timeout_ms})
+    }
+
+    fn validate(&self) -> Result<()> {
+        if i16::try_from(self.retries).is_err() {
+            return Err(Error::BadRequest("retries must be between 0 and 32767"));
+        }
+        for timeout in [
+            self.connect_timeout_ms,
+            self.write_timeout_ms,
+            self.read_timeout_ms,
+        ] {
+            if timeout == 0 || i32::try_from(timeout).is_err() {
+                return Err(Error::BadRequest(
+                    "timeouts must be between 1 and 2147483647 milliseconds",
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn apply(&self, service: &mut services::ActiveModel) {
+        // Validated ranges fit the column types.
+        service.retries = Set(self.retries as i16);
+        service.connect_timeout_ms = Set(self.connect_timeout_ms as i32);
+        service.write_timeout_ms = Set(self.write_timeout_ms as i32);
+        service.read_timeout_ms = Set(self.read_timeout_ms as i32);
+    }
+}
 
 pub(super) async fn find(db: &impl ConnectionTrait, service: &str) -> Result<services::Model> {
     query(service)
@@ -74,7 +145,12 @@ async fn list(
         &req,
         rows,
         |row| &row.name,
-        |row| json!({"id":row.id,"name":row.name}),
+        |row| {
+            let mut view = UpstreamLimits::of(&row);
+            view["id"] = json!(row.id);
+            view["name"] = json!(row.name);
+            view
+        },
     ))
 }
 
@@ -109,6 +185,8 @@ async fn save(
     create: bool,
 ) -> Result<Value> {
     name(&service)?;
+    let limits = input.limits();
+    limits.validate()?;
     let desired_routes = match input.routes {
         Some(routes) => routes,
         None if create => Vec::new(),
@@ -121,15 +199,23 @@ async fn save(
     routes::validate_list(&desired_routes)?;
 
     let tx = state.db.begin().await?;
-    let mut insert = services::Entity::insert(services::ActiveModel {
+    let mut row = services::ActiveModel {
         id: Set(new_id()),
         name: Set(service.clone()),
-    });
+        ..Default::default()
+    };
+    limits.apply(&mut row);
+    let mut insert = services::Entity::insert(row);
     if !create {
-        // Rewriting the name to itself keeps the existing row and returns it.
+        // A replacement keeps the existing row and ID and resets every setting.
         insert = insert.on_conflict(
             OnConflict::column(services::Column::Name)
-                .update_column(services::Column::Name)
+                .update_columns([
+                    services::Column::Retries,
+                    services::Column::ConnectTimeoutMs,
+                    services::Column::WriteTimeoutMs,
+                    services::Column::ReadTimeoutMs,
+                ])
                 .to_owned(),
         );
     }
@@ -145,12 +231,22 @@ async fn update(
     path: web::Path<String>,
     body: web::Json<serde_json::Map<String, Value>>,
 ) -> Result<HttpResponse> {
+    let fields = body.into_inner();
     let tx = state.db.begin().await?;
     let existing = lock(&tx, &path).await?;
-    let ServiceFields {} = patch(json!({}), body.into_inner())?;
-    // No field changed, so the configuration revision stays where it is.
-    let response = view(&tx, existing).await?;
-    tx.rollback().await?;
+    if fields.is_empty() {
+        // Nothing changed, so the configuration revision stays where it is.
+        let response = view(&tx, existing).await?;
+        tx.rollback().await?;
+        return Ok(HttpResponse::Ok().json(response));
+    }
+    let limits: UpstreamLimits = patch(UpstreamLimits::of(&existing), fields)?;
+    limits.validate()?;
+    let mut model: services::ActiveModel = existing.into();
+    limits.apply(&mut model);
+    let model = model.update(&tx).await?;
+    let response = view(&tx, model).await?;
+    commit(tx, "service", &path).await?;
     Ok(HttpResponse::Ok().json(response))
 }
 
@@ -174,5 +270,9 @@ async fn delete(state: web::Data<AdminState>, path: web::Path<String>) -> Result
 
 async fn view(db: &impl ConnectionTrait, service: services::Model) -> Result<Value> {
     let routes = routes::all(db, &service.id).await?;
-    Ok(json!({"id": service.id, "name": service.name, "routes": routes}))
+    let mut view = UpstreamLimits::of(&service);
+    view["id"] = json!(service.id);
+    view["name"] = json!(service.name);
+    view["routes"] = json!(routes);
+    Ok(view)
 }

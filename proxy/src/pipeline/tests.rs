@@ -41,6 +41,7 @@ fn pipeline() -> Rc<RequestPipeline> {
         services: vec![services::Model {
             id: "orders".into(),
             name: "orders".into(),
+            ..crate::fixtures::service()
         }],
         routes: vec![routes::Model {
             id: "orders-route".into(),
@@ -52,6 +53,7 @@ fn pipeline() -> Rc<RequestPipeline> {
             methods: Vec::new(),
             headers: "{}".parse().unwrap(),
             caller_group_id: None,
+            ..crate::fixtures::route()
         }],
         plugins: Vec::new(),
         networks: Vec::new(),

@@ -24,6 +24,9 @@ pub struct Model {
     #[sea_orm(column_type = "JsonBinary")]
     pub headers: Json,
     pub caller_group_id: Option<String>,
+    pub strip_path: bool,
+    pub preserve_host: bool,
+    pub listeners: Vec<String>,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]

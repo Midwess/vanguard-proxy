@@ -16,6 +16,7 @@ async fn service(tx: &DatabaseTransaction) -> Result<String, DbErr> {
     services::Entity::insert(services::ActiveModel {
         id: Set(id.clone()),
         name: Set(id.clone()),
+        ..Default::default()
     })
     .exec(tx)
     .await?;
