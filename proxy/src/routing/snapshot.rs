@@ -59,6 +59,15 @@ impl SelectedRoute {
         self.snapshot.matched(self.index)
     }
 
+    /// The configuration revision this route was matched in.
+    pub fn revision(&self) -> i64 {
+        self.snapshot.revision
+    }
+
+    pub fn snapshot(&self) -> &Snapshot {
+        &self.snapshot
+    }
+
     /// The route's replica tiers, highest priority first.
     pub fn tiers(&self) -> &[Tier] {
         &self.snapshot.routes[self.index].tiers
@@ -144,6 +153,21 @@ impl Snapshot {
             routes,
             networks: networks.into_boxed_slice(),
             replicas,
+        })
+    }
+
+    /// Every `(route ID, tier priority, replica ID)` the snapshot can balance across.
+    pub fn tier_members(&self) -> impl Iterator<Item = (&str, i32, &str)> {
+        self.routes.iter().flat_map(move |route| {
+            route.tiers.iter().flat_map(move |tier| {
+                tier.replicas().iter().map(move |&index| {
+                    (
+                        route.id.as_str(),
+                        tier.priority(),
+                        &*self.replicas[index.get()].id,
+                    )
+                })
+            })
         })
     }
 

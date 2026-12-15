@@ -23,6 +23,7 @@ impl Router {
         let mut world = World::default();
         world.insert_resource(RefCell::new(snapshot));
         crate::plugins::install_worker_state(&mut world);
+        crate::upstream::install_worker_state(&mut world);
         Self(Rc::new(world))
     }
 
