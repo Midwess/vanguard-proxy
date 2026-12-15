@@ -1,5 +1,6 @@
 //! Per-request pipeline cost without sockets, for comparing SEC engines on one thread.
-//! Run: `cargo test --release -p vanguard-proxy dispatch_timing -- --ignored --nocapture`.
+//! Run: `VANGUARD_TIMING=1 cargo test --release -p vanguard-proxy dispatch_timing -- --ignored --nocapture`.
+//! Without `VANGUARD_TIMING` it returns at once, so `--include-ignored` runs stay quick.
 
 use super::RequestPipeline;
 use crate::routing::{Router, Snapshot};
@@ -80,6 +81,9 @@ async fn time(pipeline: &Rc<RequestPipeline>, path: &str) -> f64 {
 #[test]
 #[ignore = "timing; run in release with --ignored --nocapture"]
 fn dispatch_timing() {
+    if std::env::var_os("VANGUARD_TIMING").is_none() {
+        return;
+    }
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
