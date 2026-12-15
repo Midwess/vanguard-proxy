@@ -6,6 +6,7 @@
 mod correlation_id;
 mod cors;
 mod ip_restriction;
+mod order;
 mod rate_limiting;
 mod request_size;
 mod request_transformer;
@@ -68,8 +69,19 @@ pub(super) struct PluginRow<'a> {
     pub config: Value,
 }
 
+/// Rows a test stores disabled.
+pub(super) struct Disabled<'a>(pub Vec<PluginRow<'a>>);
+
 /// A service `orders` with routes `a` (`/a`) and `b` (`/b`).
 pub(super) fn gateway(rows: Vec<PluginRow<'_>>) -> Rc<RequestPipeline> {
+    gateway_with(rows, Disabled(Vec::new()))
+}
+
+/// Like `gateway`, also storing `disabled` rows with `enabled: false`.
+pub(super) fn gateway_with(
+    rows: Vec<PluginRow<'_>>,
+    disabled: Disabled<'_>,
+) -> Rc<RequestPipeline> {
     let route = |id: &str| routes::Model {
         id: id.into(),
         service_id: "orders".into(),
@@ -84,14 +96,16 @@ pub(super) fn gateway(rows: Vec<PluginRow<'_>>) -> Rc<RequestPipeline> {
     };
     let plugins = rows
         .into_iter()
+        .map(|row| (row, true))
+        .chain(disabled.0.into_iter().map(|row| (row, false)))
         .enumerate()
-        .map(|(index, row)| plugins::Model {
+        .map(|(index, (row, enabled))| plugins::Model {
             id: format!("plugin-{index}"),
             service_id: "orders".into(),
             route_id: row.route.map(Into::into),
             name: row.name.into(),
             config: row.config,
-            enabled: true,
+            enabled,
         })
         .collect();
     let snapshot = Snapshot::compile(SnapshotRows {

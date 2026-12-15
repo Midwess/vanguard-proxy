@@ -41,6 +41,10 @@ macro_rules! schedule {
             on $crate::pipeline::Phase::Route {
                 async $crate::pipeline::route::select;
             }
+            // Plugin handlers follow Kong 3.9.5's priorities, highest first: correlation-id
+            // 100001, cors 2000, ip-restriction 990, request-size-limiting 951,
+            // rate-limiting 910, request-transformer 801, response-transformer 800.
+            // Handlers start in this order and a stop skips the rest (plugins::tests::order).
             on $crate::pipeline::Phase::Access {
                 async $crate::plugins::correlation_id::access;
                 async $crate::plugins::cors::access;

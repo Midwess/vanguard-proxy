@@ -297,3 +297,42 @@ async fn service_bodies_no_longer_accept_plugins() -> TestResult {
     })
     .await
 }
+
+#[tokio::test]
+#[ignore = "requires a migrated PostgreSQL instance; set DATABASE_URL"]
+async fn disabled_plugins_stay_out_of_the_routing_snapshot() -> TestResult {
+    use vanguard_postgres::routing::{Reader, SnapshotRows};
+
+    let config = vanguard_config::DatabaseConfig::from_env()?;
+    with_admin(async |admin| {
+        let service = admin.service().await;
+        let (status, created) = admin
+            .call(
+                Method::POST,
+                &format!("/services/{service}/plugins"),
+                Some(json!({"name": "correlation-id", "enabled": false})),
+            )
+            .await;
+        assert_eq!(status, StatusCode::CREATED, "{created}");
+        let id = created["id"].as_str().expect("id").to_owned();
+        let reader = Reader::connect(&config).await.expect("reader");
+        let loaded = |rows: Option<SnapshotRows>| {
+            rows.expect("snapshot")
+                .plugins
+                .iter()
+                .any(|plugin| plugin.id == id)
+        };
+        assert!(!loaded(reader.load(None).await.expect("load")));
+
+        let (status, _) = admin
+            .call(
+                Method::PATCH,
+                &format!("/plugins/{id}"),
+                Some(json!({"enabled": true})),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(loaded(reader.load(None).await.expect("load")));
+    })
+    .await
+}
