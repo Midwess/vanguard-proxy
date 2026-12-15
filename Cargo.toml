@@ -8,6 +8,7 @@ members = [
     "libs/sec",
     "libs/sec/stream-events",
     "proxy",
+    "sdk",
     "tools/loadgen",
 ]
 default-members = ["proxy"]
