@@ -134,4 +134,6 @@ pub async fn response(
 }
 
 #[cfg(test)]
+mod sdk_tests;
+#[cfg(test)]
 mod tests;

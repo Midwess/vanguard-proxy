@@ -481,6 +481,7 @@ dependencies = [
  "http 1.6.0",
  "http-body",
  "http-body-util",
+ "hyper",
  "hyper-util",
  "itoa",
  "matchit",
@@ -3498,6 +3499,7 @@ dependencies = [
 name = "vanguard-proxy"
 version = "0.1.0"
 dependencies = [
+ "axum",
  "env_logger",
  "futures-util",
  "http-body-util",
@@ -3518,12 +3520,14 @@ dependencies = [
  "tokio",
  "tokio-rustls",
  "tokio-util",
+ "tower",
  "uuid",
  "vanguard-admin",
  "vanguard-config",
  "vanguard-connection",
  "vanguard-plugins",
  "vanguard-postgres",
+ "vanguard-sdk",
  "webpki-roots",
 ]
 

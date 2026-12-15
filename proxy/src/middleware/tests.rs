@@ -377,3 +377,59 @@ async fn header_values_may_repeat_as_arrays() {
         })
         .await;
 }
+
+#[tokio::test]
+async fn a_streaming_grpc_call_is_approved_from_metadata_and_keeps_its_trailers() {
+    LocalSet::new()
+        .run_until(async {
+            let upstream = TestUpstream::start(Speaks::H2c, Duration::ZERO).await;
+            let callback = Callback::approving().await;
+            let gateway = Setup {
+                middleware: Some(binding(callback.addr, Some(&SECRET))),
+                ..Setup::to(format!("grpc://{}/", upstream.addr))
+            }
+            .gateway();
+            // A 1 MiB client-streaming call; the callback sees only its metadata.
+            let request = Request::builder()
+                .version(hyper::Version::HTTP_2)
+                .method("POST")
+                .uri("http://client.example/r/orders.v1.Orders/Upload")
+                .header("content-type", "application/grpc")
+                .header("x-want-grpc-status", "0")
+                .body(Bytes::from(vec![b'g'; 64 * 16 * 1024]))
+                .unwrap();
+            let response = gateway.handle(request, crate::fixtures::client()).await;
+            assert_eq!(response.status(), StatusCode::OK);
+            let collected = response.into_body().collect().await.unwrap();
+            assert_eq!(collected.trailers().expect("trailers")["grpc-status"], "0");
+            let echoed: Value = serde_json::from_slice(&collected.to_bytes()).unwrap();
+            assert_eq!(echoed["body_bytes"], 64 * 16 * 1024);
+            assert_eq!(upstream.observed.requests.get(), 1);
+            let calls = callback.received.borrow();
+            assert_eq!(calls.len(), 1);
+            assert_eq!(calls[0].body["path"], "/r/orders.v1.Orders/Upload");
+            assert!(calls[0].raw.len() < 1024, "metadata only");
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn a_missing_callback_endpoint_fails_closed() {
+    LocalSet::new()
+        .run_until(async {
+            let upstream = TestUpstream::start(Speaks::Http1, Duration::ZERO).await;
+            let missing = Callback::start(
+                StatusCode::NOT_FOUND,
+                json!({"message": "no route"}),
+                Duration::ZERO,
+            )
+            .await;
+            let gateway = bound(&upstream, binding(missing.addr, Some(&SECRET))).gateway();
+            assert_eq!(
+                send(&gateway, get("/r")).await.status,
+                StatusCode::BAD_GATEWAY
+            );
+            assert_eq!(upstream.observed.requests.get(), 0);
+        })
+        .await;
+}
