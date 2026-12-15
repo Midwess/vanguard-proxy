@@ -2,9 +2,11 @@
 
 pub mod prelude;
 
+pub mod acme_accounts;
 pub mod caller_group_networks;
 pub mod caller_groups;
 pub mod gateway_revision;
+pub mod managed_domains;
 pub mod middleware_bindings;
 pub mod plugins;
 pub mod proxy_instances;
@@ -13,3 +15,4 @@ pub mod replica_groups;
 pub mod replicas;
 pub mod routes;
 pub mod services;
+pub mod tls_certificates;

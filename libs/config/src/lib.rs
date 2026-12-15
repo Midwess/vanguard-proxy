@@ -3,9 +3,11 @@
 use std::env::{self, VarError};
 
 mod instance;
+mod managed_tls;
 mod proxy;
 mod tls;
 pub use instance::InstanceConfig;
+pub use managed_tls::{LETS_ENCRYPT, ManagedTlsConfig};
 pub use proxy::ProxyConfig;
 pub use tls::{CertificateFiles, TlsListenerConfig, TlsSettings};
 

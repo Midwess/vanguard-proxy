@@ -77,15 +77,26 @@ pub async fn purge_expired(db: &impl ConnectionTrait) -> Result<u64, DbErr> {
 
 /// `CURRENT_TIMESTAMP - duration`, computed by PostgreSQL.
 pub fn ago(duration: Duration) -> Expr {
+    Expr::current_timestamp().sub(interval(duration))
+}
+
+/// `CURRENT_TIMESTAMP + duration`, computed by PostgreSQL.
+pub fn from_now(duration: Duration) -> Expr {
+    Expr::current_timestamp().add(interval(duration))
+}
+
+/// A PostgreSQL interval of `duration`.
+fn interval(duration: Duration) -> Expr {
     // make_interval(years, months, weeks, days, hours, mins, secs)
-    let interval = Func::cust("make_interval").args([
-        Expr::val(0),
-        Expr::val(0),
-        Expr::val(0),
-        Expr::val(0),
-        Expr::val(0),
-        Expr::val(0),
-        Expr::val(duration.as_secs_f64()),
-    ]);
-    Expr::current_timestamp().sub(interval)
+    Func::cust("make_interval")
+        .args([
+            Expr::val(0),
+            Expr::val(0),
+            Expr::val(0),
+            Expr::val(0),
+            Expr::val(0),
+            Expr::val(0),
+            Expr::val(duration.as_secs_f64()),
+        ])
+        .into()
 }

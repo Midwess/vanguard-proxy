@@ -6,6 +6,7 @@ use std::time::Duration;
 use vanguard_config::DatabaseConfig;
 
 pub mod instances;
+pub mod managed_tls;
 #[path = "../migrations/mod.rs"]
 pub mod migrations;
 #[path = "../models/mod.rs"]
