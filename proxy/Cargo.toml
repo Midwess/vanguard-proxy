@@ -39,6 +39,7 @@ webpki = { package = "rustls-webpki", version = "0.103", default-features = fals
 libc = "0.2"
 
 [dev-dependencies]
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
 axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }
 rcgen = { version = "0.13", default-features = false, features = ["crypto", "pem", "ring"] }
 tempfile = "3"

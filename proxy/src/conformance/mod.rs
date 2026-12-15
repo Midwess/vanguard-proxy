@@ -260,7 +260,7 @@ pub async fn with_gateway(test: impl AsyncFnOnce(&Harness) -> TestResult) -> Tes
                 tls: TlsSettings {
                     listener: Some(TlsListenerConfig {
                         addr: ([127, 0, 0, 1], 0).into(),
-                        default_certificate: default,
+                        default_certificate: Some(default),
                         certificates: Vec::new(),
                     }),
                     upstream_ca_bundle: None,

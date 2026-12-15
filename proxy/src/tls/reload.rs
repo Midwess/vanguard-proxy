@@ -1,7 +1,9 @@
-//! Certificate reloads: on `SIGHUP`, load and validate the configured files again and
-//! publish the new set to every worker. A failed reload keeps the active set in service.
+//! Certificate reloads: rebuild the certificate set on `SIGHUP` (files), or when a new
+//! routing snapshot changes the managed certificates from PostgreSQL, and publish it to
+//! every worker. A failed reload keeps the active set in service.
 
-use super::{CertificateStore, server_config};
+use super::{CertificateStore, ManagedCertificate, server_config};
+use crate::routing::Snapshot;
 use rustls::ServerConfig;
 use std::{io, sync::Arc};
 use tokio::sync::{mpsc, oneshot, watch};
@@ -20,75 +22,95 @@ pub enum ReloadTriggers {
     Requests(mpsc::Receiver<ReloadRequest>),
 }
 
-/// Reloads on each trigger until `stop`.
+/// The open source of reload requests.
+enum Triggers {
+    #[cfg(unix)]
+    Hangup(tokio::signal::unix::Signal),
+    Requests(mpsc::Receiver<ReloadRequest>),
+    Closed,
+}
+
+impl Triggers {
+    fn open(triggers: ReloadTriggers) -> Self {
+        match triggers {
+            #[cfg(unix)]
+            ReloadTriggers::Hangup => {
+                use tokio::signal::unix::{SignalKind, signal};
+                match signal(SignalKind::hangup()) {
+                    Ok(hangups) => Triggers::Hangup(hangups),
+                    Err(error) => {
+                        log::error!(event = "tls.reload_unavailable", error:% = error; "cannot listen for SIGHUP; certificate files will not reload");
+                        Triggers::Closed
+                    }
+                }
+            }
+            #[cfg(not(unix))]
+            ReloadTriggers::Hangup => Triggers::Closed,
+            ReloadTriggers::Requests(requests) => Triggers::Requests(requests),
+        }
+    }
+
+    /// The next request: `Some(None)` for a signal, `None` once the source has closed.
+    async fn next(&mut self) -> Option<Option<ReloadRequest>> {
+        match self {
+            #[cfg(unix)]
+            Triggers::Hangup(hangups) => hangups.recv().await.map(|()| None),
+            Triggers::Requests(requests) => requests.recv().await.map(Some),
+            Triggers::Closed => std::future::pending().await,
+        }
+    }
+}
+
+/// Reloads on each trigger and each change of managed certificates until `stop`.
 pub async fn follow(
     settings: TlsListenerConfig,
     configs: watch::Sender<Arc<ServerConfig>>,
     triggers: ReloadTriggers,
+    mut snapshots: watch::Receiver<Arc<Snapshot>>,
     stop: CancellationToken,
 ) {
-    match triggers {
-        ReloadTriggers::Hangup => on_hangup(&settings, &configs, &stop).await,
-        ReloadTriggers::Requests(mut requests) => loop {
-            tokio::select! {
-                () = stop.cancelled() => return,
-                request = requests.recv() => match request {
-                    Some(done) => {
-                        let _ = done.send(reload(&settings, &configs));
-                    }
-                    None => return stop.cancelled().await,
-                },
-            }
-        },
-    }
-}
-
-#[cfg(unix)]
-async fn on_hangup(
-    settings: &TlsListenerConfig,
-    configs: &watch::Sender<Arc<ServerConfig>>,
-    stop: &CancellationToken,
-) {
-    use tokio::signal::unix::{SignalKind, signal};
-    let mut hangups = match signal(SignalKind::hangup()) {
-        Ok(hangups) => hangups,
-        Err(error) => {
-            log::error!(event = "tls.reload_unavailable", error:% = error; "cannot listen for SIGHUP; certificates will not reload");
-            return stop.cancelled().await;
-        }
-    };
+    let mut managed = Arc::clone(snapshots.borrow_and_update().certificates());
+    let mut triggers = Triggers::open(triggers);
     loop {
         tokio::select! {
             () = stop.cancelled() => return,
-            received = hangups.recv() => match received {
-                Some(()) => {
-                    let _ = reload(settings, configs);
+            request = triggers.next() => match request {
+                Some(done) => {
+                    let result = reload(&settings, &configs, &managed);
+                    if let Some(done) = done {
+                        let _ = done.send(result);
+                    }
                 }
-                None => return stop.cancelled().await,
+                None => triggers = Triggers::Closed,
             },
+            changed = snapshots.changed() => {
+                if changed.is_err() {
+                    return stop.cancelled().await;
+                }
+                let next = Arc::clone(snapshots.borrow_and_update().certificates());
+                if next != managed {
+                    managed = next;
+                    let _ = reload(&settings, &configs, &managed);
+                }
+            }
         }
     }
-}
-
-#[cfg(not(unix))]
-async fn on_hangup(
-    _: &TlsListenerConfig,
-    _: &watch::Sender<Arc<ServerConfig>>,
-    stop: &CancellationToken,
-) {
-    stop.cancelled().await;
 }
 
 /// Validates the whole set before publishing it; errors name files, never key material.
 fn reload(
     settings: &TlsListenerConfig,
     configs: &watch::Sender<Arc<ServerConfig>>,
+    managed: &[ManagedCertificate],
 ) -> io::Result<()> {
-    let loaded = CertificateStore::load(settings).and_then(|store| server_config(Arc::new(store)));
+    let loaded = CertificateStore::build(settings, managed).and_then(|store| {
+        let served = store.len();
+        server_config(Arc::new(store)).map(|config| (config, served))
+    });
     match loaded {
-        Ok(config) => {
+        Ok((config, served)) => {
             configs.send_replace(config);
-            log::info!(event = "tls.certificates_reloaded", certificates = settings.certificates.len() + 1; "HTTPS certificates reloaded");
+            log::info!(event = "tls.certificates_reloaded", certificates = served, managed = managed.len(); "HTTPS certificates reloaded");
             Ok(())
         }
         Err(error) => {

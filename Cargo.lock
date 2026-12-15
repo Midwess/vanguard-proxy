@@ -3841,6 +3841,7 @@ name = "vanguard-proxy"
 version = "0.1.0"
 dependencies = [
  "axum",
+ "chrono",
  "env_logger",
  "futures-util",
  "http-body-util",
