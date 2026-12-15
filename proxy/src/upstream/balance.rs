@@ -13,8 +13,11 @@ use std::collections::{HashMap, HashSet};
 pub struct Balancer {
     /// The newest snapshot revision the state was pruned against.
     revision: Option<i64>,
-    routes: HashMap<Box<str>, HashMap<i32, HashMap<Box<str>, i64>>>,
+    routes: HashMap<Box<str>, TierCursors>,
 }
+
+/// Current weights by tier priority, then replica ID.
+type TierCursors = HashMap<i32, HashMap<Box<str>, i64>>;
 
 impl Balancer {
     /// Chooses a replica from the highest tier with an eligible replica.

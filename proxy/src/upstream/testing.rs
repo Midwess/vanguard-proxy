@@ -1,7 +1,13 @@
 //! A local upstream for tests: answers every request with JSON describing what it received.
 
-use http_body_util::{BodyExt, Full};
-use hyper::{Request, Response, body::Bytes, server::conn, service::service_fn};
+use http_body_util::{BodyExt, StreamBody};
+use hyper::{
+    HeaderMap, Request, Response,
+    body::{Bytes, Frame},
+    header::HeaderValue,
+    server::conn,
+    service::service_fn,
+};
 use hyper_util::rt::TokioIo;
 use std::{cell::Cell, convert::Infallible, net::SocketAddr, rc::Rc, time::Duration};
 use tokio::net::TcpListener;
@@ -70,8 +76,14 @@ impl TestUpstream {
     }
 }
 
-async fn describe(request: Request<hyper::body::Incoming>) -> Response<Full<Bytes>> {
+type Frames = std::vec::IntoIter<Result<Frame<Bytes>, Infallible>>;
+pub type DescribedBody = StreamBody<futures_util::stream::Iter<Frames>>;
+
+/// Answers with a JSON description; a request with `x-want-trailers` also gets
+/// `grpc-status: 0` trailers, the way a gRPC server ends a call.
+async fn describe(request: Request<hyper::body::Incoming>) -> Response<DescribedBody> {
     let (head, body) = request.into_parts();
+    let want_trailers = head.headers.contains_key("x-want-trailers");
     let body = body
         .collect()
         .await
@@ -94,7 +106,14 @@ async fn describe(request: Request<hyper::body::Incoming>) -> Response<Full<Byte
         "headers": headers,
         "body_bytes": body.len(),
     });
-    Response::new(Full::new(Bytes::from(description.to_string())))
+    let mut frames = vec![Ok(Frame::data(Bytes::from(description.to_string())))];
+    if want_trailers {
+        let mut trailers = HeaderMap::new();
+        trailers.insert("grpc-status", HeaderValue::from_static("0"));
+        trailers.insert("grpc-message", HeaderValue::from_static("done"));
+        frames.push(Ok(Frame::trailers(trailers)));
+    }
+    Response::new(StreamBody::new(futures_util::stream::iter(frames)))
 }
 
 #[derive(Clone, Copy)]

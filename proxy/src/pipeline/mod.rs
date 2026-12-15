@@ -14,19 +14,23 @@ mod tests;
 pub use phase::Phase;
 
 use crate::{
-    body::{Completion, OpenExchange},
+    body::{Completion, OpenExchange, RequestBody, ResponseBody},
     routing::Router,
-    upstream::headers::remove_hop_by_hop,
+    upstream::{
+        forward::{ForwardError, forward},
+        headers::remove_hop_by_hop,
+        pool::Pool,
+    },
 };
 use exchange::{
-    LocalReply, LocalResponse, MatchedRoute, Outcome, RequestHead, RequestTimings, ResponseHead,
-    Termination,
+    LocalReply, LocalResponse, MatchedRoute, Outcome, PluginState, RequestHead, RequestTimings,
+    ResponseHead, Termination, UpstreamTarget,
 };
 use futures_util::FutureExt;
 use http_body_util::Full;
-use hyper::{Method, Request, Response, StatusCode, body::Bytes};
+use hyper::{Method, Request, Response, StatusCode};
 use sec::{Components, Orchestrator};
-use std::{mem, net::IpAddr, rc::Rc, time::Instant};
+use std::{cell::RefCell, mem, net::IpAddr, rc::Rc, time::Instant};
 
 /// The built-in schedule. Handler order within a phase follows Kong plugin priorities.
 /// Tests substitute their own `Balance` handler to observe the upstream request.
@@ -57,7 +61,7 @@ pub(crate) use schedule;
 /// Phases that run before a response exists, in order, until one answers locally.
 const REQUEST_PHASES: [Phase; 3] = [Phase::Route, Phase::Access, Phase::Balance];
 
-pub type ResponseBody = Completion<Full<Bytes>>;
+pub type Body = Completion<ResponseBody>;
 
 pub struct RequestPipeline {
     schedule: Orchestrator,
@@ -84,28 +88,30 @@ impl RequestPipeline {
     ///
     /// The exchange exists before the first poll, so a request Hyper drops early (a client
     /// that left) still ends with exactly one completion.
-    pub fn handle<B>(
+    pub fn handle<B: Into<RequestBody>>(
         self: &Rc<Self>,
         request: Request<B>,
         peer: IpAddr,
-    ) -> impl Future<Output = Response<ResponseBody>> + use<B> {
+    ) -> impl Future<Output = Response<Body>> + use<B> {
         let received = Instant::now();
-        let (parts, _body) = request.into_parts();
+        let (parts, body) = request.into_parts();
         let head_only = parts.method == Method::HEAD;
         let mut components = Components::default();
         components.insert_bundle((
-            RequestHead { parts, peer },
+            RequestHead::new(parts, peer),
             MatchedRoute::default(),
             LocalResponse::default(),
             ResponseHead::default(),
             RequestTimings { received },
             Termination::default(),
+            UpstreamTarget::default(),
+            PluginState::default(),
         ));
         let open = OpenExchange::new(Rc::clone(self), components, head_only);
-        Rc::clone(self).run(open)
+        Rc::clone(self).run(open, body.into())
     }
 
-    async fn run(self: Rc<Self>, mut open: OpenExchange) -> Response<ResponseBody> {
+    async fn run(self: Rc<Self>, mut open: OpenExchange, body: RequestBody) -> Response<Body> {
         let exchange = open.components();
         let world = self.router.world();
 
@@ -130,23 +136,56 @@ impl RequestPipeline {
                 break;
             }
         }
-        let LocalReply {
-            status,
-            headers,
-            body,
-        } = reply.unwrap_or_else(|| {
-            ::log::error!(event = "proxy.pipeline_failed", error = "no phase produced a response"; "request pipeline failed");
-            unexpected_error()
-        });
-        ::log::debug!(event = "proxy.local_response", status = status.as_u16(); "answered locally");
+        let (head, body) = match reply {
+            Some(reply) => local(reply),
+            None => match self.forward(exchange, body).await {
+                Ok(response) => {
+                    let (parts, body) = response.into_parts();
+                    let head = ResponseHead {
+                        status: parts.status,
+                        headers: parts.headers,
+                    };
+                    (head, ResponseBody::Upstream(body))
+                }
+                Err(error) => local(forward_error(error)),
+            },
+        };
 
-        let (status, headers) = self
-            .respond(exchange, ResponseHead { status, headers })
-            .await;
-        let mut response = Response::new(Completion::new(Full::new(body), open));
+        let (status, headers) = self.respond(exchange, head).await;
+        let mut response = Response::new(Completion::new(body, open));
         *response.status_mut() = status;
         *response.headers_mut() = headers;
         response
+    }
+
+    /// Sends the request to the replica `Balance` chose.
+    async fn forward(
+        &self,
+        exchange: &mut Components,
+        body: RequestBody,
+    ) -> Result<Response<hyper::body::Incoming>, ForwardError> {
+        let (route, target) = {
+            let matched = exchange.read::<MatchedRoute>();
+            let target = exchange.read::<UpstreamTarget>();
+            match (matched, target) {
+                (Ok(matched), Ok(target)) => (matched.get().cloned(), target.get()),
+                _ => (None, None),
+            }
+        };
+        let (Some(route), Some((replica, address))) = (route, target) else {
+            ::log::error!(event = "proxy.pipeline_failed", error = "no phase produced a response"; "request pipeline failed");
+            return Err(ForwardError::InvalidTarget);
+        };
+        let parts = match exchange.write::<RequestHead>() {
+            Ok(mut head) => head.take_parts(),
+            Err(_) => return Err(ForwardError::InvalidTarget),
+        };
+        let pool = self
+            .router
+            .world()
+            .resource::<RefCell<Pool>>()
+            .map_err(|_| ForwardError::InvalidTarget)?;
+        forward(&pool, &route, route.replica(replica), address, parts, body).await
     }
 
     /// Stores the response head in the exchange, lets `Response` handlers edit it for a
@@ -203,6 +242,34 @@ impl RequestPipeline {
             }
         }
     }
+}
+
+fn local(reply: LocalReply) -> (ResponseHead, ResponseBody) {
+    ::log::debug!(event = "proxy.local_response", status = reply.status.as_u16(); "answered locally");
+    let head = ResponseHead {
+        status: reply.status,
+        headers: reply.headers,
+    };
+    (head, ResponseBody::Local(Full::new(reply.body)))
+}
+
+/// Kong's local responses for upstream failures.
+fn forward_error(error: ForwardError) -> LocalReply {
+    let (status, message) = match &error {
+        ForwardError::Timeout => (
+            StatusCode::GATEWAY_TIMEOUT,
+            "The upstream server is timing out",
+        ),
+        ForwardError::Connect(_) | ForwardError::Upstream(_) | ForwardError::Unsupported(_) => (
+            StatusCode::BAD_GATEWAY,
+            "An invalid response was received from the upstream server",
+        ),
+        ForwardError::InvalidTarget => return unexpected_error(),
+    };
+    ::log::warn!(event = "proxy.upstream_failed", status = status.as_u16(), error:% = error; "upstream request failed");
+    let mut local = LocalResponse::default();
+    local.message(status, message);
+    local.take().expect("message sets a reply")
 }
 
 fn unexpected_error() -> LocalReply {

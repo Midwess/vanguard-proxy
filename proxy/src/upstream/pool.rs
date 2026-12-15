@@ -62,13 +62,6 @@ impl Sender {
             }
         }
     }
-
-    fn is_closed(&self) -> bool {
-        match self {
-            Sender::Http1(sender) => sender.is_closed(),
-            Sender::Http2(sender) => sender.is_closed(),
-        }
-    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -110,6 +103,7 @@ pub struct Pool {
 }
 
 impl Pool {
+    #[cfg(test)]
     pub fn new(limits: PoolLimits) -> Self {
         Self {
             limits,

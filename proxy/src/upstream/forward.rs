@@ -1,0 +1,174 @@
+//! Sends a matched request to its chosen replica and returns the upstream response head.
+//!
+//! The request head is moved, never copied, and the body is handed to Hyper unread, so
+//! bytes stream with Hyper's backpressure in both directions.
+
+use super::{
+    headers::remove_hop_by_hop,
+    pool::{self, Origin, Pool, Protocol},
+};
+use crate::{
+    body::RequestBody,
+    routing::{Replica, Scheme, SelectedRoute},
+};
+use hyper::{
+    Request, Response, Uri, Version,
+    body::Incoming,
+    header::{HOST, HeaderValue},
+    http::{request, uri::Authority},
+};
+use std::{
+    cell::RefCell,
+    io,
+    net::SocketAddr,
+    time::{Duration, Instant},
+};
+use tokio::time::timeout;
+
+/// Why no upstream response head arrived. Each maps to Kong's local response.
+#[derive(Debug)]
+pub enum ForwardError {
+    /// No connection could be made (refused, unreachable, connect timeout).
+    Connect(io::Error),
+    /// The upstream took longer than the read timeout to send a response head.
+    Timeout,
+    /// The connection failed after the request started.
+    Upstream(hyper::Error),
+    /// The replica needs a transport this build does not have yet (TLS).
+    Unsupported(Scheme),
+    /// The forwarded URI could not be built.
+    InvalidTarget,
+}
+
+impl std::fmt::Display for ForwardError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ForwardError::Connect(error) => write!(formatter, "connect failed: {error}"),
+            ForwardError::Timeout => {
+                formatter.write_str("no response head before the read timeout")
+            }
+            ForwardError::Upstream(error) => {
+                write!(formatter, "upstream connection failed: {error}")
+            }
+            ForwardError::Unsupported(scheme) => {
+                write!(
+                    formatter,
+                    "{scheme:?} replicas need TLS, which is not available yet"
+                )
+            }
+            ForwardError::InvalidTarget => {
+                formatter.write_str("could not build the upstream request")
+            }
+        }
+    }
+}
+
+/// Forwards `parts` and `body` to `address`, a resolved address of `replica`.
+pub async fn forward(
+    pool: &RefCell<Pool>,
+    route: &SelectedRoute,
+    replica: &Replica,
+    address: SocketAddr,
+    parts: request::Parts,
+    body: RequestBody,
+) -> Result<Response<Incoming>, ForwardError> {
+    let protocol = match replica.destination.scheme {
+        Scheme::Http => Protocol::Http1,
+        Scheme::Grpc => Protocol::H2c,
+        scheme @ (Scheme::Https | Scheme::Grpcs) => return Err(ForwardError::Unsupported(scheme)),
+    };
+    let request = upstream_request(route, replica, protocol, parts, body)?;
+    let service = route.matched().service;
+    let connect_timeout = millis(service.connect_timeout_ms);
+    let read_timeout = millis(service.read_timeout_ms);
+
+    let origin = Origin { address, protocol };
+    let checked_out = pool.borrow_mut().checkout(origin, Instant::now());
+    let mut sender = match checked_out {
+        Some(sender) => sender,
+        None => pool::connect(origin, connect_timeout)
+            .await
+            .map_err(ForwardError::Connect)?,
+    };
+    sender.ready().await.map_err(ForwardError::Upstream)?;
+    let response = sender.send(request);
+    // HTTP/1.1 connections become ready again when this response's body ends.
+    pool.borrow_mut().checkin(origin, sender, Instant::now());
+    let mut response = timeout(read_timeout, response)
+        .await
+        .map_err(|_| ForwardError::Timeout)?
+        .map_err(ForwardError::Upstream)?;
+    remove_hop_by_hop(response.headers_mut());
+    Ok(response)
+}
+
+fn millis(value: i32) -> Duration {
+    Duration::from_millis(u64::try_from(value).unwrap_or(1))
+}
+
+/// Rewrites the client's head for the replica: path, authority, and protocol version.
+fn upstream_request(
+    route: &SelectedRoute,
+    replica: &Replica,
+    protocol: Protocol,
+    mut parts: request::Parts,
+    body: RequestBody,
+) -> Result<Request<RequestBody>, ForwardError> {
+    let matched = route.matched();
+    let path = parts.uri.path();
+    let remaining = match matched.path_prefix {
+        Some(prefix) if matched.strip_path => path.strip_prefix(prefix).unwrap_or(path),
+        _ => path,
+    };
+    let base = &*replica.destination.base_path;
+    let query = parts.uri.query();
+    let mut target =
+        String::with_capacity(base.len() + remaining.len() + query.map_or(0, str::len) + 2);
+    target.push_str(base);
+    if !remaining.starts_with('/') {
+        target.push('/');
+    }
+    target.push_str(remaining);
+    if let Some(query) = query {
+        target.push('?');
+        target.push_str(query);
+    }
+
+    let authority = matched
+        .preserve_host
+        .then(|| client_authority(&parts))
+        .flatten()
+        .unwrap_or_else(|| replica.destination.authority.clone());
+
+    match protocol {
+        Protocol::Http1 => {
+            parts.uri = target.parse().map_err(|_| ForwardError::InvalidTarget)?;
+            parts.version = Version::HTTP_11;
+            let host = HeaderValue::from_str(authority.as_str())
+                .map_err(|_| ForwardError::InvalidTarget)?;
+            parts.headers.insert(HOST, host);
+        }
+        Protocol::H2c => {
+            parts.uri = Uri::builder()
+                .scheme("http")
+                .authority(authority)
+                .path_and_query(target)
+                .build()
+                .map_err(|_| ForwardError::InvalidTarget)?;
+            parts.version = Version::HTTP_2;
+            // HTTP/2 carries the authority as `:authority`.
+            parts.headers.remove(HOST);
+        }
+    }
+    Ok(Request::from_parts(parts, body))
+}
+
+/// The authority the client addressed: the request URI's (HTTP/2) or its `Host` header.
+fn client_authority(parts: &request::Parts) -> Option<Authority> {
+    parts.uri.authority().cloned().or_else(|| {
+        parts
+            .headers
+            .get(HOST)
+            .and_then(|host| Authority::try_from(host.as_bytes()).ok())
+    })
+}

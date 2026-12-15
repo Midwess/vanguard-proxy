@@ -2,6 +2,8 @@
 
 mod completion;
 mod request;
+mod response;
 
 pub use completion::{Completion, OpenExchange};
 pub use request::RequestBody;
+pub use response::ResponseBody;

@@ -1,24 +1,47 @@
 //! Per-request components shared by the phase handlers of one exchange.
 
-use crate::{plugins::RoutePlugins, routing::SelectedRoute};
+use crate::{
+    plugins::RoutePlugins,
+    routing::{ReplicaIndex, SelectedRoute},
+};
 use hyper::{
     HeaderMap, Method, StatusCode,
     body::Bytes,
     header::{CONTENT_TYPE, HeaderValue},
     http::request,
 };
-use std::{net::IpAddr, time::Instant};
+use std::{
+    net::{IpAddr, SocketAddr},
+    time::Instant,
+};
 
 /// The client's request head, moved out of Hyper's request without copying headers.
-/// The body never enters the exchange; it stays with the forwarder.
+/// The body never enters the exchange; it stays with the forwarder. When the request is
+/// forwarded, `parts` moves into the upstream request; `method` stays for logging.
 pub struct RequestHead {
     pub parts: request::Parts,
     pub peer: IpAddr,
+    method: Method,
 }
 
 impl RequestHead {
+    pub fn new(parts: request::Parts, peer: IpAddr) -> Self {
+        let method = parts.method.clone();
+        Self {
+            parts,
+            peer,
+            method,
+        }
+    }
+
     pub fn method(&self) -> &Method {
-        &self.parts.method
+        &self.method
+    }
+
+    /// Moves the head out for the upstream request, leaving an empty one behind.
+    pub fn take_parts(&mut self) -> request::Parts {
+        let (empty, ()) = hyper::Request::new(()).into_parts();
+        std::mem::replace(&mut self.parts, empty)
     }
 
     pub fn headers(&self) -> &HeaderMap {
@@ -143,4 +166,25 @@ impl Termination {
     pub fn outcome(&self) -> Outcome {
         self.0.unwrap_or(Outcome::Finished)
     }
+}
+
+/// The replica and address chosen in the `Balance` phase.
+#[derive(Default)]
+pub struct UpstreamTarget(Option<(ReplicaIndex, SocketAddr)>);
+
+impl UpstreamTarget {
+    pub fn set(&mut self, replica: ReplicaIndex, address: SocketAddr) {
+        self.0 = Some((replica, address));
+    }
+
+    pub fn get(&self) -> Option<(ReplicaIndex, SocketAddr)> {
+        self.0
+    }
+}
+
+/// Values plugins keep between phases, like Kong's `kong.ctx.plugin`. The request head
+/// is gone once forwarded, so `Response` handlers read what `Access` handlers kept here.
+#[derive(Default)]
+pub struct PluginState {
+    pub correlation_id: Option<HeaderValue>,
 }

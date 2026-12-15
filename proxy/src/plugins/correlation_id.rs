@@ -5,7 +5,7 @@
 //! response handler echoes the same value, generating one when access did not run.
 //! Intentional differences are listed in `vanguard_plugins::correlation_id`.
 
-use crate::pipeline::exchange::{MatchedRoute, RequestHead, ResponseHead};
+use crate::pipeline::exchange::{MatchedRoute, PluginState, RequestHead, ResponseHead};
 use hyper::header::{HeaderName, HeaderValue};
 use sec::{Flow, Mut, Read, Res};
 use std::{cell::Cell, io};
@@ -72,21 +72,30 @@ fn present<'a>(head: &'a RequestHead, name: &HeaderName) -> Option<&'a HeaderVal
 pub async fn access(
     matched: Read<'_, MatchedRoute>,
     mut head: Mut<'_, RequestHead>,
+    mut state: Mut<'_, PluginState>,
     ids: Res<'_, RequestIds>,
 ) -> sec::Result<Flow> {
     let Some(config) = matched.plugins().correlation_id() else {
         return Ok(Flow::Continue);
     };
-    if present(&head, &config.header_name).is_none() {
-        let id = ids.generate(config.generator);
-        head.headers_mut().insert(config.header_name.clone(), id);
-    }
+    let id = match present(&head, &config.header_name) {
+        Some(id) => id.clone(),
+        None => {
+            let id = ids.generate(config.generator);
+            head.headers_mut()
+                .insert(config.header_name.clone(), id.clone());
+            id
+        }
+    };
+    // The request head moves upstream; `response` echoes from here.
+    state.correlation_id = Some(id);
     Ok(Flow::Continue)
 }
 
 pub async fn response(
     matched: Read<'_, MatchedRoute>,
     head: Read<'_, RequestHead>,
+    state: Read<'_, PluginState>,
     mut response: Mut<'_, ResponseHead>,
     ids: Res<'_, RequestIds>,
 ) -> sec::Result<()> {
@@ -97,9 +106,9 @@ pub async fn response(
     else {
         return Ok(());
     };
-    let id = match present(&head, &config.header_name) {
-        Some(id) => id.clone(),
-        None => ids.generate(config.generator),
+    let id = match (&state.correlation_id, present(&head, &config.header_name)) {
+        (Some(id), _) | (None, Some(id)) => id.clone(),
+        (None, None) => ids.generate(config.generator),
     };
     response.headers.insert(config.header_name.clone(), id);
     Ok(())

@@ -39,6 +39,8 @@ struct Route {
     plugins: RoutePlugins,
     /// Replica tiers, highest priority first; empty tiers are omitted.
     tiers: Box<[Tier]>,
+    strip_path: bool,
+    preserve_host: bool,
 }
 
 pub struct Matched<'a> {
@@ -46,9 +48,13 @@ pub struct Matched<'a> {
     pub route: &'a str,
     pub route_id: &'a str,
     pub plugins: &'a RoutePlugins,
+    pub path_prefix: Option<&'a str>,
+    pub strip_path: bool,
+    pub preserve_host: bool,
 }
 
 /// Owns the snapshot revision used to choose a route for this request.
+#[derive(Clone)]
 pub struct SelectedRoute {
     snapshot: Arc<Snapshot>,
     index: usize,
@@ -228,6 +234,9 @@ impl Snapshot {
             route: &route.name,
             route_id: &route.id,
             plugins: &route.plugins,
+            path_prefix: route.path_prefix.as_deref(),
+            strip_path: route.strip_path,
+            preserve_host: route.preserve_host,
         }
     }
 }
@@ -304,6 +313,8 @@ impl Route {
             caller_group,
             plugins,
             tiers,
+            strip_path: route.strip_path,
+            preserve_host: route.preserve_host,
         })
     }
 
@@ -346,12 +357,15 @@ fn matches_host(expected: &Authority, actual: &str) -> bool {
     expected.host().eq_ignore_ascii_case(hostname)
 }
 
+/// Each route's priority tiers, by route ID.
+type RouteTiers = HashMap<String, Box<[Tier]>>;
+
 /// Parses every replica and groups each route's replicas into priority tiers.
 fn compile_tiers(
     rows: &mut [replicas::Model],
     groups: &[replica_groups::Model],
     memberships: &[replica_group_memberships::Model],
-) -> io::Result<(Box<[Replica]>, HashMap<String, Box<[Tier]>>)> {
+) -> io::Result<(Box<[Replica]>, RouteTiers)> {
     // Sorted so a tier lists its replicas in a stable order.
     rows.sort_unstable_by(|a, b| (&a.service_id, &a.id).cmp(&(&b.service_id, &b.id)));
     let mut indices = HashMap::with_capacity(rows.len());

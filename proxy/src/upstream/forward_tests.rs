@@ -1,0 +1,280 @@
+//! Forwarding through the production schedule to a local upstream.
+
+use super::testing::{Speaks, TestUpstream};
+use crate::{
+    pipeline::RequestPipeline,
+    routing::{Router, Snapshot},
+};
+use http_body_util::BodyExt;
+use hyper::{HeaderMap, Request, StatusCode, body::Bytes};
+use serde_json::{Value, json};
+use std::{net::SocketAddr, rc::Rc, sync::Arc, time::Duration};
+use tokio::task::LocalSet;
+use vanguard_postgres::{
+    models::{plugins, replica_group_memberships, replica_groups, replicas, routes},
+    routing::SnapshotRows,
+};
+
+struct Setup {
+    url: String,
+    strip_path: bool,
+    preserve_host: bool,
+    plugins: Vec<plugins::Model>,
+    with_replica: bool,
+}
+
+impl Setup {
+    fn to(url: impl Into<String>) -> Self {
+        Self {
+            url: url.into(),
+            strip_path: false,
+            preserve_host: false,
+            plugins: Vec::new(),
+            with_replica: true,
+        }
+    }
+
+    fn gateway(self) -> Rc<RequestPipeline> {
+        let mut rows = SnapshotRows {
+            revision: 1,
+            services: vec![crate::fixtures::service()],
+            routes: vec![routes::Model {
+                id: "r".into(),
+                path_prefix: Some("/r".into()),
+                strip_path: self.strip_path,
+                preserve_host: self.preserve_host,
+                ..crate::fixtures::route()
+            }],
+            plugins: self.plugins,
+            ..Default::default()
+        };
+        if self.with_replica {
+            rows.replica_groups.push(replica_groups::Model {
+                id: "g".into(),
+                service_id: "service".into(),
+                route_id: "r".into(),
+                name: "g".into(),
+                priority: 0,
+            });
+            rows.replicas.push(replicas::Model {
+                service_id: "service".into(),
+                id: "replica".into(),
+                ip: None,
+                url: self.url,
+                weight: 1,
+            });
+            rows.memberships.push(replica_group_memberships::Model {
+                service_id: "service".into(),
+                replica_id: "replica".into(),
+                replica_group_id: "g".into(),
+            });
+        }
+        let router = Router::new(Arc::new(Snapshot::compile(rows).unwrap()));
+        Rc::new(RequestPipeline::new(router).unwrap())
+    }
+}
+
+struct Reply {
+    status: StatusCode,
+    headers: HeaderMap,
+    body: Value,
+}
+
+async fn send(gateway: &Rc<RequestPipeline>, request: Request<Bytes>) -> Reply {
+    let response = gateway.handle(request, "192.0.2.10".parse().unwrap()).await;
+    let status = response.status();
+    let headers = response.headers().clone();
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    Reply {
+        status,
+        headers,
+        body: serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+    }
+}
+
+fn get(path: &str) -> Request<Bytes> {
+    Request::builder()
+        .uri(path)
+        .header("host", "client.example")
+        .body(Bytes::new())
+        .unwrap()
+}
+
+fn base(upstream: &TestUpstream, scheme: &str) -> String {
+    format!("{scheme}://{}/base", upstream.addr)
+}
+
+#[tokio::test]
+async fn forwards_method_path_query_and_body_untouched() {
+    LocalSet::new()
+        .run_until(async {
+            let upstream = TestUpstream::start(Speaks::Http1, Duration::ZERO).await;
+            let gateway = Setup::to(base(&upstream, "http")).gateway();
+            let request = Request::builder()
+                .method("POST")
+                .uri("/r/items?a=1&b=two")
+                .header("host", "client.example")
+                .header("x-end-to-end", "kept")
+                .body(Bytes::from_static(b"hello upstream"))
+                .unwrap();
+            let reply = send(&gateway, request).await;
+            assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+            assert_eq!(reply.body["method"], "POST");
+            assert_eq!(reply.body["uri"], "/base/r/items?a=1&b=two");
+            assert_eq!(reply.body["version"], "HTTP/1.1");
+            assert_eq!(reply.body["body_bytes"], 14);
+            assert_eq!(reply.body["headers"]["host"], upstream.addr.to_string());
+            assert_eq!(reply.body["headers"]["x-end-to-end"], "kept");
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn strip_path_removes_the_matched_prefix() {
+    LocalSet::new()
+        .run_until(async {
+            let upstream = TestUpstream::start(Speaks::Http1, Duration::ZERO).await;
+            let gateway = Setup {
+                strip_path: true,
+                ..Setup::to(base(&upstream, "http"))
+            }
+            .gateway();
+            assert_eq!(
+                send(&gateway, get("/r/items?x=1")).await.body["uri"],
+                "/base/items?x=1"
+            );
+            assert_eq!(send(&gateway, get("/r")).await.body["uri"], "/base/");
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn preserve_host_forwards_the_client_host() {
+    LocalSet::new()
+        .run_until(async {
+            let upstream = TestUpstream::start(Speaks::Http1, Duration::ZERO).await;
+            let gateway = Setup {
+                preserve_host: true,
+                ..Setup::to(base(&upstream, "http"))
+            }
+            .gateway();
+            let reply = send(&gateway, get("/r")).await;
+            assert_eq!(reply.body["headers"]["host"], "client.example");
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn grpc_replicas_receive_h2c_with_the_replica_authority() {
+    LocalSet::new()
+        .run_until(async {
+            let upstream = TestUpstream::start(Speaks::H2c, Duration::ZERO).await;
+            let gateway = Setup::to(format!("grpc://{}/", upstream.addr)).gateway();
+            let request = Request::builder()
+                .method("POST")
+                .uri("/r/orders.v1.Orders/Get")
+                .header("host", "client.example")
+                .header("content-type", "application/grpc")
+                .header("te", "trailers")
+                .body(Bytes::from_static(b"\0\0\0\0\0"))
+                .unwrap();
+            let reply = send(&gateway, request).await;
+            assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+            assert_eq!(reply.body["version"], "HTTP/2.0");
+            assert_eq!(
+                reply.body["uri"],
+                format!("http://{}/r/orders.v1.Orders/Get", upstream.addr)
+            );
+            assert_eq!(reply.body["headers"]["te"], "trailers");
+            assert_eq!(reply.body["body_bytes"], 5);
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn response_plugins_apply_to_upstream_responses() {
+    LocalSet::new()
+        .run_until(async {
+            let upstream = TestUpstream::start(Speaks::Http1, Duration::ZERO).await;
+            let gateway = Setup {
+                plugins: vec![plugins::Model {
+                    id: "p".into(),
+                    service_id: "service".into(),
+                    route_id: None,
+                    name: "correlation-id".into(),
+                    config: json!({"echo_downstream": true}),
+                    enabled: true,
+                }],
+                ..Setup::to(base(&upstream, "http"))
+            }
+            .gateway();
+            let reply = send(&gateway, get("/r")).await;
+            assert_eq!(reply.status, StatusCode::OK);
+            let sent = reply.body["headers"]["kong-request-id"].as_str().unwrap();
+            assert_eq!(reply.headers["kong-request-id"], sent);
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn a_route_without_replicas_answers_503() {
+    LocalSet::new()
+        .run_until(async {
+            let gateway = Setup {
+                with_replica: false,
+                ..Setup::to("http://127.0.0.1:9/")
+            }
+            .gateway();
+            assert_eq!(
+                send(&gateway, get("/r")).await.status,
+                StatusCode::SERVICE_UNAVAILABLE
+            );
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn a_refused_connection_answers_kongs_502() {
+    LocalSet::new()
+        .run_until(async {
+            let closed: SocketAddr = {
+                let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+                listener.local_addr().unwrap()
+            };
+            let gateway = Setup::to(format!("http://{closed}/")).gateway();
+            let reply = send(&gateway, get("/r")).await;
+            assert_eq!(reply.status, StatusCode::BAD_GATEWAY);
+            assert_eq!(
+                reply.body,
+                json!({"message": "An invalid response was received from the upstream server"})
+            );
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn grpc_trailers_reach_the_client_unchanged() {
+    LocalSet::new()
+        .run_until(async {
+            let upstream = TestUpstream::start(Speaks::H2c, Duration::ZERO).await;
+            let gateway = Setup::to(format!("grpc://{}/", upstream.addr)).gateway();
+            let request = Request::builder()
+                .method("POST")
+                .uri("/r/orders.v1.Orders/Get")
+                .header("content-type", "application/grpc")
+                .header("te", "trailers")
+                .header("x-want-trailers", "1")
+                .body(Bytes::new())
+                .unwrap();
+            let response = gateway.handle(request, "192.0.2.10".parse().unwrap()).await;
+            assert_eq!(response.status(), StatusCode::OK);
+            let collected = response.into_body().collect().await.unwrap();
+            let trailers = collected
+                .trailers()
+                .expect("trailers reached the client")
+                .clone();
+            assert_eq!(trailers["grpc-status"], "0");
+            assert_eq!(trailers["grpc-message"], "done");
+        })
+        .await;
+}

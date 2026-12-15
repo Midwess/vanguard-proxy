@@ -2,6 +2,9 @@
 
 pub(crate) mod balance;
 pub(crate) mod dns;
+pub(crate) mod forward;
+#[cfg(test)]
+mod forward_tests;
 pub(crate) mod headers;
 pub(crate) mod pool;
 #[cfg(test)]
