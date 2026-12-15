@@ -186,3 +186,55 @@ fn rejects_configuration_that_is_not_an_object() {
         );
     }
 }
+
+mod cors {
+    use super::*;
+
+    #[test]
+    fn fills_kong_defaults() {
+        let config = validate("cors", &json!({})).unwrap();
+        assert_eq!(
+            config.to_json(),
+            json!({
+                "origins": null, "headers": null, "exposed_headers": null,
+                "methods": ["GET", "HEAD", "PUT", "PATCH", "POST", "DELETE", "OPTIONS", "TRACE", "CONNECT"],
+                "max_age": null, "credentials": false, "private_network": false,
+                "preflight_continue": false
+            })
+        );
+    }
+
+    #[test]
+    fn accepts_star_literals_and_regexes() {
+        let config = json!({
+            "origins": ["*", "https://bar.test:1234", "(.*[./])?foo\\.test", "^http://x\\.test$"],
+            "headers": ["x-one", "x-two"],
+            "max_age": 3600,
+            "credentials": true
+        });
+        assert!(validate("cors", &config).is_ok());
+    }
+
+    #[test]
+    fn rejects_invalid_patterns_methods_and_values() {
+        for config in [
+            json!({"origins": ["(unclosed"]}),
+            json!({"origins": ["(?=lookahead)x"]}),
+            json!({"methods": ["GET", "BREW"]}),
+            json!({"headers": ["bad\nvalue"]}),
+            json!({"max_age": -1}),
+            json!({"origin": ["*"]}),
+        ] {
+            assert!(
+                matches!(
+                    validate("cors", &config),
+                    Err(ConfigError::Invalid {
+                        plugin: PluginName::Cors,
+                        ..
+                    })
+                ),
+                "{config} was accepted"
+            );
+        }
+    }
+}

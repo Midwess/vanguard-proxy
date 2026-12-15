@@ -7,6 +7,7 @@
 //! returns.
 
 pub mod correlation_id;
+pub mod cors;
 pub mod request_size_limiting;
 
 use serde::{Serialize, de::DeserializeOwned};
@@ -17,18 +18,23 @@ use std::{fmt, str::FromStr};
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum PluginName {
     CorrelationId,
+    Cors,
     RequestSizeLimiting,
 }
 
 impl PluginName {
     /// Every built-in plugin, in the order its handlers run (Kong priority order).
-    pub const ALL: &'static [PluginName] =
-        &[PluginName::CorrelationId, PluginName::RequestSizeLimiting];
+    pub const ALL: &'static [PluginName] = &[
+        PluginName::CorrelationId,
+        PluginName::Cors,
+        PluginName::RequestSizeLimiting,
+    ];
 
     /// The Kong-compatible plugin name used in the admin API and storage.
     pub const fn as_str(self) -> &'static str {
         match self {
             PluginName::CorrelationId => "correlation-id",
+            PluginName::Cors => "cors",
             PluginName::RequestSizeLimiting => "request-size-limiting",
         }
     }
@@ -61,6 +67,7 @@ pub struct UnknownPlugin;
 #[derive(Clone, Debug, PartialEq)]
 pub enum PluginConfig {
     CorrelationId(correlation_id::Config),
+    Cors(cors::Config),
     RequestSizeLimiting(request_size_limiting::Config),
 }
 
@@ -68,6 +75,7 @@ impl PluginConfig {
     pub fn name(&self) -> PluginName {
         match self {
             PluginConfig::CorrelationId(_) => PluginName::CorrelationId,
+            PluginConfig::Cors(_) => PluginName::Cors,
             PluginConfig::RequestSizeLimiting(_) => PluginName::RequestSizeLimiting,
         }
     }
@@ -76,6 +84,7 @@ impl PluginConfig {
     pub fn to_json(&self) -> Value {
         match self {
             PluginConfig::CorrelationId(config) => to_value(config),
+            PluginConfig::Cors(config) => to_value(config),
             PluginConfig::RequestSizeLimiting(config) => to_value(config),
         }
     }
@@ -107,6 +116,11 @@ pub fn validate(name: &str, config: &Value) -> Result<PluginConfig, ConfigError>
             let config: correlation_id::Config = parse(config).map_err(invalid)?;
             config.check().map_err(|m| invalid(m.to_owned()))?;
             Ok(PluginConfig::CorrelationId(config))
+        }
+        PluginName::Cors => {
+            let config: cors::Config = parse(config).map_err(invalid)?;
+            config.check().map_err(|m| invalid(m.to_owned()))?;
+            Ok(PluginConfig::Cors(config))
         }
         PluginName::RequestSizeLimiting => {
             let config: request_size_limiting::Config = parse(config).map_err(invalid)?;

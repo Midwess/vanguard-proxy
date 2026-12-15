@@ -112,6 +112,19 @@ impl LocalResponse {
         self.json(status, Bytes::from(body));
     }
 
+    /// Answers with the given headers and no body.
+    pub fn empty(&mut self, status: StatusCode, headers: HeaderMap) {
+        self.reply(status, headers, Bytes::new());
+    }
+
+    pub fn reply(&mut self, status: StatusCode, headers: HeaderMap, body: Bytes) {
+        self.0 = Some(LocalReply {
+            status,
+            headers,
+            body,
+        });
+    }
+
     /// Answers with a JSON body that is already encoded.
     pub fn json(&mut self, status: StatusCode, body: Bytes) {
         let mut headers = HeaderMap::new();
@@ -222,4 +235,8 @@ impl UpstreamTarget {
 #[derive(Default)]
 pub struct PluginState {
     pub correlation_id: Option<HeaderValue>,
+    /// The request's `Origin`, for CORS response headers.
+    pub cors_origin: Option<HeaderValue>,
+    /// A preflight was answered locally or handed to the upstream; add no CORS headers.
+    pub cors_preflight: bool,
 }

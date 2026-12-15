@@ -4,6 +4,7 @@
 //! snapshot. Handlers only read the compiled form, so no request parses JSON.
 
 pub(crate) mod correlation_id;
+pub(crate) mod cors;
 pub(crate) mod request_size;
 #[cfg(test)]
 mod tests;
@@ -18,6 +19,7 @@ use vanguard_plugins::PluginConfig;
 #[derive(Clone, Default)]
 pub struct RoutePlugins {
     correlation_id: Option<Arc<correlation_id::Compiled>>,
+    cors: Option<Arc<cors::Compiled>>,
     request_size: Option<Arc<request_size::Compiled>>,
 }
 
@@ -25,11 +27,16 @@ impl RoutePlugins {
     /// No plugins; used before a route matches.
     pub const NONE: RoutePlugins = RoutePlugins {
         correlation_id: None,
+        cors: None,
         request_size: None,
     };
 
     pub fn correlation_id(&self) -> Option<&correlation_id::Compiled> {
         self.correlation_id.as_deref()
+    }
+
+    pub fn cors(&self) -> Option<&cors::Compiled> {
+        self.cors.as_deref()
     }
 
     pub fn request_size(&self) -> Option<&request_size::Compiled> {
@@ -40,6 +47,7 @@ impl RoutePlugins {
     pub fn set(&mut self, plugin: CompiledPlugin) {
         match plugin {
             CompiledPlugin::CorrelationId(config) => self.correlation_id = Some(config),
+            CompiledPlugin::Cors(config) => self.cors = Some(config),
             CompiledPlugin::RequestSize(config) => self.request_size = Some(config),
         }
     }
@@ -49,6 +57,7 @@ impl RoutePlugins {
 #[derive(Clone)]
 pub enum CompiledPlugin {
     CorrelationId(Arc<correlation_id::Compiled>),
+    Cors(Arc<cors::Compiled>),
     RequestSize(Arc<request_size::Compiled>),
 }
 
@@ -65,6 +74,7 @@ pub fn compile(name: &str, config: &Value) -> io::Result<CompiledPlugin> {
         PluginConfig::CorrelationId(config) => {
             CompiledPlugin::CorrelationId(Arc::new(correlation_id::Compiled::new(config)?))
         }
+        PluginConfig::Cors(config) => CompiledPlugin::Cors(Arc::new(cors::Compiled::new(&config)?)),
         PluginConfig::RequestSizeLimiting(config) => {
             CompiledPlugin::RequestSize(Arc::new(request_size::Compiled::new(&config)))
         }

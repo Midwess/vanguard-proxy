@@ -4,6 +4,7 @@
 //! upstream as a JSON object, so tests can observe what an upstream would receive.
 
 mod correlation_id;
+mod cors;
 mod request_size;
 
 use crate::{
@@ -23,21 +24,35 @@ use vanguard_postgres::{
     routing::SnapshotRows,
 };
 
-/// Answers locally with the headers an upstream would receive.
+/// Answers locally with the headers an upstream would receive. A request header
+/// `x-upstream-headers: name=value;name=value` makes the stand-in upstream send those
+/// response headers too.
 pub(super) async fn echo_upstream_headers(
     head: Read<'_, RequestHead>,
     mut local: Mut<'_, LocalResponse>,
 ) -> sec::Result<Flow> {
-    let mut headers = Map::new();
+    let mut received = Map::new();
     for (name, value) in head.headers() {
-        headers.insert(
+        received.insert(
             name.as_str().to_owned(),
             Value::String(value.to_str().unwrap_or("<binary>").to_owned()),
         );
     }
-    local.json(
+    let mut headers = HeaderMap::new();
+    headers.insert("content-type", "application/json".parse().unwrap());
+    if let Some(sent) = head.headers().get("x-upstream-headers") {
+        for pair in sent.to_str().unwrap().split(';') {
+            let (name, value) = pair.split_once('=').unwrap();
+            headers.append(
+                hyper::header::HeaderName::from_bytes(name.as_bytes()).unwrap(),
+                value.parse().unwrap(),
+            );
+        }
+    }
+    local.reply(
         StatusCode::OK,
-        Bytes::from(Value::Object(headers).to_string()),
+        headers,
+        Bytes::from(Value::Object(received).to_string()),
     );
     Ok(Flow::Stop)
 }
