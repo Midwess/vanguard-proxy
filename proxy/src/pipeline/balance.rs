@@ -47,7 +47,9 @@ pub async fn select(
     });
     let Some((index, address)) = chosen else {
         let matched = route.matched();
-        log::warn!(event = "proxy.no_upstream", service = matched.service.name.as_str(), route = matched.route, status = 503; "no upstream replica is available");
+        if let Some(suppressed) = crate::repeats::admit("proxy.no_upstream", matched.route_id) {
+            log::warn!(event = "proxy.no_upstream", service = matched.service.name.as_str(), route = matched.route, status = 503, suppressed = suppressed; "no upstream replica is available");
+        }
         local.message(StatusCode::SERVICE_UNAVAILABLE, "Service unavailable");
         return Ok(Flow::Stop);
     };

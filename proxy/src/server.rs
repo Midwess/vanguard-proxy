@@ -1,11 +1,14 @@
 //! Supervises thread-local Hyper workers, one router refresher, and the admin service.
 
 mod body;
+mod calendar;
 #[cfg(test)]
 mod fixtures;
 mod http;
+mod logging;
 mod pipeline;
 mod plugins;
+mod repeats;
 mod routing;
 #[cfg(test)]
 mod streaming_tests;
@@ -27,7 +30,17 @@ use upstream::dns::{self, AddressBook, SystemResolver};
 use vanguard_config::{DatabaseConfig, ProxyConfig};
 
 fn main() -> io::Result<()> {
-    hero::logger::setup();
+    logging::setup()?;
+    let served = serve_from_env();
+    if let Err(error) = &served {
+        log::error!(event = "gateway.failed", error:% = error; "gateway stopped with an error");
+    }
+    // Hand the last records, including the one above, to the log sink before exiting.
+    log::logger().flush();
+    served
+}
+
+fn serve_from_env() -> io::Result<()> {
     let config = ProxyConfig::from_env()?;
     let database = DatabaseConfig::for_proxy()
         .map_err(|_| io::Error::other("invalid proxy database configuration"))?;

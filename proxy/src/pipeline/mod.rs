@@ -168,7 +168,14 @@ impl RequestPipeline {
                     };
                     (Answer::Upstream, (head, ResponseBody::Upstream(body)))
                 }
-                Err(error) => (answer_for(&error), local(forward_error(error))),
+                Err(error) => {
+                    let route = exchange
+                        .read::<MatchedRoute>()
+                        .ok()
+                        .and_then(|matched| Some(matched.get()?.matched().route_id.to_owned()))
+                        .unwrap_or_default();
+                    (answer_for(&error), local(forward_error(error, &route)))
+                }
             },
         };
         if let Ok(mut termination) = exchange.write::<Termination>() {
@@ -367,7 +374,7 @@ fn answer_for(error: &ForwardError) -> Answer {
 }
 
 /// Kong's local responses for upstream failures.
-fn forward_error(error: ForwardError) -> LocalReply {
+fn forward_error(error: ForwardError, route_id: &str) -> LocalReply {
     let (status, message) = match &error {
         ForwardError::Timeout => (
             StatusCode::GATEWAY_TIMEOUT,
@@ -379,7 +386,9 @@ fn forward_error(error: ForwardError) -> LocalReply {
         ),
         ForwardError::InvalidTarget => return unexpected_error(),
     };
-    ::log::warn!(event = "proxy.upstream_failed", status = status.as_u16(), category = error.category(), error:% = error; "upstream request failed");
+    if let Some(suppressed) = crate::repeats::admit("proxy.upstream_failed", route_id) {
+        ::log::warn!(event = "proxy.upstream_failed", route_id = route_id, status = status.as_u16(), category = error.category(), suppressed = suppressed, error:% = error; "upstream request failed");
+    }
     let mut local = LocalResponse::default();
     local.message(status, message);
     local.take().expect("message sets a reply")

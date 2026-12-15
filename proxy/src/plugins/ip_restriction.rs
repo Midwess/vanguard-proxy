@@ -51,7 +51,16 @@ pub async fn access(
         Some(message) => message.to_string(),
         None => format!("IP address not allowed: {peer}"),
     };
-    log::warn!(event = "plugin.ip_restriction_denied", peer:% = peer, status = config.status.as_u16(); "{message}");
+    if let Some(suppressed) =
+        crate::repeats::admit("plugin.ip_restriction_denied", matched_route_id(&matched))
+    {
+        log::warn!(event = "plugin.ip_restriction_denied", peer:% = peer, status = config.status.as_u16(), suppressed = suppressed; "{message}");
+    }
     local.message(config.status, &message);
     Ok(Flow::Stop)
+}
+
+/// Denials are grouped per route in the logs.
+fn matched_route_id(matched: &MatchedRoute) -> &str {
+    matched.get().map_or("", |route| route.matched().route_id)
 }
