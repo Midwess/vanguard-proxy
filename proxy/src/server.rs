@@ -8,6 +8,8 @@ mod pipeline;
 mod plugins;
 mod routing;
 #[cfg(test)]
+mod streaming_tests;
+#[cfg(test)]
 mod tests;
 mod upstream;
 mod worker;
