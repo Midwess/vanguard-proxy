@@ -6,6 +6,7 @@
 pub(crate) mod correlation_id;
 pub(crate) mod cors;
 pub(crate) mod ip_restriction;
+pub(crate) mod rate_limiting;
 pub(crate) mod request_size;
 #[cfg(test)]
 mod tests;
@@ -23,6 +24,7 @@ pub struct RoutePlugins {
     cors: Option<Arc<cors::Compiled>>,
     ip_restriction: Option<Arc<ip_restriction::Compiled>>,
     request_size: Option<Arc<request_size::Compiled>>,
+    rate_limiting: Option<Arc<rate_limiting::Compiled>>,
 }
 
 impl RoutePlugins {
@@ -32,6 +34,7 @@ impl RoutePlugins {
         cors: None,
         ip_restriction: None,
         request_size: None,
+        rate_limiting: None,
     };
 
     pub fn correlation_id(&self) -> Option<&correlation_id::Compiled> {
@@ -50,6 +53,10 @@ impl RoutePlugins {
         self.request_size.as_deref()
     }
 
+    pub fn rate_limiting(&self) -> Option<&rate_limiting::Compiled> {
+        self.rate_limiting.as_deref()
+    }
+
     /// Installs a plugin, replacing any plugin of the same name.
     pub fn set(&mut self, plugin: CompiledPlugin) {
         match plugin {
@@ -57,6 +64,7 @@ impl RoutePlugins {
             CompiledPlugin::Cors(config) => self.cors = Some(config),
             CompiledPlugin::IpRestriction(config) => self.ip_restriction = Some(config),
             CompiledPlugin::RequestSize(config) => self.request_size = Some(config),
+            CompiledPlugin::RateLimiting(config) => self.rate_limiting = Some(config),
         }
     }
 }
@@ -68,15 +76,20 @@ pub enum CompiledPlugin {
     Cors(Arc<cors::Compiled>),
     IpRestriction(Arc<ip_restriction::Compiled>),
     RequestSize(Arc<request_size::Compiled>),
+    RateLimiting(Arc<rate_limiting::Compiled>),
 }
 
 /// Registers per-worker plugin state (counters, generators) in the worker's SEC world.
 pub fn install_worker_state(world: &mut sec::World) {
     world.insert_resource(correlation_id::RequestIds::new());
+    world.insert_resource(std::cell::RefCell::new(
+        rate_limiting::RateCounters::default(),
+    ));
 }
 
-/// Validates a stored plugin row and builds its runtime form.
-pub fn compile(name: &str, config: &Value) -> io::Result<CompiledPlugin> {
+/// Validates a stored plugin row and builds its runtime form. `id` is the plugin's ID;
+/// plugins with per-worker state key it by ID so reloads keep it.
+pub fn compile(id: &str, name: &str, config: &Value) -> io::Result<CompiledPlugin> {
     let config = vanguard_plugins::validate(name, config)
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error.to_string()))?;
     Ok(match config {
@@ -89,6 +102,9 @@ pub fn compile(name: &str, config: &Value) -> io::Result<CompiledPlugin> {
         }
         PluginConfig::RequestSizeLimiting(config) => {
             CompiledPlugin::RequestSize(Arc::new(request_size::Compiled::new(&config)))
+        }
+        PluginConfig::RateLimiting(config) => {
+            CompiledPlugin::RateLimiting(Arc::new(rate_limiting::Compiled::new(id, &config)?))
         }
     })
 }

@@ -9,6 +9,7 @@
 pub mod correlation_id;
 pub mod cors;
 pub mod ip_restriction;
+pub mod rate_limiting;
 pub mod request_size_limiting;
 
 use serde::{Serialize, de::DeserializeOwned};
@@ -22,6 +23,7 @@ pub enum PluginName {
     Cors,
     IpRestriction,
     RequestSizeLimiting,
+    RateLimiting,
 }
 
 impl PluginName {
@@ -31,6 +33,7 @@ impl PluginName {
         PluginName::Cors,
         PluginName::IpRestriction,
         PluginName::RequestSizeLimiting,
+        PluginName::RateLimiting,
     ];
 
     /// The Kong-compatible plugin name used in the admin API and storage.
@@ -40,6 +43,7 @@ impl PluginName {
             PluginName::Cors => "cors",
             PluginName::IpRestriction => "ip-restriction",
             PluginName::RequestSizeLimiting => "request-size-limiting",
+            PluginName::RateLimiting => "rate-limiting",
         }
     }
 }
@@ -74,6 +78,7 @@ pub enum PluginConfig {
     Cors(cors::Config),
     IpRestriction(ip_restriction::Config),
     RequestSizeLimiting(request_size_limiting::Config),
+    RateLimiting(rate_limiting::Config),
 }
 
 impl PluginConfig {
@@ -83,6 +88,7 @@ impl PluginConfig {
             PluginConfig::Cors(_) => PluginName::Cors,
             PluginConfig::IpRestriction(_) => PluginName::IpRestriction,
             PluginConfig::RequestSizeLimiting(_) => PluginName::RequestSizeLimiting,
+            PluginConfig::RateLimiting(_) => PluginName::RateLimiting,
         }
     }
 
@@ -93,6 +99,7 @@ impl PluginConfig {
             PluginConfig::Cors(config) => to_value(config),
             PluginConfig::IpRestriction(config) => to_value(config),
             PluginConfig::RequestSizeLimiting(config) => to_value(config),
+            PluginConfig::RateLimiting(config) => to_value(config),
         }
     }
 }
@@ -138,6 +145,11 @@ pub fn validate(name: &str, config: &Value) -> Result<PluginConfig, ConfigError>
             let config: request_size_limiting::Config = parse(config).map_err(invalid)?;
             config.check().map_err(|m| invalid(m.to_owned()))?;
             Ok(PluginConfig::RequestSizeLimiting(config))
+        }
+        PluginName::RateLimiting => {
+            let config: rate_limiting::Config = parse(config).map_err(invalid)?;
+            config.check().map_err(|m| invalid(m.to_owned()))?;
+            Ok(PluginConfig::RateLimiting(config))
         }
     }
 }

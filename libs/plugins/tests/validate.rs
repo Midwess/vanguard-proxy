@@ -18,6 +18,7 @@ fn rejects_an_unknown_plugin_name() {
 fn minimal(name: PluginName) -> serde_json::Value {
     match name {
         PluginName::IpRestriction => json!({"deny": []}),
+        PluginName::RateLimiting => json!({"minute": 1}),
         _ => json!({}),
     }
 }
@@ -272,5 +273,51 @@ mod ip_restriction {
                 "{config} was accepted"
             );
         }
+    }
+}
+
+mod rate_limiting {
+    use super::*;
+
+    #[test]
+    fn fills_kong_defaults() {
+        let config = validate("rate-limiting", &json!({"minute": 6})).unwrap();
+        assert_eq!(
+            config.to_json(),
+            json!({
+                "second": null, "minute": 6, "hour": null, "day": null, "month": null, "year": null,
+                "limit_by": "consumer", "header_name": null, "path": null, "policy": "local",
+                "fault_tolerant": true, "hide_client_headers": false, "error_code": 429,
+                "error_message": "API rate limit exceeded", "sync_rate": -1.0
+            })
+        );
+    }
+
+    #[test]
+    fn rejects_kongs_invalid_combinations_and_unsupported_policies() {
+        for config in [
+            json!({}),
+            json!({"second": 0}),
+            json!({"second": 10, "minute": 5}),
+            json!({"minute": 5, "limit_by": "header"}),
+            json!({"minute": 5, "limit_by": "path"}),
+            json!({"minute": 5, "policy": "redis"}),
+            json!({"minute": 5, "policy": "cluster"}),
+            json!({"minute": 5, "sync_rate": 10}),
+            json!({"minute": 5, "redis": {"host": "localhost"}}),
+            json!({"minute": 1.5}),
+        ] {
+            assert!(
+                validate("rate-limiting", &config).is_err(),
+                "{config} was accepted"
+            );
+        }
+        assert!(
+            validate(
+                "rate-limiting",
+                &json!({"minute": 5, "limit_by": "header", "header_name": "x-key"})
+            )
+            .is_ok()
+        );
     }
 }

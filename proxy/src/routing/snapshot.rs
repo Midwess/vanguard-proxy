@@ -114,7 +114,7 @@ impl Snapshot {
             let service = *service_indices
                 .get(row.service_id.as_str())
                 .ok_or_else(|| invalid("plugin references a missing service"))?;
-            let plugin = plugins::compile(&row.name, &row.config)?;
+            let plugin = plugins::compile(&row.id, &row.name, &row.config)?;
             match &row.route_id {
                 None => service_plugins[service].set(plugin),
                 Some(route) => route_plugins

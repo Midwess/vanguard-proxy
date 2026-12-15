@@ -46,6 +46,7 @@ macro_rules! schedule {
                 async $crate::plugins::cors::access;
                 async $crate::plugins::ip_restriction::access;
                 async $crate::plugins::request_size::access;
+                async $crate::plugins::rate_limiting::access;
             }
             on $crate::pipeline::Phase::Balance {
                 async $balance;
@@ -53,6 +54,7 @@ macro_rules! schedule {
             on $crate::pipeline::Phase::Response {
                 async $crate::plugins::correlation_id::response;
                 async $crate::plugins::cors::response;
+                async $crate::plugins::rate_limiting::response;
             }
             on $crate::pipeline::Phase::Log {
                 async $crate::pipeline::log::complete;

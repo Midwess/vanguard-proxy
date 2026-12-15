@@ -117,6 +117,11 @@ impl LocalResponse {
         self.reply(status, headers, Bytes::new());
     }
 
+    /// The headers of the reply set so far, to add to it.
+    pub fn headers_mut(&mut self) -> Option<&mut HeaderMap> {
+        self.0.as_mut().map(|reply| &mut reply.headers)
+    }
+
     pub fn reply(&mut self, status: StatusCode, headers: HeaderMap, body: Bytes) {
         self.0 = Some(LocalReply {
             status,
@@ -239,4 +244,6 @@ pub struct PluginState {
     pub cors_origin: Option<HeaderValue>,
     /// A preflight was answered locally or handed to the upstream; add no CORS headers.
     pub cors_preflight: bool,
+    /// Rate-limit headers for the response.
+    pub rate_limit_headers: Option<HeaderMap>,
 }
