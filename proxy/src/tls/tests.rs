@@ -129,3 +129,16 @@ fn rejects_missing_or_invalid_material_without_revealing_keys() {
         );
     }
 }
+
+#[test]
+fn key_exchange_offers_x25519_and_p256_only() {
+    let names: Vec<_> = super::provider()
+        .kx_groups
+        .iter()
+        .map(|group| group.name())
+        .collect();
+    assert_eq!(
+        names,
+        [rustls::NamedGroup::X25519, rustls::NamedGroup::secp256r1]
+    );
+}

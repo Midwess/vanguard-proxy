@@ -10,6 +10,11 @@ use hyper::{
     client::conn::{http1, http2},
 };
 use hyper_util::rt::{TokioExecutor, TokioIo};
+use rustls::{
+    ClientConfig, RootCertStore,
+    pki_types::{CertificateDer, ServerName, pem::PemObject},
+};
+use std::sync::Arc;
 use std::{
     collections::BTreeMap,
     env,
@@ -17,7 +22,12 @@ use std::{
     process,
     time::{Duration, Instant},
 };
-use tokio::{net::TcpStream, task::JoinSet};
+use tokio::{
+    io::{AsyncRead, AsyncWrite},
+    net::TcpStream,
+    task::JoinSet,
+};
+use tokio_rustls::TlsConnector;
 
 type BoxError = Box<dyn Error + Send + Sync>;
 
@@ -31,6 +41,12 @@ struct Options {
     http2: bool,
     body: Bytes,
     headers: Vec<(String, String)>,
+    /// The address to dial; the URL authority unless `--connect` overrides it.
+    connect: String,
+    /// Set for `https://` URLs: the trust and the SNI name from the URL host.
+    tls: Option<(TlsConnector, ServerName<'static>)>,
+    /// A new connection, and TLS handshake, for every HTTP/1.1 request.
+    reconnect: bool,
 }
 
 #[derive(Default)]
@@ -78,7 +94,8 @@ async fn main() {
 }
 
 const USAGE: &str = "usage: vanguard-loadgen --url URL [--method GET] [--connections 32] [--streams 1] \
-[--duration 10] [--warmup 2] [--http2] [--body-bytes 0] [--header 'name: value']...";
+[--duration 10] [--warmup 2] [--http2] [--body-bytes 0] [--header 'name: value']... \
+[--ca CA.pem] [--connect HOST:PORT] [--reconnect]";
 
 fn parse(mut args: impl Iterator<Item = String>) -> Result<Options, String> {
     let mut url = None;
@@ -92,7 +109,12 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Options, String> {
         http2: false,
         body: Bytes::new(),
         headers: Vec::new(),
+        connect: String::new(),
+        tls: None,
+        reconnect: false,
     };
+    let mut ca = None;
+    let mut connect = None;
     while let Some(flag) = args.next() {
         let mut value = || args.next().ok_or_else(|| format!("{flag} needs a value"));
         match flag.as_str() {
@@ -114,6 +136,9 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Options, String> {
                     .headers
                     .push((name.trim().to_owned(), value.trim().to_owned()));
             }
+            "--ca" => ca = Some(value()?),
+            "--connect" => connect = Some(value()?),
+            "--reconnect" => options.reconnect = true,
             other => return Err(format!("unknown flag {other}")),
         }
     }
@@ -121,8 +146,37 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Options, String> {
         .ok_or("--url is required")?
         .parse()
         .map_err(|_| "invalid --url")?;
-    if options.uri.scheme_str() != Some("http") || options.uri.authority().is_none() {
-        return Err("--url must be an absolute http:// URL".into());
+    let authority = options
+        .uri
+        .authority()
+        .ok_or("--url must be absolute")?
+        .clone();
+    options.connect = connect.unwrap_or_else(|| authority.as_str().to_owned());
+    match options.uri.scheme_str() {
+        Some("http") => {}
+        Some("https") => {
+            let ca = ca.ok_or("https:// URLs need --ca with the server's CA certificate")?;
+            let mut roots = RootCertStore::empty();
+            for certificate in CertificateDer::pem_file_iter(&ca).map_err(|e| e.to_string())? {
+                roots
+                    .add(certificate.map_err(|e| e.to_string())?)
+                    .map_err(|e| e.to_string())?;
+            }
+            let mut config = ClientConfig::builder_with_provider(ring_provider())
+                .with_safe_default_protocol_versions()
+                .map_err(|e| e.to_string())?
+                .with_root_certificates(roots)
+                .with_no_client_auth();
+            let alpn: &[u8] = if options.http2 { b"h2" } else { b"http/1.1" };
+            config.alpn_protocols = vec![alpn.to_vec()];
+            let name = ServerName::try_from(authority.host().to_owned())
+                .map_err(|_| "the URL host is not a valid TLS name")?;
+            options.tls = Some((TlsConnector::from(Arc::new(config)), name));
+        }
+        _ => return Err("--url must be an http:// or https:// URL".into()),
+    }
+    if options.reconnect && options.http2 {
+        return Err("--reconnect works with HTTP/1.1 only".into());
     }
     if options.connections == 0 || options.streams == 0 {
         return Err("--connections and --streams must be positive".into());
@@ -156,6 +210,30 @@ async fn run(options: Options) -> Result<(), BoxError> {
     Ok(())
 }
 
+/// `ring`, like the gateway, offering X25519 first but listing P-256 and P-384 too, the
+/// way OpenSSL and browser clients do.
+#[allow(deprecated)]
+fn ring_provider() -> Arc<rustls::crypto::CryptoProvider> {
+    use rustls::crypto::ring::{default_provider, kx_group};
+    Arc::new(rustls::crypto::CryptoProvider {
+        kx_groups: vec![kx_group::X25519, kx_group::SECP256R1, kx_group::SECP384R1],
+        ..default_provider()
+    })
+}
+
+/// A plain or TLS client connection.
+trait Stream: AsyncRead + AsyncWrite + Unpin + Send {}
+impl<T: AsyncRead + AsyncWrite + Unpin + Send> Stream for T {}
+
+async fn open(options: &Options) -> Result<Box<dyn Stream>, BoxError> {
+    let stream = TcpStream::connect(&options.connect).await?;
+    stream.set_nodelay(true)?;
+    Ok(match &options.tls {
+        Some((connector, name)) => Box::new(connector.connect(name.clone(), stream).await?),
+        None => Box::new(stream),
+    })
+}
+
 /// Opens one connection (reopening after failures) and keeps `streams` requests in flight.
 async fn drive_connection(
     options: &Options,
@@ -163,14 +241,10 @@ async fn drive_connection(
     deadline: Instant,
 ) -> Result<Samples, BoxError> {
     let mut samples = Samples::default();
-    let authority = options
-        .uri
-        .authority()
-        .expect("validated")
-        .as_str()
-        .to_owned();
     while Instant::now() < deadline {
-        let stream = match TcpStream::connect(&authority).await {
+        // With `--reconnect`, connecting and the TLS handshake count in the latency.
+        let opened = Instant::now();
+        let stream = match open(options).await {
             Ok(stream) => stream,
             Err(_) => {
                 samples.errors += 1;
@@ -178,7 +252,6 @@ async fn drive_connection(
                 continue;
             }
         };
-        stream.set_nodelay(true)?;
         let io = TokioIo::new(stream);
         if options.http2 {
             let (sender, connection) = http2::handshake(TokioExecutor::new(), io).await?;
@@ -213,11 +286,15 @@ async fn drive_connection(
                     samples.errors += 1;
                     break;
                 }
-                let sent = Instant::now();
+                let sent = if options.reconnect {
+                    opened
+                } else {
+                    Instant::now()
+                };
                 let outcome = request.send_h1(&mut sender).await;
                 let failed = outcome.is_err();
                 samples.record(outcome, sent, record_from, deadline);
-                if failed {
+                if failed || options.reconnect {
                     break;
                 }
             }
