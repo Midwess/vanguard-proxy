@@ -11,7 +11,7 @@ path = "src/server.rs"
 [dependencies]
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 http-body-util = "0.1"
-hyper = { version = "1", default-features = false, features = ["server"] }
+hyper = { version = "1", default-features = false, features = ["client", "http1", "http2", "server"] }
 hyper-util = { version = "0.1", default-features = false, features = ["server-auto", "tokio"] }
 ipnetwork = "0.21"
 log = { version = "0.4", features = ["kv"] }
@@ -28,4 +28,3 @@ vanguard-plugins = { path = "../libs/plugins" }
 vanguard-postgres = { path = "../libs/postgres" }
 
 [dev-dependencies]
-hyper = { version = "1", default-features = false, features = ["client"] }

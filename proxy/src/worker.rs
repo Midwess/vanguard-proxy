@@ -95,10 +95,12 @@ fn run(
         log::debug!(event = "proxy.worker_started", worker = thread::current().name().unwrap_or("proxy"), connection_limit = limit; "proxy worker started");
         let serve = http::serve(socket, stop.clone(), pipeline, limit);
         let follow = router.follow(updates, stop);
+        let maintain = crate::upstream::maintain(router.world());
         tokio::pin!(serve);
         tokio::select! {
             result = &mut serve => result,
-            _ = follow => serve.await,
+            // `follow` returns on stop; `maintain` never does.
+            _ = async { tokio::select! { () = follow => {}, () = maintain => {} } } => serve.await,
         }
     })
 }
