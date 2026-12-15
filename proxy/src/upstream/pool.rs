@@ -91,11 +91,12 @@ impl Default for PoolLimits {
     fn default() -> Self {
         // Enough idle connections for the concurrency one origin sees, so a busy origin
         // does not close and reopen connections every cycle (which exhausts local ports).
-        // The idle trim releases them about a second after load falls.
+        // The idle trim releases them within a second after load falls, so their memory
+        // is back before the one-second post-burst sample (2026-12-15-memory.md).
         Self {
             max_idle_per_origin: 64,
             max_idle_total: 256,
-            idle_timeout: Duration::from_secs(1),
+            idle_timeout: Duration::from_millis(500),
             retain_timeout: Duration::from_secs(30),
         }
     }
@@ -188,9 +189,11 @@ impl Pool {
         }
     }
 
-    /// Closes connections that have been idle too long. Call it on a short interval.
-    pub fn trim(&mut self, now: Instant) {
+    /// Closes connections that have been idle too long, and returns how many it closed.
+    /// Call it on a short interval.
+    pub fn trim(&mut self, now: Instant) -> usize {
         let limits = self.limits;
+        let before = self.idle_total() + self.http2.len();
         self.http1.retain(|_, idle| {
             idle.retain(|entry| !entry.sender.is_closed());
             let newest = idle.iter().map(|entry| entry.since).max();
@@ -209,6 +212,7 @@ impl Pool {
             !entry.sender.is_closed()
                 && now.saturating_duration_since(entry.last_used) < limits.retain_timeout
         });
+        before - self.idle_total() - self.http2.len()
     }
 
     fn idle_total(&self) -> usize {
@@ -426,9 +430,10 @@ mod tests {
                 assert_eq!(pool.borrow().idle(origin), 3);
 
                 let now = Instant::now();
-                pool.borrow_mut().trim(now + Duration::from_secs(2));
+                assert_eq!(pool.borrow_mut().trim(now), 0, "nothing has waited yet");
+                assert_eq!(pool.borrow_mut().trim(now + Duration::from_millis(600)), 2);
                 assert_eq!(pool.borrow().idle(origin), 1);
-                pool.borrow_mut().trim(now + Duration::from_secs(31));
+                assert_eq!(pool.borrow_mut().trim(now + Duration::from_secs(31)), 1);
                 assert_eq!(pool.borrow().idle(origin), 0);
                 settle().await;
                 assert_eq!(upstream.observed.open.get(), 0);

@@ -425,16 +425,19 @@ fn report(options: &Options, samples: &mut Samples) {
     println!("statuses {}", statuses.join(" "));
 }
 
-/// `vanguard-loadgen serve --listen ADDR [--body-bytes N]`: a fixed-response upstream for
+/// `vanguard-loadgen serve --listen ADDR [--body-bytes N] [--delay-ms N]`: a fixed-response upstream for
 /// measurements, speaking HTTP/1.1 and h2c on one port until killed.
 async fn serve(mut args: impl Iterator<Item = String>) -> Result<(), BoxError> {
     let mut listen: std::net::SocketAddr = "127.0.0.1:19000".parse()?;
     let mut body = Bytes::from_static(b"ok");
+    // Holds each response back, as a slow upstream does.
+    let mut delay = Duration::ZERO;
     while let Some(flag) = args.next() {
         let value = args.next().ok_or_else(|| format!("{flag} needs a value"))?;
         match flag.as_str() {
             "--listen" => listen = value.parse()?,
             "--body-bytes" => body = Bytes::from(vec![b'x'; value.parse()?]),
+            "--delay-ms" => delay = Duration::from_millis(value.parse()?),
             other => return Err(format!("unknown flag {other}").into()),
         }
     }
@@ -451,6 +454,9 @@ async fn serve(mut args: impl Iterator<Item = String>) -> Result<(), BoxError> {
                     async move {
                         // Drain the request so uploads are measured end to end.
                         let _ = request.into_body().collect().await;
+                        if !delay.is_zero() {
+                            tokio::time::sleep(delay).await;
+                        }
                         Ok::<_, std::convert::Infallible>(hyper::Response::new(Full::new(body)))
                     }
                 });

@@ -31,7 +31,7 @@ All gateway requests answered `200` with no errors. In this closed-loop test the
 | Maximum RSS / peak memory footprint | 18,939,904 bytes / 8,323,528 bytes |
 | RSS 1 s and 3 s after the last burst | 18,288 KB, 18,288 KB |
 
-RSS does not fall after the burst; see `research/hard-problems/idle-memory-on-deployment-target.md`.
+RSS does not fall after the burst; see `research/measurements/2026-12-15-memory.md (resolved in 7.2)`.
 
 ## Findings Fixed During the Measurement
 

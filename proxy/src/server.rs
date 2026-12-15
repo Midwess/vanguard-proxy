@@ -6,6 +6,7 @@ mod calendar;
 mod fixtures;
 mod http;
 mod logging;
+mod memory;
 mod middleware;
 #[cfg(test)]
 mod persistence_tests;
@@ -202,7 +203,7 @@ impl Gateway {
                     return Err(error);
                 }
                 let mut listeners = pin!(async {
-                    let (workers, admin, (), (), ()) = tokio::join!(
+                    let (workers, admin, (), (), (), ()) = tokio::join!(
                         workers.wait(&stop),
                         async {
                             let result = match self.admin {
@@ -222,6 +223,7 @@ impl Gateway {
                             }
                         },
                         dns::run(resolving, address_book, stop.clone()),
+                        memory::release_free_heap(stop.clone()),
                         async {
                             match certificate_reloads {
                                 Some((settings, configs, reloads)) => {

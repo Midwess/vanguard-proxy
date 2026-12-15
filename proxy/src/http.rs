@@ -53,6 +53,8 @@ pub async fn serve(
         let pipeline = Rc::clone(&pipeline);
         let transport = Rc::clone(&transport);
         async move {
+            // Counted from accept until close, TLS handshake included.
+            let _open = crate::memory::OpenConnection::open();
             // Small h2 frames and response heads must not wait for delayed ACKs.
             if let Err(error) = stream.set_nodelay(true) {
                 log::debug!(event = "proxy.nodelay_failed", error:% = error; "could not disable Nagle's algorithm");
