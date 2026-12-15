@@ -5,6 +5,7 @@ pub use super::caller_groups::Entity as CallerGroups;
 pub use super::gateway_revision::Entity as GatewayRevision;
 pub use super::middleware_bindings::Entity as MiddlewareBindings;
 pub use super::plugins::Entity as Plugins;
+pub use super::proxy_instances::Entity as ProxyInstances;
 pub use super::replica_group_memberships::Entity as ReplicaGroupMemberships;
 pub use super::replica_groups::Entity as ReplicaGroups;
 pub use super::replicas::Entity as Replicas;

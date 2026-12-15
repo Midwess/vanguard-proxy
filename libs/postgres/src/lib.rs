@@ -4,6 +4,7 @@ use sea_orm::{ConnectOptions, Database, DatabaseConnection, DbErr};
 use std::time::Duration;
 use vanguard_config::DatabaseConfig;
 
+pub mod instances;
 #[path = "../migrations/mod.rs"]
 pub mod migrations;
 #[path = "../models/mod.rs"]
