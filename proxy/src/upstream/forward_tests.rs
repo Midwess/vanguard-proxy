@@ -573,3 +573,228 @@ mod retries {
             .await;
     }
 }
+
+mod verification {
+    use super::*;
+    use crate::{pipeline::exchange::Client, routing::Listener, upstream::health};
+    use vanguard_postgres::models::{caller_group_networks, services};
+
+    /// Builds a snapshot one row at a time; every replica belongs to service `service`.
+    struct Topology {
+        rows: SnapshotRows,
+    }
+
+    impl Topology {
+        fn new() -> Self {
+            Self {
+                rows: SnapshotRows {
+                    revision: 1,
+                    services: vec![services::Model {
+                        retries: 0,
+                        connect_timeout_ms: 500,
+                        ..crate::fixtures::service()
+                    }],
+                    ..Default::default()
+                },
+            }
+        }
+
+        fn route(mut self, id: &str, caller_group: Option<&str>) -> Self {
+            self.rows.routes.push(routes::Model {
+                id: id.into(),
+                name: id.into(),
+                path_prefix: Some("/orders".into()),
+                caller_group_id: caller_group.map(Into::into),
+                priority: i32::from(caller_group.is_some()),
+                ..crate::fixtures::route()
+            });
+            self
+        }
+
+        fn network(mut self, caller_group: &str, cidr: &str) -> Self {
+            self.rows.networks.push(caller_group_networks::Model {
+                network: cidr.parse().unwrap(),
+                caller_group_id: caller_group.into(),
+            });
+            self
+        }
+
+        fn group(mut self, id: &str, route: &str, priority: i32) -> Self {
+            self.rows.replica_groups.push(replica_groups::Model {
+                id: id.into(),
+                service_id: "service".into(),
+                route_id: route.into(),
+                name: id.into(),
+                priority,
+            });
+            self
+        }
+
+        fn replica(mut self, id: &str, address: SocketAddr, weight: i32, group: &str) -> Self {
+            self.rows.replicas.push(replicas::Model {
+                service_id: "service".into(),
+                id: id.into(),
+                ip: None,
+                url: format!("http://{address}/"),
+                weight,
+            });
+            self.rows
+                .memberships
+                .push(replica_group_memberships::Model {
+                    service_id: "service".into(),
+                    replica_id: id.into(),
+                    replica_group_id: group.into(),
+                });
+            self
+        }
+
+        fn gateway(self) -> Rc<RequestPipeline> {
+            let router = Router::new(Arc::new(Snapshot::compile(self.rows).unwrap()));
+            Rc::new(RequestPipeline::new(router).unwrap())
+        }
+    }
+
+    fn closed_port() -> SocketAddr {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.local_addr().unwrap()
+    }
+
+    async fn status_from(gateway: &Rc<RequestPipeline>, peer: &str) -> StatusCode {
+        let client = Client {
+            peer: peer.parse().unwrap(),
+            listener: Listener::Proxy,
+        };
+        let response = gateway.handle(get("/orders"), client).await;
+        let status = response.status();
+        response.into_body().collect().await.unwrap();
+        status
+    }
+
+    #[tokio::test]
+    async fn two_caller_groups_reach_their_own_replica_groups() {
+        LocalSet::new()
+            .run_until(async {
+                let office = TestUpstream::start(Speaks::Http1, Duration::ZERO).await;
+                let partners = TestUpstream::start(Speaks::Http1, Duration::ZERO).await;
+                let gateway = Topology::new()
+                    .network("office", "10.0.0.0/8")
+                    .network("partners", "198.51.100.0/24")
+                    .route("office-route", Some("office"))
+                    .route("partner-route", Some("partners"))
+                    .group("office-replicas", "office-route", 0)
+                    .group("partner-replicas", "partner-route", 0)
+                    .replica("o1", office.addr, 1, "office-replicas")
+                    .replica("p1", partners.addr, 1, "partner-replicas")
+                    .gateway();
+                for _ in 0..3 {
+                    assert_eq!(status_from(&gateway, "10.1.2.3").await, StatusCode::OK);
+                }
+                assert_eq!(status_from(&gateway, "198.51.100.7").await, StatusCode::OK);
+                assert_eq!(office.observed.requests.get(), 3);
+                assert_eq!(partners.observed.requests.get(), 1);
+                // An address in neither group matches no route (both routes need a group).
+                assert_eq!(
+                    status_from(&gateway, "203.0.113.9").await,
+                    StatusCode::NOT_FOUND
+                );
+            })
+            .await;
+    }
+
+    #[tokio::test]
+    async fn equal_priority_replicas_share_traffic_by_weight() {
+        LocalSet::new()
+            .run_until(async {
+                let light = TestUpstream::start(Speaks::Http1, Duration::ZERO).await;
+                let heavy = TestUpstream::start(Speaks::Http1, Duration::ZERO).await;
+                let gateway = Topology::new()
+                    .route("r", None)
+                    .group("a", "r", 0)
+                    .group("b", "r", 0)
+                    .replica("light", light.addr, 1, "a")
+                    .replica("heavy", heavy.addr, 3, "b")
+                    .gateway();
+                for _ in 0..40 {
+                    assert_eq!(status_from(&gateway, "192.0.2.1").await, StatusCode::OK);
+                }
+                assert_eq!(light.observed.requests.get(), 10);
+                assert_eq!(heavy.observed.requests.get(), 30);
+            })
+            .await;
+    }
+
+    #[tokio::test]
+    async fn traffic_falls_back_to_the_backup_tier_and_returns_after_recovery() {
+        LocalSet::new()
+            .run_until(async {
+                let primary_addr = closed_port();
+                let backup = TestUpstream::start(Speaks::Http1, Duration::ZERO).await;
+                let gateway = Topology::new()
+                    .route("r", None)
+                    .group("primary", "r", 10)
+                    .group("backup", "r", 0)
+                    .replica("p", primary_addr, 1, "primary")
+                    .replica("b", backup.addr, 1, "backup")
+                    .gateway();
+
+                // Zero retries: the first three requests fail on the primary, then it is
+                // unhealthy and the backup tier takes over.
+                let mut statuses = Vec::new();
+                for _ in 0..5 {
+                    statuses.push(status_from(&gateway, "192.0.2.1").await.as_u16());
+                }
+                assert_eq!(statuses, [502, 502, 502, 200, 200]);
+
+                // The primary comes back; two successful probes restore it.
+                let primary = tokio::net::TcpListener::bind(primary_addr).await.unwrap();
+                let accepted = Rc::new(std::cell::Cell::new(0));
+                let counted = Rc::clone(&accepted);
+                tokio::task::spawn_local(async move {
+                    while let Ok((stream, _)) = primary.accept().await {
+                        counted.set(counted.get() + 1);
+                        let service = hyper::service::service_fn(|_| async {
+                            Ok::<_, std::convert::Infallible>(hyper::Response::new(
+                                http_body_util::Full::new(Bytes::from_static(b"primary")),
+                            ))
+                        });
+                        tokio::task::spawn_local(
+                            hyper::server::conn::http1::Builder::new()
+                                .serve_connection(hyper_util::rt::TokioIo::new(stream), service),
+                        );
+                    }
+                });
+                let world = gateway.router().world();
+                let health = world
+                    .resource::<std::cell::RefCell<health::Health>>()
+                    .unwrap();
+                health::probe(&health).await;
+                health::probe(&health).await;
+                let before = backup.observed.requests.get();
+                assert_eq!(status_from(&gateway, "192.0.2.1").await, StatusCode::OK);
+                assert_eq!(backup.observed.requests.get(), before, "backup still used");
+                assert!(accepted.get() >= 1);
+            })
+            .await;
+    }
+
+    #[tokio::test]
+    async fn every_tier_unavailable_answers_503() {
+        LocalSet::new()
+            .run_until(async {
+                let gateway = Topology::new()
+                    .route("r", None)
+                    .group("primary", "r", 10)
+                    .group("backup", "r", 0)
+                    .replica("p", closed_port(), 1, "primary")
+                    .replica("b", closed_port(), 1, "backup")
+                    .gateway();
+                let mut statuses = Vec::new();
+                for _ in 0..8 {
+                    statuses.push(status_from(&gateway, "192.0.2.1").await.as_u16());
+                }
+                // Each address fails three times (502), then no healthy replica is left.
+                assert_eq!(statuses, [502, 502, 502, 502, 502, 502, 503, 503]);
+            })
+            .await;
+    }
+}
