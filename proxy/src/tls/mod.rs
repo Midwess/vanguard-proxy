@@ -1,8 +1,10 @@
 //! TLS for the HTTPS listener.
 
 mod certificates;
+pub(crate) mod reload;
 
 pub use certificates::CertificateStore;
+pub use reload::{ReloadTriggers, follow as follow_reloads};
 use rustls::{ServerConfig, crypto::CryptoProvider, version};
 use std::{io, sync::Arc};
 

@@ -166,3 +166,74 @@ async fn serves_http1_and_h2_over_tls_through_the_same_pipeline() -> TestResult 
     .await??;
     Ok(())
 }
+
+/// The leaf certificate the listener serves for `server_name`.
+async fn served(ca: &TestCa, https: SocketAddr, server_name: &str) -> Vec<u8> {
+    let stream = connect(&ca.client(&[b"http/1.1"]), https, server_name)
+        .await
+        .unwrap();
+    stream.get_ref().1.peer_certificates().unwrap()[0].to_vec()
+}
+
+#[tokio::test]
+async fn reloads_valid_certificates_and_keeps_serving_after_a_failed_reload() -> TestResult {
+    let dir = TempDir::new()?;
+    let ca = TestCa::new();
+    let (default, first) = ca.issue(dir.path(), "default", &["gateway.test"]);
+    let config = ProxyConfig {
+        proxy_addr: ([127, 0, 0, 1], 0).into(),
+        admin_addr: None,
+        tls: TlsSettings {
+            listener: Some(TlsListenerConfig {
+                addr: ([127, 0, 0, 1], 0).into(),
+                default_certificate: default.clone(),
+                certificates: Vec::new(),
+            }),
+            upstream_ca_bundle: None,
+        },
+        ..ProxyConfig::default()
+    };
+    let (reloads, requests) = tokio::sync::mpsc::channel(1);
+    let gateway = Gateway::bind(&config)
+        .await?
+        .reload_certificates_on(requests);
+    let https = gateway.https_addr()?.expect("HTTPS is enabled");
+    let reload = |reloads: tokio::sync::mpsc::Sender<_>| async move {
+        let (done, result) = tokio::sync::oneshot::channel();
+        reloads.send(done).await.unwrap();
+        result.await.unwrap()
+    };
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    timeout(Duration::from_secs(10), async {
+        tokio::try_join!(
+            async {
+                gateway
+                    .serve(snapshot(), Default::default(), None, async {
+                        let _ = stopped.await;
+                        Ok(())
+                    })
+                    .await?;
+                Ok::<_, Box<dyn Error>>(())
+            },
+            async {
+                assert_eq!(served(&ca, https, "gateway.test").await, first);
+
+                // A valid replacement is served to new connections.
+                let (_, second) = ca.issue(dir.path(), "default", &["gateway.test"]);
+                reload(reloads.clone()).await?;
+                assert_eq!(served(&ca, https, "gateway.test").await, second);
+
+                // A broken key fails the reload; the active certificate stays.
+                std::fs::write(&default.key, "-----BEGIN PRIVATE KEY-----\nAAAA\n")?;
+                let error = reload(reloads.clone()).await.unwrap_err();
+                assert!(error.to_string().contains("default.key"), "{error}");
+                assert!(!error.to_string().contains("AAAA"), "{error}");
+                assert_eq!(served(&ca, https, "gateway.test").await, second);
+                let _ = stop.send(());
+                Ok(())
+            },
+        )
+    })
+    .await??;
+    Ok(())
+}

@@ -68,10 +68,13 @@ struct Gateway {
     workers: usize,
 }
 
-/// The bound HTTPS socket and the TLS configuration built from validated certificates.
+/// The bound HTTPS socket, the TLS configuration built from validated certificates, and
+/// what reloads them.
 struct Https {
     socket: StdListener,
     config: Arc<rustls::ServerConfig>,
+    settings: vanguard_config::TlsListenerConfig,
+    reloads: tls::ReloadTriggers,
 }
 
 impl Gateway {
@@ -87,6 +90,8 @@ impl Gateway {
             (Some(config), Some(https)) => Some(Https {
                 socket: bind("https", https.addr).await?.into_std()?,
                 config,
+                settings: https.clone(),
+                reloads: tls::ReloadTriggers::Hangup,
             }),
             _ => None,
         };
@@ -103,6 +108,18 @@ impl Gateway {
 
     fn proxy_addr(&self) -> io::Result<SocketAddr> {
         self.proxy.local_addr()
+    }
+
+    /// Reloads certificates on these requests instead of `SIGHUP`.
+    #[cfg(test)]
+    fn reload_certificates_on(
+        mut self,
+        requests: tokio::sync::mpsc::Receiver<tls::reload::ReloadRequest>,
+    ) -> Self {
+        if let Some(https) = &mut self.https {
+            https.reloads = tls::ReloadTriggers::Requests(requests);
+        }
+        self
     }
 
     fn https_addr(&self) -> io::Result<Option<SocketAddr>> {
@@ -135,14 +152,19 @@ impl Gateway {
             log::info!(event = "gateway.https_start", https_addr:% = https; "HTTPS listener bound");
         }
         // Workers read the TLS configuration per connection; reloads replace it here.
-        let (tls_configs, https) = match self.https {
-            Some(Https { socket, config }) => {
+        let (certificate_reloads, https) = match self.https {
+            Some(Https {
+                socket,
+                config,
+                settings,
+                reloads,
+            }) => {
                 let (configs, receiver) = watch::channel(config);
                 let https = worker::HttpsListener {
                     socket,
                     configs: receiver,
                 };
-                (Some(configs), Some(https))
+                (Some((settings, configs, reloads)), Some(https))
             }
             None => (None, None),
         };
@@ -155,7 +177,6 @@ impl Gateway {
                 let (address_book, address_updates) = watch::channel(Arc::new(addresses));
                 let resolving = snapshots.subscribe();
                 let mut workers = worker::Workers::default();
-                let _tls_configs = tls_configs;
                 if let Err(error) = workers.start(
                     self.proxy,
                     https,
@@ -171,7 +192,7 @@ impl Gateway {
                     return Err(error);
                 }
                 let mut listeners = pin!(async {
-                    let (workers, admin, (), ()) = tokio::join!(
+                    let (workers, admin, (), (), ()) = tokio::join!(
                         workers.wait(&stop),
                         async {
                             let result = match self.admin {
@@ -191,6 +212,15 @@ impl Gateway {
                             }
                         },
                         dns::run(resolving, address_book, stop.clone()),
+                        async {
+                            match certificate_reloads {
+                                Some((settings, configs, reloads)) => {
+                                    tls::follow_reloads(settings, configs, reloads, stop.clone())
+                                        .await;
+                                }
+                                None => stop.cancelled().await,
+                            }
+                        },
                     );
                     workers.and(admin)
                 });
