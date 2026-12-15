@@ -193,7 +193,11 @@ impl RequestPipeline {
                     Ok(connection) => break connection,
                     Err(failure) => failure,
                 };
-            health.borrow_mut().record_failure(address);
+            // Running out of local ports says nothing about the upstream's health.
+            if !matches!(&failure, ForwardError::Connect(error) if error.kind() == std::io::ErrorKind::AddrNotAvailable)
+            {
+                health.borrow_mut().record_failure(address);
+            }
             let matched = route.matched();
             ::log::warn!(event = "proxy.upstream_connect_failed", service = matched.service.name.as_str(), route = matched.route, address:% = address, attempt = attempt, error:% = failure; "could not connect to upstream replica");
             if !failure.before_sending() || attempt >= retries {

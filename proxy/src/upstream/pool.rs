@@ -77,9 +77,12 @@ pub struct PoolLimits {
 
 impl Default for PoolLimits {
     fn default() -> Self {
+        // Enough idle connections for the concurrency one origin sees, so a busy origin
+        // does not close and reopen connections every cycle (which exhausts local ports).
+        // The idle trim releases them about a second after load falls.
         Self {
-            max_idle_per_origin: 16,
-            max_idle_total: 64,
+            max_idle_per_origin: 64,
+            max_idle_total: 256,
             idle_timeout: Duration::from_secs(1),
             retain_timeout: Duration::from_secs(30),
         }

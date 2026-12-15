@@ -52,7 +52,16 @@ impl Samples {
 
 #[tokio::main]
 async fn main() {
-    let options = match parse(env::args().skip(1)) {
+    let mut args = env::args().skip(1).peekable();
+    if args.peek().map(String::as_str) == Some("serve") {
+        args.next();
+        if let Err(error) = serve(args).await {
+            eprintln!("serve failed: {error}");
+            process::exit(1);
+        }
+        return;
+    }
+    let options = match parse(args) {
         Ok(options) => options,
         Err(message) => {
             eprintln!("{message}\n\n{USAGE}");
@@ -337,4 +346,40 @@ fn report(options: &Options, samples: &mut Samples) {
         .map(|(status, n)| format!("{status}={n}"))
         .collect();
     println!("statuses {}", statuses.join(" "));
+}
+
+/// `vanguard-loadgen serve --listen ADDR [--body-bytes N]`: a fixed-response upstream for
+/// measurements, speaking HTTP/1.1 and h2c on one port until killed.
+async fn serve(mut args: impl Iterator<Item = String>) -> Result<(), BoxError> {
+    let mut listen: std::net::SocketAddr = "127.0.0.1:19000".parse()?;
+    let mut body = Bytes::from_static(b"ok");
+    while let Some(flag) = args.next() {
+        let value = args.next().ok_or_else(|| format!("{flag} needs a value"))?;
+        match flag.as_str() {
+            "--listen" => listen = value.parse()?,
+            "--body-bytes" => body = Bytes::from(vec![b'x'; value.parse()?]),
+            other => return Err(format!("unknown flag {other}").into()),
+        }
+    }
+    let listener = tokio::net::TcpListener::bind(listen).await?;
+    println!("serving on {}", listener.local_addr()?);
+    loop {
+        let (stream, _) = listener.accept().await?;
+        stream.set_nodelay(true)?;
+        let body = body.clone();
+        tokio::spawn(async move {
+            let service =
+                hyper::service::service_fn(move |request: Request<hyper::body::Incoming>| {
+                    let body = body.clone();
+                    async move {
+                        // Drain the request so uploads are measured end to end.
+                        let _ = request.into_body().collect().await;
+                        Ok::<_, std::convert::Infallible>(hyper::Response::new(Full::new(body)))
+                    }
+                });
+            let _ = hyper_util::server::conn::auto::Builder::new(TokioExecutor::new())
+                .serve_connection(TokioIo::new(stream), service)
+                .await;
+        });
+    }
 }
