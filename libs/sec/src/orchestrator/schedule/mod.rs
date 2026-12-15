@@ -1,20 +1,26 @@
-use crate::Result;
+// Adapted from Compallm SEC (9b9c92f8). Copyright 2026 The Compallm Contributors.
+// Modified for Osant: yielded events removed. SPDX-License-Identifier: Elastic-2.0.
+
 mod buffered;
 mod config;
 mod events;
 mod executor;
+mod indexed;
 mod scratch;
 mod single_event;
 mod system_schedule;
+mod threaded;
+mod threads;
 mod wake_set;
+pub use threaded::Threaded;
 
 use super::{Components, World, system::Observer};
+use crate::Result;
 pub use buffered::HandlerPolling;
 pub use config::OrderedEvents;
-#[doc(hidden)]
-pub use events::StreamEmitter;
-pub(super) use events::{EventBlocks, EventMatcher, poll_stream_item};
+pub(super) use events::{EventBlocks, EventMatcher};
 use futures_lite::future::yield_now;
+pub use indexed::{IndexedDispatch, IndexedHandler, IndexedOrchestrator, IndexedSchedule};
 use scratch::Pools;
 use std::{any::Any, marker::PhantomData, rc::Rc};
 use system_schedule::SystemSchedule;
@@ -22,7 +28,11 @@ use system_schedule::SystemSchedule;
 const EVENTS_PER_YIELD: usize = 16;
 
 /// A compiled async schedule that can be shared by multiple entities.
-pub struct Orchestrator {
+pub struct Orchestrator<M = Local> {
+    engine: M,
+}
+
+pub struct Local {
     schedule: SystemSchedule,
     pools: Pools,
     thread: PhantomData<Rc<()>>,
@@ -34,9 +44,11 @@ impl Orchestrator {
         declarations.build(&mut schedule)?;
         schedule.compile_conflicts();
         Ok(Self {
-            schedule,
-            pools: Pools::default(),
-            thread: PhantomData,
+            engine: Local {
+                schedule,
+                pools: Pools::default(),
+                thread: PhantomData,
+            },
         })
     }
 
@@ -63,12 +75,12 @@ impl Orchestrator {
     ) -> impl Future<Output = Result<()>> {
         let (components, storage) = components.dispatch_parts();
         executor::run(
-            &self.schedule,
-            event,
+            &self.engine.schedule,
+            executor::Event::Match(event),
             components,
             world,
             storage,
-            &self.pools,
+            &self.engine.pools,
             polling,
         )
     }

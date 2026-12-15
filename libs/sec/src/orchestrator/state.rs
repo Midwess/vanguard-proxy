@@ -1,3 +1,6 @@
+// Adapted from Compallm SEC (9b9c92f8). Copyright 2026 The Compallm Contributors.
+// Modified for Osant: yielded events removed. SPDX-License-Identifier: Elastic-2.0.
+
 use super::future_storage::FutureStorage;
 use crate::{Error, Result};
 use smallvec::SmallVec;
@@ -228,29 +231,25 @@ impl ComponentValues {
     }
 
     fn read<T: 'static>(&self) -> Result<Read<'_, T>> {
-        self.read_at(
-            &ComponentSlot::find().ok_or_else(|| Error::MissingComponent(type_name::<T>()))?,
-        )
+        self.read_at(&ComponentSlot::find().ok_or_else(missing_component::<T>)?)
     }
 
     pub(super) fn read_at<T: 'static>(&self, slot: &ComponentSlot<T>) -> Result<Read<'_, T>> {
         self.cell(slot)?
             .try_borrow()
-            .map(Read)
-            .map_err(|_| Error::ComponentBorrowed(type_name::<T>()))
+            .map(|value| Read(Borrow::Local(value)))
+            .map_err(|_| borrowed::<T>())
     }
 
     fn write<T: 'static>(&self) -> Result<Mut<'_, T>> {
-        self.write_at(
-            &ComponentSlot::find().ok_or_else(|| Error::MissingComponent(type_name::<T>()))?,
-        )
+        self.write_at(&ComponentSlot::find().ok_or_else(missing_component::<T>)?)
     }
 
     pub(super) fn write_at<T: 'static>(&self, slot: &ComponentSlot<T>) -> Result<Mut<'_, T>> {
         self.cell(slot)?
             .try_borrow_mut()
-            .map(Mut)
-            .map_err(|_| Error::ComponentBorrowed(type_name::<T>()))
+            .map(|value| Mut(Borrow::Local(value)))
+            .map_err(|_| borrowed::<T>())
     }
 
     fn cell<T: 'static>(&self, slot: &ComponentSlot<T>) -> Result<&RefCell<T>> {
@@ -258,7 +257,7 @@ impl ComponentValues {
             .0
             .get(slot.index())
             .and_then(Option::as_ref)
-            .ok_or_else(|| Error::MissingComponent(type_name::<T>()))?;
+            .ok_or_else(missing_component::<T>)?;
         // SAFETY: The registry assigns the slot only to T. Its live entry points
         // at an initialized PackedCell<T> in the retained Rc allocation.
         Ok(unsafe {
@@ -290,9 +289,7 @@ impl World {
     }
 
     pub fn resource<T: 'static>(&self) -> Result<Res<'_, T>> {
-        self.resource_at(
-            &ResourceSlot::find().ok_or_else(|| Error::MissingResource(type_name::<T>()))?,
-        )
+        self.resource_at(&ResourceSlot::find().ok_or_else(missing_resource::<T>)?)
     }
 
     pub(super) fn resource_at<T: 'static>(&self, slot: &ResourceSlot<T>) -> Result<Res<'_, T>> {
@@ -301,24 +298,44 @@ impl World {
             .and_then(Option::as_deref)
             .and_then(|value| value.downcast_ref())
             .map(Res)
-            .ok_or_else(|| Error::MissingResource(type_name::<T>()))
+            .ok_or_else(missing_resource::<T>)
     }
 }
 
 /// Shared access to an entity component.
-pub struct Read<'a, T>(Ref<'a, T>);
+pub struct Read<'a, T>(Borrow<Ref<'a, T>, &'a T>);
 
 /// Exclusive access to an entity component.
-pub struct Mut<'a, T>(RefMut<'a, T>);
+pub struct Mut<'a, T>(Borrow<RefMut<'a, T>, &'a mut T>);
 
 /// Shared access to a world resource.
-pub struct Res<'a, T>(&'a T);
+pub struct Res<'a, T>(pub(super) &'a T);
+
+enum Borrow<L, S> {
+    Local(L),
+    Shared(S),
+}
+
+impl<'a, T> Read<'a, T> {
+    pub(super) fn shared(value: &'a T) -> Self {
+        Self(Borrow::Shared(value))
+    }
+}
+
+impl<'a, T> Mut<'a, T> {
+    pub(super) fn shared(value: &'a mut T) -> Self {
+        Self(Borrow::Shared(value))
+    }
+}
 
 impl<T> Deref for Read<'_, T> {
     type Target = T;
 
     fn deref(&self) -> &T {
-        &self.0
+        match &self.0 {
+            Borrow::Local(value) => value,
+            Borrow::Shared(value) => value,
+        }
     }
 }
 
@@ -326,13 +343,19 @@ impl<T> Deref for Mut<'_, T> {
     type Target = T;
 
     fn deref(&self) -> &T {
-        &self.0
+        match &self.0 {
+            Borrow::Local(value) => value,
+            Borrow::Shared(value) => value,
+        }
     }
 }
 
 impl<T> DerefMut for Mut<'_, T> {
     fn deref_mut(&mut self) -> &mut T {
-        &mut self.0
+        match &mut self.0 {
+            Borrow::Local(value) => value,
+            Borrow::Shared(value) => value,
+        }
     }
 }
 
@@ -342,4 +365,16 @@ impl<T> Deref for Res<'_, T> {
     fn deref(&self) -> &T {
         self.0
     }
+}
+
+fn missing_component<T>() -> Error {
+    Error::MissingComponent(type_name::<T>())
+}
+
+fn missing_resource<T>() -> Error {
+    Error::MissingResource(type_name::<T>())
+}
+
+fn borrowed<T>() -> Error {
+    Error::ComponentBorrowed(type_name::<T>())
 }

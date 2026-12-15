@@ -1,3 +1,11 @@
+// Adapted from Compallm SEC (9b9c92f8). Copyright 2026 The Compallm Contributors.
+// Modified for Osant: yielded events removed. SPDX-License-Identifier: Elastic-2.0.
+
+use super::{
+    super::system::{SharedHandler, compile_shared},
+    threaded::Plan,
+};
+
 use super::super::{AsyncComponent, EventDeclarations, EventHandlers, Parallel, system::Handler};
 use super::system_schedule::{EventSchedule, SystemSchedule};
 use crate::Result;
@@ -8,12 +16,12 @@ pub trait OrderedEvents: EventDeclarations + BuildSchedule {}
 
 impl<T: EventDeclarations + BuildSchedule> OrderedEvents for T {}
 
-pub trait BuildSchedule {
-    fn build(self, schedule: &mut SystemSchedule) -> Result<()>;
+pub trait BuildSchedule<S = SystemSchedule> {
+    fn build(self, schedule: &mut S) -> Result<()>;
 }
 
-impl BuildSchedule for () {
-    fn build(self, _: &mut SystemSchedule) -> Result<()> {
+impl<S> BuildSchedule<S> for () {
+    fn build(self, _: &mut S) -> Result<()> {
         Ok(())
     }
 }
@@ -21,7 +29,7 @@ impl BuildSchedule for () {
 impl<E, H, Rest> BuildSchedule for (EventHandlers<E, H>, Rest)
 where
     E: Any + PartialEq,
-    H: HandlerList,
+    H: HandlerList<SystemSchedule>,
     Rest: BuildSchedule,
 {
     fn build(self, schedule: &mut SystemSchedule) -> Result<()> {
@@ -40,48 +48,40 @@ where
     }
 }
 
-trait HandlerList {
-    fn build_steps(
-        self,
-        schedule: &mut SystemSchedule,
-        steps: &mut Vec<Range<usize>>,
-    ) -> Result<()>;
-    fn build_group(self, schedule: &mut SystemSchedule) -> Result<()>;
+trait HandlerList<S> {
+    fn build_steps(self, schedule: &mut S, steps: &mut Vec<Range<usize>>) -> Result<()>;
+    fn build_group(self, schedule: &mut S) -> Result<()>;
 }
 
-impl HandlerList for () {
-    fn build_steps(self, _: &mut SystemSchedule, _: &mut Vec<Range<usize>>) -> Result<()> {
+impl<S> HandlerList<S> for () {
+    fn build_steps(self, _: &mut S, _: &mut Vec<Range<usize>>) -> Result<()> {
         Ok(())
     }
 
-    fn build_group(self, _: &mut SystemSchedule) -> Result<()> {
+    fn build_group(self, _: &mut S) -> Result<()> {
         Ok(())
     }
 }
 
-impl<H: HandlerConfig, Rest: HandlerList> HandlerList for (H, Rest) {
-    fn build_steps(
-        self,
-        schedule: &mut SystemSchedule,
-        steps: &mut Vec<Range<usize>>,
-    ) -> Result<()> {
-        let start = schedule.systems.len();
+impl<S: Count, H: HandlerConfig<S>, Rest: HandlerList<S>> HandlerList<S> for (H, Rest) {
+    fn build_steps(self, schedule: &mut S, steps: &mut Vec<Range<usize>>) -> Result<()> {
+        let start = schedule.count();
         self.0.build(schedule)?;
-        steps.push(start..schedule.systems.len());
+        steps.push(start..schedule.count());
         self.1.build_steps(schedule, steps)
     }
 
-    fn build_group(self, schedule: &mut SystemSchedule) -> Result<()> {
+    fn build_group(self, schedule: &mut S) -> Result<()> {
         self.0.build(schedule)?;
         self.1.build_group(schedule)
     }
 }
 
-trait HandlerConfig {
-    fn build(self, schedule: &mut SystemSchedule) -> Result<()>;
+trait HandlerConfig<S> {
+    fn build(self, schedule: &mut S) -> Result<()>;
 }
 
-impl<F: Handler<P> + 'static, P: 'static> HandlerConfig for AsyncComponent<F, P> {
+impl<F: Handler<P> + 'static, P: 'static> HandlerConfig<SystemSchedule> for AsyncComponent<F, P> {
     fn build(self, schedule: &mut SystemSchedule) -> Result<()> {
         let (system, declared) = self.compile()?;
         schedule.push(system, declared);
@@ -89,8 +89,49 @@ impl<F: Handler<P> + 'static, P: 'static> HandlerConfig for AsyncComponent<F, P>
     }
 }
 
-impl<H: HandlerList> HandlerConfig for Parallel<H> {
-    fn build(self, schedule: &mut SystemSchedule) -> Result<()> {
+impl<S, H: HandlerList<S>> HandlerConfig<S> for Parallel<H> {
+    fn build(self, schedule: &mut S) -> Result<()> {
         self.0.build_group(schedule)
+    }
+}
+
+trait Count {
+    fn count(&self) -> usize;
+}
+
+impl Count for SystemSchedule {
+    fn count(&self) -> usize {
+        self.systems.len()
+    }
+}
+
+impl Count for Plan {
+    fn count(&self) -> usize {
+        self.systems.len()
+    }
+}
+
+impl<F: SharedHandler<P>, P: 'static> HandlerConfig<Plan> for AsyncComponent<F, P> {
+    fn build(self, schedule: &mut Plan) -> Result<()> {
+        schedule.systems.push(compile_shared(self)?);
+        Ok(())
+    }
+}
+
+impl<E, H, Rest> BuildSchedule<Plan> for (EventHandlers<E, H>, Rest)
+where
+    E: Any + PartialEq + Send + Sync,
+    H: HandlerList<Plan>,
+    Rest: BuildSchedule<Plan>,
+{
+    fn build(self, schedule: &mut Plan) -> Result<()> {
+        let (event, handlers) = self.0.into_parts();
+        let mut steps = Vec::new();
+        handlers.build_steps(schedule, &mut steps)?;
+        schedule.add_event(
+            move |candidate| candidate.downcast_ref::<E>() == Some(&event),
+            steps,
+        );
+        self.1.build(schedule)
     }
 }

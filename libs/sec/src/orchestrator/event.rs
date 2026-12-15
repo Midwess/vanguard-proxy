@@ -1,6 +1,10 @@
+// Adapted from Compallm SEC (9b9c92f8). Copyright 2026 The Compallm Contributors.
+// Modified for Osant: yielded events removed. SPDX-License-Identifier: Elastic-2.0.
+
 use super::AsyncComponent;
 
 /// Components declared for an event value.
+#[derive(Clone)]
 pub struct EventHandlers<Event, Handlers> {
     event: Event,
     handlers: Handlers,
@@ -25,6 +29,7 @@ impl<Event, Handlers> EventHandlers<Event, Handlers> {
 }
 
 /// A group of components declared eligible to run together.
+#[derive(Clone)]
 pub struct Parallel<Handlers>(pub(super) Handlers);
 
 impl<Handlers> Parallel<Handlers> {

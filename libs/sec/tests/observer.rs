@@ -1,5 +1,8 @@
+// Adapted from Compallm SEC (9b9c92f8). Copyright 2026 The Compallm Contributors.
+// Included in Osant's adaptation under Elastic-2.0.
+
 use futures_lite::future::{block_on, poll_once, yield_now};
-use sec::{Components, Mut, Orchestrator, Read, Res, World, orchestrator};
+use sec::{Components, Mut, Orchestrator, Read, Res, Result, World, orchestrator};
 use std::{future::pending, pin::pin};
 
 #[derive(PartialEq)]
@@ -13,7 +16,7 @@ async fn observe(
     mut remaining: Mut<'_, Remaining>,
     observed: Read<'_, Observed>,
     increment: Res<'_, Increment>,
-) -> sec::Result<Option<Ready>> {
+) -> Result<Option<Ready>> {
     if remaining.0 == 0 {
         return Ok(None);
     }
@@ -23,13 +26,13 @@ async fn observe(
     Ok(Some(Ready))
 }
 
-async fn handle(mut observed: Mut<'_, Observed>, increment: Res<'_, Increment>) -> sec::Result<()> {
+async fn handle(mut observed: Mut<'_, Observed>, increment: Res<'_, Increment>) -> Result<()> {
     observed.0 += increment.0;
     Ok(())
 }
 
 #[test]
-fn observer_borrows_only_its_parameters_and_releases_them_before_dispatch() -> sec::Result<()> {
+fn observer_borrows_only_its_parameters_and_releases_them_before_dispatch() -> Result<()> {
     let schedule = Orchestrator::new(orchestrator! {
         on Ready { async handle; }
     })?;
@@ -43,8 +46,8 @@ fn observer_borrows_only_its_parameters_and_releases_them_before_dispatch() -> s
 }
 
 #[test]
-fn dropping_a_suspended_observer_releases_its_component_access() -> sec::Result<()> {
-    async fn observe(mut remaining: Mut<'_, Remaining>) -> sec::Result<Option<Ready>> {
+fn dropping_a_suspended_observer_releases_its_component_access() -> Result<()> {
+    async fn observe(mut remaining: Mut<'_, Remaining>) -> Result<Option<Ready>> {
         remaining.0 = 1;
         pending().await
     }
@@ -62,8 +65,8 @@ fn dropping_a_suspended_observer_releases_its_component_access() -> sec::Result<
 }
 
 #[test]
-fn conflicting_observer_parameters_are_rejected_before_running() -> sec::Result<()> {
-    async fn observe(_: Read<'_, Remaining>, _: Mut<'_, Remaining>) -> sec::Result<Option<Ready>> {
+fn conflicting_observer_parameters_are_rejected_before_running() -> Result<()> {
+    async fn observe(_: Read<'_, Remaining>, _: Mut<'_, Remaining>) -> Result<Option<Ready>> {
         panic!("observer should be rejected before invocation");
     }
 

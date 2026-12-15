@@ -1,3 +1,6 @@
+// Adapted from Compallm SEC (9b9c92f8). Copyright 2026 The Compallm Contributors.
+// Modified for Osant: yielded events removed. SPDX-License-Identifier: Elastic-2.0.
+
 use super::{
     Access, ComponentValues, EventMatcher, FutureStorage, HandlerResult, StoredFuture, System,
     World,
@@ -7,8 +10,17 @@ use crate::{Error, Mut, Result};
 use std::{any::Any, future::Future, marker::PhantomData, ops::AsyncFn, result};
 
 pub struct AsyncComponent<F, Params> {
-    function: F,
+    pub(super) function: F,
     params: PhantomData<fn() -> Params>,
+}
+
+impl<F: Clone, Params> Clone for AsyncComponent<F, Params> {
+    fn clone(&self) -> Self {
+        Self {
+            function: self.function.clone(),
+            params: PhantomData,
+        }
+    }
 }
 
 impl<F, Params> AsyncComponent<F, Params> {
@@ -65,16 +77,11 @@ impl<F: Handler<Params>, Params> System for FunctionSystem<F, Params> {
             .declaration
             .function
             .run(&self.state, components, world, events);
-        if F::STREAMS {
-            storage.store_stream(work)
-        } else {
-            storage.store(work)
-        }
+        storage.store(work)
     }
 }
 
 pub(in crate::orchestrator) trait Handler<Params> {
-    const STREAMS: bool = false;
     const CAN_EMIT: bool;
     type State: 'static;
     fn run(
@@ -87,13 +94,13 @@ pub(in crate::orchestrator) trait Handler<Params> {
     fn bind(output: &mut Vec<Access>) -> Self::State;
 }
 
-/// Associates a handler's returned value with its application error type.
+/// Delivers a handler's result to `Returned<Self>`, preserving its error type.
 pub trait ReturnValue: Sized + 'static {
     type Error: std::error::Error + 'static;
 }
 
-/// A result slot. Insert an empty slot into the dispatch components before
-/// running a handler that returns `T`. At most one result may fill the slot.
+/// Install an empty slot in the dispatch components before running returning handlers.
+/// At most one handler may return this type per dispatch.
 pub struct Returned<T: ReturnValue>(Option<result::Result<T, T::Error>>);
 
 impl<T: ReturnValue> Default for Returned<T> {
@@ -103,7 +110,6 @@ impl<T: ReturnValue> Default for Returned<T> {
 }
 
 impl<T: ReturnValue> Returned<T> {
-    /// Removes the recorded success or application error, if a handler ran.
     pub fn take(&mut self) -> Option<result::Result<T, T::Error>> {
         self.0.take()
     }
@@ -190,12 +196,12 @@ impl<F: AsyncFn() -> result::Result<O, O::Error>, O: HandlerOutput> Handler<()> 
 
     async fn run(
         &self,
-        state: &Self::State,
+        receiver: &Self::State,
         components: &ComponentValues,
         world: &World,
         events: EventMatcher<'_>,
     ) -> HandlerResult {
-        let receiver = O::Receiver::fetch(state, components, world, Some(events))?;
+        let receiver = O::Receiver::fetch(receiver, components, world)?;
         O::complete(self().await, receiver, events)
     }
 
@@ -211,8 +217,7 @@ macro_rules! impl_handler {
             F: AsyncFn($($param),+) -> result::Result<O, O::Error>
                 + for<'a> AsyncFn($($param::Item<'a>),+) -> result::Result<O, O::Error>,
         {
-            const STREAMS: bool = false $(|| $param::STREAMS)+;
-            const CAN_EMIT: bool = O::CAN_EMIT || <F as Handler<($($param,)+)>>::STREAMS;
+            const CAN_EMIT: bool = O::CAN_EMIT;
 
             type State = (<O::Receiver as Param>::State, $($param::State,)+);
 
@@ -226,8 +231,8 @@ macro_rules! impl_handler {
                     handler($($param),+).await
                 }
                 let (receiver, $($param,)+) = state;
-                let receiver = O::Receiver::fetch(receiver, components, world, Some(events))?;
-                let result = invoke(self, $($param::fetch($param, components, world, Some(events))?),+).await;
+                let receiver = O::Receiver::fetch(receiver, components, world)?;
+                let result = invoke(self, $($param::fetch($param, components, world)?),+).await;
                 O::complete(result, receiver, events)
             }
 

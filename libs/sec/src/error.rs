@@ -1,9 +1,7 @@
 use std::io;
 
-/// A result from SEC's scheduler, component, or pool APIs.
 pub type Result<T> = std::result::Result<T, Error>;
 
-/// An error in dispatch, component access, worker lifecycle, or I/O.
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
     #[error(transparent)]
@@ -18,14 +16,16 @@ pub enum Error {
     ConflictingAccess,
     #[error("dispatch already has a return value")]
     DuplicateReturn,
-    #[error("follow-up events wait on components held by the handlers emitting them")]
-    EventStreamDeadlock,
-    #[error("worker count and pool capacities must be positive")]
+    #[error("invalid indexed event key {0}")]
+    InvalidEventKey(i64),
+    #[error("duplicate indexed event key {0}")]
+    DuplicateEventKey(i64),
+    #[error("SEC handler panicked")]
+    HandlerPanicked,
+    #[error("invalid SEC scheduler limits")]
     InvalidPoolLimits,
-    #[error("task pool closed")]
+    #[error("SEC scheduler closed")]
     PoolClosed,
-    #[error("local worker exited during startup")]
-    WorkerStartupFailed,
     /// A handler returned `Flow::Stop`. Dispatch turns this into success before returning,
     /// so callers never observe it; it travels as an error only to unwind the executor.
     #[doc(hidden)]

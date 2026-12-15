@@ -1,6 +1,9 @@
 Compallm SEC
 Copyright 2026 The Compallm Contributors
 
-SEC was imported from the Compallm repository (the local Cosin checkout),
-revision 1e18af9c. The typed return API follows Osant SEC at revision 254a492.
-The import was modified for Vanguard Proxy. See LICENSE for Elastic License 2.0.
+Osant includes modified portions of the Compallm SEC scheduler from revision
+9b9c92f8, licensed under the Elastic License 2.0. See LICENSE.
+
+The adaptation retains SEC's orchestrator and typed component access. It uses
+Tokio runtimes and one ready bitmap per pool thread, without yielded event
+streams or an io_uring backend.

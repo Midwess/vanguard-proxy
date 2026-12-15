@@ -1,3 +1,6 @@
+// Adapted from Compallm SEC (9b9c92f8). Copyright 2026 The Compallm Contributors.
+// Modified for Osant: yielded events removed. SPDX-License-Identifier: Elastic-2.0.
+
 use super::{
     super::{Components, World},
     param::{ObserverParam, for_each_parameter_tuple, validate_access},
@@ -87,7 +90,7 @@ macro_rules! impl_observer {
                 }
 
                 let ($($param,)+) = state;
-                invoke(self, $($param::fetch($param, components.values(), world, None)?),+).await
+                invoke(self, $($param::fetch($param, components.values(), world)?),+).await
             }
         }
     };

@@ -6,7 +6,6 @@ members = [
     "libs/plugins",
     "libs/postgres",
     "libs/sec",
-    "libs/sec/stream-events",
     "proxy",
     "sdk",
     "tools/loadgen",
