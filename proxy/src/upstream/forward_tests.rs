@@ -395,6 +395,27 @@ mod timeouts {
 mod retries {
     use super::*;
 
+    #[tokio::test]
+    async fn a_failing_replica_stops_receiving_requests_after_three_failures() {
+        LocalSet::new()
+            .run_until(async {
+                let upstream = TestUpstream::start(Speaks::Http1, Duration::ZERO).await;
+                let gateway = gateway(
+                    &[
+                        (format!("http://{}/", closed_port()), 0),
+                        (format!("http://{}/", upstream.addr), 0),
+                    ],
+                    0,
+                );
+                let mut statuses = Vec::new();
+                for _ in 0..10 {
+                    statuses.push(send(&gateway, get("/r")).await.status.as_u16());
+                }
+                assert_eq!(statuses, [502, 200, 502, 200, 502, 200, 200, 200, 200, 200]);
+            })
+            .await;
+    }
+
     fn closed_port() -> SocketAddr {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         listener.local_addr().unwrap()

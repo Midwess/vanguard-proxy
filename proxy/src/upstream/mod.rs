@@ -6,6 +6,7 @@ pub(crate) mod forward;
 #[cfg(test)]
 mod forward_tests;
 pub(crate) mod headers;
+pub(crate) mod health;
 pub(crate) mod pool;
 #[cfg(test)]
 pub(crate) mod testing;
@@ -26,16 +27,27 @@ pub fn install_worker_state(world: &mut sec::World) {
     world.insert_resource(RefCell::new(balance::Balancer::default()));
     world.insert_resource(RefCell::new(dns::AddressCursors::default()));
     world.insert_resource(RefCell::new(pool::Pool::default()));
+    world.insert_resource(RefCell::new(health::Health::default()));
 }
 
-/// Trims idle upstream connections until the worker stops.
+/// Trims idle upstream connections and probes unhealthy addresses until the worker stops.
 pub async fn maintain(world: &sec::World) {
-    let mut tick = interval(TRIM_INTERVAL);
-    tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
+    let mut trim = interval(TRIM_INTERVAL);
+    trim.set_missed_tick_behavior(MissedTickBehavior::Skip);
+    let mut probe = interval(health::PROBE_INTERVAL);
+    probe.set_missed_tick_behavior(MissedTickBehavior::Skip);
     loop {
-        tick.tick().await;
-        if let Ok(pool) = world.resource::<RefCell<pool::Pool>>() {
-            pool.borrow_mut().trim(Instant::now());
+        tokio::select! {
+            _ = trim.tick() => {
+                if let Ok(pool) = world.resource::<RefCell<pool::Pool>>() {
+                    pool.borrow_mut().trim(Instant::now());
+                }
+            }
+            _ = probe.tick() => {
+                if let Ok(health) = world.resource::<RefCell<health::Health>>() {
+                    health::probe(&health).await;
+                }
+            }
         }
     }
 }

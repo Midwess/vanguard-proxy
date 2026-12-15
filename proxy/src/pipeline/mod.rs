@@ -19,6 +19,7 @@ use crate::{
     upstream::{
         forward::{self, ForwardError},
         headers::remove_hop_by_hop,
+        health::Health,
         pool::Pool,
     },
 };
@@ -180,6 +181,9 @@ impl RequestPipeline {
         let pool = world
             .resource::<RefCell<Pool>>()
             .map_err(|_| ForwardError::InvalidTarget)?;
+        let health = world
+            .resource::<RefCell<Health>>()
+            .map_err(|_| ForwardError::InvalidTarget)?;
         let retries = u16::try_from(route.matched().service.retries).unwrap_or(0);
         let mut attempt = 0;
         let connection = loop {
@@ -189,6 +193,7 @@ impl RequestPipeline {
                     Ok(connection) => break connection,
                     Err(failure) => failure,
                 };
+            health.borrow_mut().record_failure(address);
             let matched = route.matched();
             ::log::warn!(event = "proxy.upstream_connect_failed", service = matched.service.name.as_str(), route = matched.route, address:% = address, attempt = attempt, error:% = failure; "could not connect to upstream replica");
             if !failure.before_sending() || attempt >= retries {
@@ -223,8 +228,8 @@ impl RequestPipeline {
             Ok(mut head) => head.take_parts(),
             Err(_) => return Err(ForwardError::InvalidTarget),
         };
-        let (replica, _) = target;
-        forward::send(
+        let (replica, address) = target;
+        let response = forward::send(
             &pool,
             connection,
             &route,
@@ -232,7 +237,13 @@ impl RequestPipeline {
             parts,
             body,
         )
-        .await
+        .await;
+        match &response {
+            Ok(_) => health.borrow_mut().record_success(address),
+            Err(ForwardError::Timeout) => health.borrow_mut().record_failure(address),
+            Err(_) => {}
+        }
+        response
     }
 
     /// Stores the response head in the exchange, lets `Response` handlers edit it for a

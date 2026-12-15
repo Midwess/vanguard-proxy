@@ -4,6 +4,7 @@ use crate::{
     upstream::{
         balance::Balancer,
         dns::{AddressBook, AddressCursors},
+        health::Health,
     },
 };
 use hyper::StatusCode;
@@ -16,6 +17,7 @@ pub async fn select(
     balancer: Res<'_, RefCell<Balancer>>,
     cursors: Res<'_, RefCell<AddressCursors>>,
     addresses: Res<'_, RefCell<Arc<AddressBook>>>,
+    health: Res<'_, RefCell<Health>>,
     mut target: Mut<'_, UpstreamTarget>,
     mut local: Mut<'_, LocalResponse>,
 ) -> sec::Result<Flow> {
@@ -24,7 +26,8 @@ pub async fn select(
         return Ok(Flow::Stop);
     };
     let book = Arc::clone(&addresses.borrow());
-    let untried = |address: SocketAddr| !target.tried(address);
+    let health = health.borrow();
+    let untried = |address: SocketAddr| !target.tried(address) && health.is_healthy(address);
     let picked = balancer.borrow_mut().pick(route, |index| {
         reachable(route.replica(index), &book, untried)
     });
