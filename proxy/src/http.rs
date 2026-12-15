@@ -1,4 +1,4 @@
-use crate::orchestrator::RequestPipeline;
+use crate::pipeline::RequestPipeline;
 use hyper::{rt::Executor, service::service_fn};
 use hyper_util::{
     rt::{TokioIo, TokioTimer},

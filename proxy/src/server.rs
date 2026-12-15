@@ -1,8 +1,7 @@
 //! Supervises thread-local Hyper workers, one router refresher, and the admin service.
 
-mod handlers;
 mod http;
-mod orchestrator;
+mod pipeline;
 mod plugins;
 mod routing;
 #[cfg(test)]

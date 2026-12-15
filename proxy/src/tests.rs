@@ -35,7 +35,14 @@ impl log::Log for RequestThreads {
                 assert_eq!(self.owner.get(), Some(&current.id()));
                 &self.admin
             }
-            Some("vanguard_proxy::handlers::respond") => {
+            Some("vanguard_proxy::pipeline") => {
+                // Other tests in this process drive the pipeline on their own threads.
+                let worker = current
+                    .name()
+                    .is_some_and(|name| name.starts_with("vanguard-proxy-"));
+                if !worker && self.owner.get() != Some(&current.id()) {
+                    return;
+                }
                 assert_eq!(current.name(), Some("vanguard-proxy-0"));
                 assert_ne!(self.owner.get(), Some(&current.id()));
                 &self.proxy

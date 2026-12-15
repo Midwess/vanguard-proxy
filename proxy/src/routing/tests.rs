@@ -58,7 +58,9 @@ fn matches_priority_and_longest_cidr_without_leaking_a_group_rule() -> Result<()
         .uri("/v1/orders?next=1")
         .header("host", "ORDERS.internal:8000")
         .header("x-client", "cli")
-        .body(())?;
+        .body(())?
+        .into_parts()
+        .0;
     let selected = |peer: IpAddr| snapshot.select(&query, peer).unwrap();
     assert_eq!(selected("10.1.3.4".parse()?).matched().route, "office");
     assert_eq!(
@@ -70,7 +72,9 @@ fn matches_priority_and_longest_cidr_without_leaking_a_group_rule() -> Result<()
     let nonmatching = Request::builder()
         .method("GET")
         .uri("http://orders.internal/v1/orders")
-        .body(())?;
+        .body(())?
+        .into_parts()
+        .0;
     assert_eq!(
         snapshot
             .select(&nonmatching, "10.1.3.4".parse()?)
@@ -144,7 +148,7 @@ mod plugins_per_route {
     }
 
     fn header_for(snapshot: &Arc<Snapshot>, path: &str) -> Option<String> {
-        let request = Request::builder().uri(path).body(()).unwrap();
+        let (request, ()) = Request::builder().uri(path).body(()).unwrap().into_parts();
         let selected = snapshot.select(&request, "192.0.2.1".parse().unwrap())?;
         selected
             .matched()
@@ -178,7 +182,7 @@ mod plugins_per_route {
         );
 
         let plugin_of = |path: &str| {
-            let request = Request::builder().uri(path).body(()).unwrap();
+            let (request, ()) = Request::builder().uri(path).body(()).unwrap().into_parts();
             let selected = snapshot
                 .select(&request, "192.0.2.1".parse().unwrap())
                 .unwrap();

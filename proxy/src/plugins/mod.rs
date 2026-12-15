@@ -20,6 +20,12 @@ pub struct RoutePlugins {
 }
 
 impl RoutePlugins {
+    /// No plugins; used before a route matches.
+    pub const NONE: RoutePlugins = RoutePlugins {
+        correlation_id: None,
+        request_size: None,
+    };
+
     pub fn correlation_id(&self) -> Option<&correlation_id::Compiled> {
         self.correlation_id.as_deref()
     }

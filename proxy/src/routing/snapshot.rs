@@ -1,8 +1,8 @@
 use crate::plugins::{self, CompiledPlugin, RoutePlugins};
 use hyper::{
-    Method, Request,
+    Method,
     header::{self, HeaderName, HeaderValue},
-    http::uri::Authority,
+    http::{request, uri::Authority},
 };
 use ipnetwork::IpNetwork;
 use std::{collections::HashMap, io, net::IpAddr, sync::Arc};
@@ -130,21 +130,17 @@ impl Snapshot {
         self.routes.len()
     }
 
-    pub fn select<B>(
+    pub fn select(
         self: &Arc<Self>,
-        request: &Request<B>,
+        request: &request::Parts,
         peer: IpAddr,
     ) -> Option<SelectedRoute> {
-        let host = request
-            .uri()
-            .authority()
-            .map(Authority::as_str)
-            .or_else(|| {
-                request
-                    .headers()
-                    .get(header::HOST)
-                    .and_then(|host| host.to_str().ok())
-            });
+        let host = request.uri.authority().map(Authority::as_str).or_else(|| {
+            request
+                .headers
+                .get(header::HOST)
+                .and_then(|host| host.to_str().ok())
+        });
         let peer = peer.to_canonical();
         let caller_group = self
             .networks
@@ -245,9 +241,9 @@ impl Route {
         })
     }
 
-    fn matches<B>(
+    fn matches(
         &self,
-        request: &Request<B>,
+        request: &request::Parts,
         host: Option<&str>,
         caller_group: Option<usize>,
     ) -> bool {
@@ -260,11 +256,11 @@ impl Route {
             && self
                 .path_prefix
                 .as_ref()
-                .is_none_or(|path| request.uri().path().starts_with(path))
-            && (self.methods.is_empty() || self.methods.contains(request.method()))
+                .is_none_or(|path| request.uri.path().starts_with(path))
+            && (self.methods.is_empty() || self.methods.contains(&request.method))
             && self.headers.iter().all(|(name, accepted)| {
                 request
-                    .headers()
+                    .headers
                     .get_all(name)
                     .iter()
                     .any(|value| accepted.contains(value))

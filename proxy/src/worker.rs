@@ -2,7 +2,7 @@
 
 use crate::{
     http,
-    orchestrator::RequestPipeline,
+    pipeline::RequestPipeline,
     routing::{Router, Snapshot},
 };
 use futures_util::{StreamExt, stream::FuturesUnordered};
