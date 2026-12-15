@@ -3,6 +3,7 @@ members = [
     "admin",
     "libs/config",
     "libs/connection",
+    "libs/plugins",
     "libs/postgres",
     "libs/sec",
     "libs/sec/stream-events",

@@ -3465,6 +3465,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "vanguard-plugins"
+version = "0.1.0"
+dependencies = [
+ "http 1.6.0",
+ "serde",
+ "serde_json",
+ "thiserror",
+]
+
+[[package]]
 name = "vanguard-postgres"
 version = "0.1.0"
 dependencies = [
