@@ -2,6 +2,7 @@
 //! Vanguard gateway without writing admin requests.
 
 pub mod admin;
+pub mod middleware;
 
 pub use admin::{
     AdminClient, Error, Listener, MiddlewareBinding, MiddlewareDefinition, PluginDefinition,
