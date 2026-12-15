@@ -151,7 +151,10 @@ mod across_handlers {
         })?;
         let log = dispatch(&schedule)?;
         assert!(log.contains(&"deny"));
-        assert!(!log.contains(&"slow finished"), "sibling kept running: {log:?}");
+        assert!(
+            !log.contains(&"slow finished"),
+            "sibling kept running: {log:?}"
+        );
         assert!(!log.contains(&"after"), "a later step ran: {log:?}");
         Ok(())
     }
@@ -175,7 +178,10 @@ mod across_handlers {
         let log = dispatch(&schedule)?;
         assert!(log.contains(&"deny"), "{log:?}");
         assert!(!log.contains(&"after"), "{log:?}");
-        assert!(!log.contains(&"audit"), "a follow-up ran after the stop: {log:?}");
+        assert!(
+            !log.contains(&"audit"),
+            "a follow-up ran after the stop: {log:?}"
+        );
         Ok(())
     }
 }

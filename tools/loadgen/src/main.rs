@@ -89,7 +89,8 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Options, String> {
         match flag.as_str() {
             "--url" => url = Some(value()?),
             "--method" => {
-                options.method = Method::from_bytes(value()?.as_bytes()).map_err(|e| e.to_string())?
+                options.method =
+                    Method::from_bytes(value()?.as_bytes()).map_err(|e| e.to_string())?
             }
             "--connections" => options.connections = number(&value()?)?,
             "--streams" => options.streams = number(&value()?)?,
@@ -99,9 +100,7 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Options, String> {
             "--body-bytes" => options.body = Bytes::from(vec![b'x'; number(&value()?)?]),
             "--header" => {
                 let header = value()?;
-                let (name, value) = header
-                    .split_once(':')
-                    .ok_or("headers use 'name: value'")?;
+                let (name, value) = header.split_once(':').ok_or("headers use 'name: value'")?;
                 options
                     .headers
                     .push((name.trim().to_owned(), value.trim().to_owned()));
@@ -155,7 +154,12 @@ async fn drive_connection(
     deadline: Instant,
 ) -> Result<Samples, BoxError> {
     let mut samples = Samples::default();
-    let authority = options.uri.authority().expect("validated").as_str().to_owned();
+    let authority = options
+        .uri
+        .authority()
+        .expect("validated")
+        .as_str()
+        .to_owned();
     while Instant::now() < deadline {
         let stream = match TcpStream::connect(&authority).await {
             Ok(stream) => stream,
@@ -228,7 +232,8 @@ impl Samples {
         match outcome {
             Ok(status) => {
                 let micros = done.duration_since(sent).as_micros();
-                self.latencies_us.push(u32::try_from(micros).unwrap_or(u32::MAX));
+                self.latencies_us
+                    .push(u32::try_from(micros).unwrap_or(u32::MAX));
                 *self.statuses.entry(status.as_u16()).or_default() += 1;
             }
             Err(_) => self.errors += 1,
@@ -261,7 +266,10 @@ impl RequestTemplate {
         let uri = if self.http2 {
             self.uri.clone()
         } else {
-            self.uri.path_and_query().map_or("/", |p| p.as_str()).parse()?
+            self.uri
+                .path_and_query()
+                .map_or("/", |p| p.as_str())
+                .parse()?
         };
         let mut request = Request::builder().method(self.method.clone()).uri(uri);
         if !self.http2 {

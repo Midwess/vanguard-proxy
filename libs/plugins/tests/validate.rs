@@ -5,7 +5,10 @@ use vanguard_plugins::{ConfigError, PluginName, validate};
 fn rejects_an_unknown_plugin_name() {
     for name in ["grpc-web", "key-auth", "", "CORRELATION-ID"] {
         assert!(
-            matches!(validate(name, &json!({})), Err(ConfigError::UnknownPlugin(_))),
+            matches!(
+                validate(name, &json!({})),
+                Err(ConfigError::UnknownPlugin(_))
+            ),
             "{name} was accepted"
         );
     }
@@ -15,7 +18,10 @@ fn rejects_an_unknown_plugin_name() {
 fn resolves_built_in_names() {
     for name in PluginName::ALL {
         assert_eq!(name.as_str().parse::<PluginName>(), Ok(*name));
-        assert_eq!(validate(name.as_str(), &json!({})).map(|c| c.name()), Ok(*name));
+        assert_eq!(
+            validate(name.as_str(), &json!({})).map(|c| c.name()),
+            Ok(*name)
+        );
     }
 }
 
@@ -81,7 +87,10 @@ mod correlation_id {
         assert!(
             matches!(
                 validate("correlation-id", &config),
-                Err(ConfigError::Invalid { plugin: PluginName::CorrelationId, .. })
+                Err(ConfigError::Invalid {
+                    plugin: PluginName::CorrelationId,
+                    ..
+                })
             ),
             "{config} was accepted"
         );
@@ -122,9 +131,18 @@ mod request_size_limiting {
 
     #[test]
     fn converts_each_size_unit_with_kongs_factors() {
-        assert_eq!(limit(json!({"allowed_payload_size": 10, "size_unit": "bytes"})), 10);
-        assert_eq!(limit(json!({"allowed_payload_size": 10, "size_unit": "kilobytes"})), 10_240);
-        assert_eq!(limit(json!({"allowed_payload_size": 10, "size_unit": "megabytes"})), 10_485_760);
+        assert_eq!(
+            limit(json!({"allowed_payload_size": 10, "size_unit": "bytes"})),
+            10
+        );
+        assert_eq!(
+            limit(json!({"allowed_payload_size": 10, "size_unit": "kilobytes"})),
+            10_240
+        );
+        assert_eq!(
+            limit(json!({"allowed_payload_size": 10, "size_unit": "megabytes"})),
+            10_485_760
+        );
         assert_eq!(limit(json!({"allowed_payload_size": 0})), 0);
     }
 
@@ -141,7 +159,10 @@ mod request_size_limiting {
             assert!(
                 matches!(
                     validate("request-size-limiting", &config),
-                    Err(ConfigError::Invalid { plugin: PluginName::RequestSizeLimiting, .. })
+                    Err(ConfigError::Invalid {
+                        plugin: PluginName::RequestSizeLimiting,
+                        ..
+                    })
                 ),
                 "{config} was accepted"
             );
@@ -151,9 +172,16 @@ mod request_size_limiting {
 
 #[test]
 fn rejects_configuration_that_is_not_an_object() {
-    for config in [json!(["X-Request-Id", "uuid", true]), json!("defaults"), json!(1)] {
+    for config in [
+        json!(["X-Request-Id", "uuid", true]),
+        json!("defaults"),
+        json!(1),
+    ] {
         assert!(
-            matches!(validate("correlation-id", &config), Err(ConfigError::Invalid { .. })),
+            matches!(
+                validate("correlation-id", &config),
+                Err(ConfigError::Invalid { .. })
+            ),
             "{config} was accepted"
         );
     }

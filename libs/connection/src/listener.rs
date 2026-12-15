@@ -141,7 +141,10 @@ mod tests {
                 let mut reply = [0; 2];
                 time::timeout(Duration::from_secs(2), client.read_exact(&mut reply)).await??;
                 assert_eq!(&reply, b"ok");
-                assert!(!serving.is_finished(), "listener stopped after one accept error");
+                assert!(
+                    !serving.is_finished(),
+                    "listener stopped after one accept error"
+                );
 
                 stop.cancel();
                 serving.await.map_err(io::Error::other)?
