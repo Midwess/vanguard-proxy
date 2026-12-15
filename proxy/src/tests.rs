@@ -1,4 +1,4 @@
-use super::{Gateway, ProxyConfig};
+use super::{Gateway, ProxyConfig, routing::Snapshot};
 use http_body_util::{BodyExt, Empty};
 use hyper::{Request, StatusCode, Version, body::Bytes, client::conn};
 use hyper_util::rt::{TokioExecutor, TokioIo};
@@ -12,6 +12,10 @@ use std::{
     time::Duration,
 };
 use tokio::{net::TcpStream, time::timeout};
+use vanguard_postgres::{
+    models::{routes, services},
+    routing::SnapshotRows,
+};
 
 struct RequestThreads {
     owner: OnceLock<ThreadId>,
@@ -25,12 +29,19 @@ impl log::Log for RequestThreads {
     }
 
     fn log(&self, record: &log::Record<'_>) {
+        let current = thread::current();
         let observed = match record.module_path() {
-            Some("vanguard_admin") => &self.admin,
-            Some("vanguard_proxy::http") => &self.proxy,
+            Some("vanguard_admin") => {
+                assert_eq!(self.owner.get(), Some(&current.id()));
+                &self.admin
+            }
+            Some("vanguard_proxy::handlers::respond") => {
+                assert_eq!(current.name(), Some("vanguard-proxy-0"));
+                assert_ne!(self.owner.get(), Some(&current.id()));
+                &self.proxy
+            }
             _ => return,
         };
-        assert_eq!(self.owner.get(), Some(&thread::current().id()));
         observed.store(true, Ordering::Relaxed);
     }
 
@@ -38,7 +49,7 @@ impl log::Log for RequestThreads {
 }
 
 #[tokio::test]
-async fn serves_actix_and_hyper_on_the_current_thread() -> Result<(), Box<dyn Error>> {
+async fn serves_admin_on_supervisor_and_hyper_on_proxy_worker() -> Result<(), Box<dyn Error>> {
     static REQUEST_THREADS: RequestThreads = RequestThreads {
         owner: OnceLock::new(),
         admin: AtomicBool::new(false),
@@ -50,10 +61,31 @@ async fn serves_actix_and_hyper_on_the_current_thread() -> Result<(), Box<dyn Er
     let config = ProxyConfig {
         proxy_addr: ([127, 0, 0, 1], 0).into(),
         admin_addr: Some(([127, 0, 0, 1], 0).into()),
+        ..ProxyConfig::default()
     };
     let gateway = Gateway::bind(&config).await?;
     let admin = gateway.admin_addr()?.expect("admin configured");
     let proxy = gateway.proxy_addr()?;
+    let snapshot = Snapshot::compile(SnapshotRows {
+        revision: 1,
+        services: vec![services::Model {
+            id: "orders".into(),
+            name: "orders".into(),
+            plugins: Vec::new(),
+        }],
+        routes: vec![routes::Model {
+            id: "orders-route".into(),
+            service_id: "orders".into(),
+            name: "orders".into(),
+            priority: 0,
+            host: None,
+            path_prefix: Some("/orders".into()),
+            methods: Vec::new(),
+            headers: "{}".parse()?,
+            caller_group_id: None,
+        }],
+        networks: Vec::new(),
+    })?;
     let (stop, stopped) = tokio::sync::oneshot::channel();
 
     let probe = async move {
@@ -108,6 +140,15 @@ async fn serves_actix_and_hyper_on_the_current_thread() -> Result<(), Box<dyn Er
         assert_eq!(response.version(), Version::HTTP_2);
         assert_eq!(response.status(), StatusCode::NOT_FOUND);
 
+        let response = client
+            .send_request(
+                Request::builder()
+                    .uri("http://localhost/orders")
+                    .body(Empty::<Bytes>::new())?,
+            )
+            .await?;
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+
         stop.send(()).expect("gateway is running");
         Ok::<(), Box<dyn Error>>(())
     };
@@ -116,7 +157,7 @@ async fn serves_actix_and_hyper_on_the_current_thread() -> Result<(), Box<dyn Er
         tokio::try_join!(
             async {
                 gateway
-                    .serve(async {
+                    .serve(snapshot, None, async {
                         let _ = stopped.await;
                         Ok(())
                     })

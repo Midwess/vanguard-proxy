@@ -1,10 +1,5 @@
-use http_body_util::Empty;
-use hyper::{
-    Request, Response, StatusCode,
-    body::{Bytes, Incoming},
-    rt::Executor,
-    service::service_fn,
-};
+use crate::orchestrator::RequestPipeline;
+use hyper::{rt::Executor, service::service_fn};
 use hyper_util::{
     rt::{TokioIo, TokioTimer},
     server::conn::auto,
@@ -14,7 +9,7 @@ use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
 use vanguard_connection::listener;
 
-const MAX_CONNECTIONS: usize = 128;
+pub(super) const MAX_CONNECTIONS: usize = 128;
 
 #[derive(Clone, Copy)]
 struct LocalExecutor;
@@ -25,7 +20,12 @@ impl<F: Future<Output = ()> + 'static> Executor<F> for LocalExecutor {
     }
 }
 
-pub async fn serve(socket: TcpListener, stop: CancellationToken) -> io::Result<()> {
+pub async fn serve(
+    socket: TcpListener,
+    stop: CancellationToken,
+    pipeline: Rc<RequestPipeline>,
+    limit: usize,
+) -> io::Result<()> {
     let mut builder = auto::Builder::new(LocalExecutor);
     builder
         .http1()
@@ -39,11 +39,16 @@ pub async fn serve(socket: TcpListener, stop: CancellationToken) -> io::Result<(
     let builder = Rc::new(builder);
     let shutdown = stop.clone();
 
-    listener::serve(socket, stop, MAX_CONNECTIONS, move |stream, _| {
+    listener::serve(socket, stop, limit, move |stream, peer| {
         let builder = Rc::clone(&builder);
         let shutdown = shutdown.clone();
+        let pipeline = Rc::clone(&pipeline);
         async move {
-            let mut connection = pin!(builder.serve_connection(TokioIo::new(stream), service_fn(request)));
+            let service = service_fn(|req| {
+                let pipeline = Rc::clone(&pipeline);
+                async move { Ok::<_, Infallible>(pipeline.handle(req, peer.ip()).await) }
+            });
+            let mut connection = pin!(builder.serve_connection(TokioIo::new(stream), service));
             let result = tokio::select! {
                 result = &mut connection => result,
                 _ = shutdown.cancelled() => {
@@ -57,11 +62,4 @@ pub async fn serve(socket: TcpListener, stop: CancellationToken) -> io::Result<(
         }
     })
     .await
-}
-
-async fn request(request: Request<Incoming>) -> Result<Response<Empty<Bytes>>, Infallible> {
-    log::debug!(event = "proxy.route_not_found", method:% = request.method(), status = 404; "no matching proxy route");
-    let mut response = Response::new(Empty::new());
-    *response.status_mut() = StatusCode::NOT_FOUND;
-    Ok(response)
 }

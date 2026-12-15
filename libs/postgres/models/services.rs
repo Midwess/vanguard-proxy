@@ -9,8 +9,6 @@ pub struct Model {
     pub id: String,
     #[sea_orm(column_type = "Text", unique)]
     pub name: String,
-    #[sea_orm(column_type = "Text")]
-    pub url: String,
     pub plugins: Vec<String>,
 }
 

@@ -10,8 +10,8 @@ pub struct Model {
     #[sea_orm(primary_key, auto_increment = false)]
     pub id: String,
     pub ip: Option<IpNetwork>,
-    #[sea_orm(column_type = "Text", nullable)]
-    pub url: Option<String>,
+    #[sea_orm(column_type = "Text")]
+    pub url: String,
     pub weight: i32,
 }
 

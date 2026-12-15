@@ -6,19 +6,23 @@ license = "MIT"
 
 [[bin]]
 name = "vanguard-proxy"
-path = "server.rs"
+path = "src/server.rs"
 
 [dependencies]
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
 http-body-util = "0.1"
 hyper = { version = "1", default-features = false, features = ["server"] }
 hyper-util = { version = "0.1", default-features = false, features = ["server-auto", "tokio"] }
+ipnetwork = "0.21"
 log = { version = "0.4", features = ["kv"] }
+sec = { path = "../libs/sec" }
 hero = { package = "midwess-hero", version = "1.5.2", default-features = false, features = ["logger"] }
 tokio = { version = "1", default-features = false, features = ["macros", "net", "rt", "signal", "sync", "time"] }
 tokio-util = { version = "0.7", default-features = false, features = ["rt"] }
 vanguard-admin = { path = "../admin" }
 vanguard-config = { path = "../libs/config" }
 vanguard-connection = { path = "../libs/connection", features = ["listener"] }
+vanguard-postgres = { path = "../libs/postgres" }
 
 [dev-dependencies]
 hyper = { version = "1", default-features = false, features = ["client"] }

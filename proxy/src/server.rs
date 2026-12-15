@@ -1,0 +1,153 @@
+//! Supervises thread-local Hyper workers, one router refresher, and the admin service.
+
+mod handlers;
+mod http;
+mod orchestrator;
+mod routing;
+#[cfg(test)]
+mod tests;
+mod worker;
+
+use routing::{Reload, Snapshot};
+use std::{
+    io,
+    net::{SocketAddr, TcpListener as StdListener},
+    pin::pin,
+    sync::Arc,
+};
+use tokio::{net::TcpListener, signal, sync::watch, task::LocalSet};
+use tokio_util::sync::CancellationToken;
+use vanguard_config::{DatabaseConfig, ProxyConfig};
+
+fn main() -> io::Result<()> {
+    hero::logger::setup();
+    let config = ProxyConfig::from_env()?;
+    let database = DatabaseConfig::for_proxy()
+        .map_err(|_| io::Error::other("invalid proxy database configuration"))?;
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?
+        .block_on(async {
+            let (snapshot, reload) = Reload::start(&database).await?;
+            Gateway::bind(&config)
+                .await?
+                .serve(snapshot, Some(reload), shutdown_signal())
+                .await
+        })
+}
+
+/// Both listeners are bound before either begins serving requests.
+struct Gateway {
+    proxy: StdListener,
+    admin: Option<TcpListener>,
+    workers: usize,
+}
+
+impl Gateway {
+    async fn bind(config: &ProxyConfig) -> io::Result<Self> {
+        Ok(Self {
+            proxy: bind("proxy", config.proxy_addr).await?.into_std()?,
+            admin: match config.admin_addr {
+                Some(addr) => Some(bind("admin", addr).await?),
+                None => None,
+            },
+            workers: config.proxy_workers.get(),
+        })
+    }
+
+    fn proxy_addr(&self) -> io::Result<SocketAddr> {
+        self.proxy.local_addr()
+    }
+
+    fn admin_addr(&self) -> io::Result<Option<SocketAddr>> {
+        self.admin.as_ref().map(TcpListener::local_addr).transpose()
+    }
+
+    /// Keeps admin and database I/O on the supervisor while workers own proxy connections.
+    async fn serve(
+        self,
+        snapshot: Snapshot,
+        reload: Option<Reload>,
+        shutdown: impl Future<Output = io::Result<()>>,
+    ) -> io::Result<()> {
+        let proxy = self.proxy_addr()?;
+        let admin = self.admin_addr()?;
+        if let Some(admin) = admin {
+            log::info!(event = "gateway.start", proxy_addr:% = proxy, admin_addr:% = admin, workers = self.workers; "gateway listeners bound");
+        } else {
+            log::info!(event = "gateway.start", proxy_addr:% = proxy, workers = self.workers; "proxy listener bound (admin disabled)");
+        }
+
+        LocalSet::new()
+            .run_until(async move {
+                let stop = CancellationToken::new();
+                let _stop_on_exit = stop.clone().drop_guard();
+                let (snapshots, updates) = watch::channel(Arc::new(snapshot));
+                let mut workers = worker::Workers::default();
+                if let Err(error) = workers.start(self.proxy, self.workers, updates, &stop) {
+                    stop.cancel();
+                    let _ = workers.wait(&stop).await;
+                    return Err(error);
+                }
+                let mut listeners = pin!(async {
+                    let (workers, admin, ()) = tokio::join!(
+                        workers.wait(&stop),
+                        async {
+                            let result = match self.admin {
+                                Some(admin) => vanguard_admin::serve(admin, stop.clone()).await,
+                                None => Ok(()),
+                            };
+                            if result.is_err() {
+                                stop.cancel();
+                            }
+                            result
+                        },
+                        async {
+                            if let Some(reload) = reload {
+                                reload.run(snapshots, stop.clone()).await;
+                            } else {
+                                stop.cancelled().await;
+                            }
+                        },
+                    );
+                    workers.and(admin)
+                });
+
+                tokio::select! {
+                    result = &mut listeners => result,
+                    result = shutdown => {
+                        stop.cancel();
+                        listeners.await?;
+                        result
+                    }
+                }
+            })
+            .await?;
+
+        log::info!(event = "gateway.stop"; "gateway listeners stopped");
+        Ok(())
+    }
+}
+
+async fn bind(name: &str, addr: SocketAddr) -> io::Result<TcpListener> {
+    TcpListener::bind(addr).await.map_err(|error| {
+        io::Error::new(
+            error.kind(),
+            format!("could not bind {name} listener at {addr}: {error}"),
+        )
+    })
+}
+
+async fn shutdown_signal() -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        let mut terminate = signal::unix::signal(signal::unix::SignalKind::terminate())?;
+        tokio::select! {
+            result = signal::ctrl_c() => result,
+            _ = terminate.recv() => Ok(()),
+        }
+    }
+
+    #[cfg(not(unix))]
+    signal::ctrl_c().await
+}

@@ -1,6 +1,5 @@
 use super::{
-    AdminState, Error, Named, Page, Result, commit, endpoint, name, patch, routes,
-    select_name_or_id,
+    AdminState, Error, Named, Page, Result, commit, name, patch, routes, select_name_or_id,
 };
 use actix_web::{HttpRequest, HttpResponse, web};
 use sea_orm::{
@@ -30,7 +29,6 @@ pub(super) fn configure(config: &mut web::ServiceConfig) {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ServiceInput {
-    url: String,
     #[serde(default)]
     plugins: Vec<String>,
     routes: Option<Vec<routes::NamedRoute>>,
@@ -38,7 +36,6 @@ struct ServiceInput {
 
 #[derive(Deserialize)]
 struct ServiceFields {
-    url: String,
     plugins: Vec<String>,
 }
 
@@ -79,7 +76,7 @@ async fn list(
         &req,
         rows,
         |row| &row.name,
-        |row| json!({"id":row.id,"name":row.name,"url":row.url,"plugins":row.plugins}),
+        |row| json!({"id":row.id,"name":row.name,"plugins":row.plugins}),
     ))
 }
 
@@ -114,7 +111,6 @@ async fn save(
     create: bool,
 ) -> Result<Value> {
     name(&service)?;
-    let url = endpoint(&input.url, &["http", "https", "grpc", "grpcs"])?;
     if !input.plugins.is_empty() {
         return Err(Error::BadRequest("no built-in plugins are available yet"));
     }
@@ -133,13 +129,12 @@ async fn save(
     let mut insert = services::Entity::insert(services::ActiveModel {
         id: Set(new_id()),
         name: Set(service.clone()),
-        url: Set(url),
         plugins: Set(input.plugins),
     });
     if !create {
         insert = insert.on_conflict(
             OnConflict::column(services::Column::Name)
-                .update_columns([services::Column::Url, services::Column::Plugins])
+                .update_column(services::Column::Plugins)
                 .to_owned(),
         );
     }
@@ -157,16 +152,11 @@ async fn update(
 ) -> Result<HttpResponse> {
     let tx = state.db.begin().await?;
     let existing = lock(&tx, &path).await?;
-    let fields: ServiceFields = patch(
-        json!({"url": existing.url, "plugins": existing.plugins}),
-        body.into_inner(),
-    )?;
+    let fields: ServiceFields = patch(json!({"plugins": existing.plugins}), body.into_inner())?;
     if !fields.plugins.is_empty() {
         return Err(Error::BadRequest("no built-in plugins are available yet"));
     }
-    let url = endpoint(&fields.url, &["http", "https", "grpc", "grpcs"])?;
     let mut model: services::ActiveModel = existing.into();
-    model.url = Set(url);
     model.plugins = Set(fields.plugins);
     let model = model.update(&tx).await?;
     let response = view(&tx, model).await?;
@@ -195,6 +185,6 @@ async fn delete(state: web::Data<AdminState>, path: web::Path<String>) -> Result
 async fn view(db: &impl ConnectionTrait, service: services::Model) -> Result<Value> {
     let routes = routes::all(db, &service.id).await?;
     Ok(
-        json!({"id": service.id, "name": service.name, "url": service.url, "plugins": service.plugins, "routes": routes}),
+        json!({"id": service.id, "name": service.name, "plugins": service.plugins, "routes": routes}),
     )
 }

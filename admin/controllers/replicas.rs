@@ -5,7 +5,7 @@ use sea_orm::{
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::{collections::HashMap, net::IpAddr};
+use std::{collections::HashMap, net::IpAddr, num::NonZeroU16};
 use vanguard_postgres::{
     models::{replica_group_memberships as memberships, replicas},
     replicas::{self as store, ReplicaAddress, ReplicaAddressError, ReplicaRegistration},
@@ -32,6 +32,8 @@ pub(super) fn configure(config: &mut web::ServiceConfig) {
 struct ReplicaInput {
     detect_ip: Option<bool>,
     url: Option<String>,
+    port: Option<NonZeroU16>,
+    protocol: Option<String>,
     #[serde(default = "default_weight")]
     weight: i32,
     group_ids: Vec<String>,
@@ -49,11 +51,23 @@ fn default_weight() -> i32 {
 }
 
 fn view(replica: replicas::Model, group_ids: Vec<String>) -> Value {
-    json!({"id": replica.id, "ip": replica.ip.map(|ip| ip.ip().to_string()), "url": replica.url,
-        "detect_ip": replica.ip.is_some(), "weight": replica.weight, "group_ids": group_ids})
+    let ip = replica.ip.map(|ip| ip.ip());
+    let address = ReplicaAddress::from_stored(ip, &replica.url).ok();
+    json!({"id": replica.id, "ip": ip.map(|ip| ip.to_string()), "url": replica.url,
+        "port": address.as_ref().map(ReplicaAddress::port), "protocol": address.as_ref().map(ReplicaAddress::protocol),
+        "detect_ip": ip.is_some(), "weight": replica.weight, "group_ids": group_ids})
 }
 
 async fn find(db: &impl ConnectionTrait, service_id: &str, replica: &str) -> Result<Value> {
+    let (model, group_ids) = load(db, service_id, replica).await?;
+    Ok(view(model, group_ids))
+}
+
+async fn load(
+    db: &impl ConnectionTrait,
+    service_id: &str,
+    replica: &str,
+) -> Result<(replicas::Model, Vec<String>)> {
     let model = replicas::Entity::find_by_id((service_id.to_owned(), replica.to_owned()))
         .one(db)
         .await?
@@ -67,7 +81,7 @@ async fn find(db: &impl ConnectionTrait, service_id: &str, replica: &str) -> Res
         .into_iter()
         .map(|row| row.replica_group_id)
         .collect();
-    Ok(view(model, group_ids))
+    Ok((model, group_ids))
 }
 
 async fn list(
@@ -161,7 +175,7 @@ async fn create(
 
 fn registration<'a>(
     replica: &str,
-    ip: IpAddr,
+    address: ReplicaAddress,
     input: &'a ReplicaInput,
 ) -> Result<ReplicaRegistration<'a>> {
     if input.weight <= 0 {
@@ -172,19 +186,24 @@ fn registration<'a>(
         id(group)?;
     }
 
-    let address = ReplicaAddress::from_registration(ip, input.detect_ip, input.url.as_deref())
-        .map_err(|error| {
-            Error::BadRequest(match error {
-                ReplicaAddressError::UrlRequiresOptOut => "set detect_ip=false to register a URL",
-                ReplicaAddressError::MissingUrl => "url is required when detect_ip is false",
-                ReplicaAddressError::InvalidUrl => "invalid replica URL",
-            })
-        })?;
     Ok(ReplicaRegistration {
         id: id(replica)?,
         address,
         weight: input.weight,
         group_ids: &input.group_ids,
+    })
+}
+
+fn address_error(error: ReplicaAddressError) -> Error {
+    Error::BadRequest(match error {
+        ReplicaAddressError::UrlRequiresOptOut => "set detect_ip=false to register a URL",
+        ReplicaAddressError::MissingUrl => "url is required when detect_ip is false",
+        ReplicaAddressError::MissingPort => "port is required for an IP-detected replica",
+        ReplicaAddressError::InvalidUrl => "invalid replica URL",
+        ReplicaAddressError::PortRequiresIp => "set the port in the URL for URL-backed replicas",
+        ReplicaAddressError::ProtocolRequiresIp => {
+            "set the protocol in the URL for URL-backed replicas"
+        }
     })
 }
 
@@ -205,7 +224,15 @@ async fn write(
     input: ReplicaInput,
     create: bool,
 ) -> Result<Value> {
-    let registration = registration(replica, observed_ip(request)?, &input)?;
+    let address = ReplicaAddress::from_registration(
+        observed_ip(request)?,
+        input.detect_ip,
+        input.url.as_deref(),
+        input.port,
+        input.protocol.as_deref(),
+    )
+    .map_err(address_error)?;
+    let registration = registration(replica, address, &input)?;
     let tx = state.db.begin().await?;
     let service = services::lock(&tx, service).await?;
     if create {
@@ -235,26 +262,45 @@ async fn update(
     }
     let tx = state.db.begin().await?;
     let service = services::lock(&tx, &service).await?;
-    let existing = find(&tx, &service.id, &replica).await?;
-    let ip = if fields.contains_key("detect_ip") || existing["ip"].is_null() {
-        observed_ip(&request)?
-    } else {
-        existing["ip"]
-            .as_str()
-            .and_then(|ip| ip.parse().ok())
-            .ok_or(Error::Storage)?
-    };
-    let url = if fields.get("detect_ip").and_then(Value::as_bool) == Some(true) {
-        Value::Null
-    } else {
-        existing["url"].clone()
-    };
+    let (existing, group_ids) = load(&tx, &service.id, &replica).await?;
+    let ip = existing.ip.map(|ip| ip.ip());
+    let stored = ReplicaAddress::from_stored(ip, &existing.url).map_err(|_| Error::Storage)?;
+    let detected = ip.is_some();
+    let detect_override = fields.get("detect_ip").and_then(Value::as_bool);
+    let detect_ip = detect_override.unwrap_or(detected);
+    let replace_endpoint = fields.contains_key("detect_ip")
+        || fields.contains_key("url")
+        || fields.contains_key("protocol");
+    let change_port = fields.contains_key("port");
     let input: ReplicaInput = patch(
-        json!({"detect_ip":existing["detect_ip"],"url":url,
-        "weight":existing["weight"],"group_ids":existing["group_ids"]}),
+        json!({"detect_ip":detect_ip,"url":(!detected && !detect_ip).then_some(existing.url),
+            "port":(detected && detect_ip).then(|| stored.port()),
+            "protocol":(detected && detect_ip).then(|| stored.protocol()),
+            "weight":existing.weight,"group_ids":group_ids}),
         fields,
     )?;
-    store::register(&tx, &service.id, registration(&replica, ip, &input)?).await?;
+    let address = if replace_endpoint {
+        let ip = match (ip, detect_override) {
+            (Some(ip), None) => ip,
+            _ => observed_ip(&request)?,
+        };
+        ReplicaAddress::from_registration(
+            ip,
+            input.detect_ip,
+            input.url.as_deref(),
+            input.port,
+            input.protocol.as_deref(),
+        )
+        .map_err(address_error)?
+    } else if change_port {
+        let port = input
+            .port
+            .ok_or_else(|| address_error(ReplicaAddressError::MissingPort))?;
+        stored.with_port(port).map_err(address_error)?
+    } else {
+        stored
+    };
+    store::register(&tx, &service.id, registration(&replica, address, &input)?).await?;
     let response = find(&tx, &service.id, &replica).await?;
     commit(tx, "replica", &replica).await?;
     Ok(HttpResponse::Ok().json(response))

@@ -3471,16 +3471,20 @@ dependencies = [
 name = "vanguard-proxy"
 version = "0.1.0"
 dependencies = [
+ "futures-util",
  "http-body-util",
  "hyper",
  "hyper-util",
+ "ipnetwork",
  "log",
  "midwess-hero",
+ "sec",
  "tokio",
  "tokio-util",
  "vanguard-admin",
  "vanguard-config",
  "vanguard-connection",
+ "vanguard-postgres",
 ]
 
 [[package]]

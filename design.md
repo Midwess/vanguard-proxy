@@ -10,9 +10,9 @@ Vanguard Proxy is an internal gateway for Midwess services. It takes Kong's serv
 | `8000` | Hyper proxy listener | HTTP and native gRPC forwarding, including cleartext HTTP/2 and gRPC trailers |
 | `8443` | Hyper HTTPS proxy listener | TLS termination for HTTP/1.1 and native gRPC over HTTP/2 |
 
-All listeners and their request tasks run on one Tokio current-thread runtime. Drive the Actix service from that runtime and use a local executor for Hyper. Use SEC's owner-thread model for shared resources and typed handlers. Its local pool defaults to one worker; the gateway does not need separate pools for its listeners. Scheduler operations return `sec::Result`; handlers that return a domain value or error can use `ReturnValue` and `Returned<T>`.
+Like Cosin, Vanguard runs proxy workers on separate OS threads. Each worker owns a Tokio current-thread runtime, a `LocalSet`, and its SEC `World`. The workers accept from cloned handles to the same socket and run each connection on the thread that accepted it. The supervisor runs one Actix admin listener and one PostgreSQL refresh task. `VANGUARD_PROXY_WORKERS` defaults to `1` for the memory target; set a count from `1` to `32`, or `auto` to use available parallelism up to that limit. The global connection budget is divided among the workers. Scheduler operations return `sec::Result`; handlers that return a domain value or error can use `ReturnValue` and `Returned<T>`.
 
-Start the [gateway application](proxy/server.rs) with `cargo run` from the workspace root. Its entry point starts Hyper and invokes the separate [Actix Web admin crate](admin/server.rs) on the same runtime. The cleartext listeners bind to `127.0.0.1` by default. Override them with `VANGUARD_PROXY_ADDR` and `VANGUARD_ADMIN_ADDR`. Enable admin on one instance and set `VANGUARD_ADMIN_ENABLED=false` on proxy-only replicas. `GET /healthz` checks admin liveness without querying Postgres. The proxy listener returns `404` until route loading and forwarding are wired in.
+Start the [gateway application](proxy/src/server.rs) with `cargo run` from the workspace root. Its entry point loads routing configuration from migrated PostgreSQL, starts the Hyper workers, and invokes the separate [Actix Web admin crate](admin/server.rs) on the supervisor runtime. The cleartext listeners bind to `127.0.0.1` by default. Override them with `VANGUARD_PROXY_ADDR` and `VANGUARD_ADMIN_ADDR`. Enable admin on one instance and set `VANGUARD_ADMIN_ENABLED=false` on proxy-only replicas. `GET /healthz` checks admin liveness without querying Postgres. The proxy returns `404` for unmatched requests and `503` for matched routes until forwarding is implemented.
 
 Bound connections, pending admin writes, and request-head reads. Inspect the URL and relevant headers for routing and middleware. Never collect, retain, or spill an entire proxied body. Stream request and response bodies with backpressure and reuse upstream connections. A slow client or upstream must yield without blocking other requests. The admin API uses JSON; proxy request and response bodies retain their application format.
 
@@ -23,7 +23,7 @@ The imported [connection crate](libs/connection/src/lib.rs) replays a bounded pr
 - Terminate TLS at Vanguard on `8443`, following [Kong's proxy listener layout](https://developer.konghq.com/gateway/configuration/#proxy-listen). Deployments can map external `443` to `8443` or override the bind address. Keep `8000` available for explicitly allowed cleartext traffic. Keep the admin listener private.
 - Use rustls with TLS 1.2 and 1.3 and ALPN for `h2` and `http/1.1`. Route the decrypted request with the same HTTP host, caller-group, and middleware rules as the cleartext listener. Keep request and response streaming, including gRPC trailers, unchanged by TLS termination.
 - Load certificate chains and keys from mounted PEM files. Select certificates by [SNI](https://developer.konghq.com/gateway/entities/sni/): an exact name wins over a configured `*.example.com` single-label wildcard, then the default certificate applies. Require a valid default certificate at startup when HTTPS is enabled. Keep private keys out of the database and logs. Validate a new certificate set before replacing the active one; a failed reload leaves it in service.
-- Treat TLS from Vanguard to a replica separately from client TLS. When a replica uses a detected IP and the service URL is HTTPS or gRPC over TLS, dial the replica's IP and verify the certificate against the service URL's hostname. An explicit replica URL supplies its own authority and verification name. Internal certificate authorities can be configured without disabling verification.
+- Treat TLS from Vanguard to a replica separately from client TLS. Verify the certificate against the replica URL's host, which can be a DNS name or an IP address with a matching IP subject alternative name. If a replica has a stored dial IP, connect to it without changing the URL's authority or TLS verification name. Internal certificate authorities can be configured without disabling verification.
 
 ## Memory Budget
 
@@ -36,14 +36,16 @@ The imported [connection crate](libs/connection/src/lib.rs) replays a bounded pr
 
 - Provide a standalone Vanguard Rust SDK for service and middleware registration. The SDK owns the HTTP/JSON admin protocol and structured route types; callers do not need Hero or hand-written admin requests.
 - `PUT /services/{name}` idempotently registers or replaces a service and its route definitions in one transaction. Reconcile existing routes and groups by their scoped names so repeating the same registration preserves replica memberships. `GET /services/{name}` reads the definition. `DELETE /services/{name}` removes the entire service. Register replicas and middleware independently.
-- A service definition includes a shared forwarding URL, its routes and replica groups, and enabled built-in plugin names. A route can match host, path, method, headers, and a caller IP group. A host predicate is optional; requests still follow the transport's header and authority rules.
+- A service defines client-facing filters, routes, replica groups, and enabled built-in plugin names. It has no forwarding address. Routes can match host, path, method, headers, and caller IP group on the configured proxy listener. Listener ports are independent of replica ports; adding more ingress listeners does not change a replica's address.
 - Use PostgreSQL with SeaORM entities and SeaORM/SeaQuery builders for queries and migrations. Persist services, routes, caller groups and their CIDRs, replicas, replica groups, and memberships. Use ULIDs and matching foreign-key types, and cascade deletes for service-owned records. Keep enabled plugin names on the service row as `TEXT[]`.
 
 ### Replica Registration
 
 `PUT /services/{name}/replicas/{replica_id}` registers one replica under a stable, caller-supplied ULID. The same `(service, replica_id)` replaces its address, weight, and group memberships atomically. A replica may join multiple groups belonging to routes of the same service. Repeated registration never creates a second replica. `DELETE /services/{name}/replicas/{replica_id}` is idempotent and removes only that replica and its memberships.
 
-By default, detect the replica IP from the registration connection using the trusted proxy policy. Connect to that IP but use the service's shared URL for protocol, port, HTTP authority, and TLS server name. A replica that needs its own URL must submit `{"detect_ip": false, "url": "https://replica.internal:8443/"}` along with its group memberships. Supplying a URL without opting out, or opting out without a URL, is invalid. The database stores exactly one address form and an address change must start fresh health state for the new endpoint.
+Each replica owns a complete destination URL. By default, Vanguard detects the replica's IP from the registration connection and builds the destination from that IP and the required `port` field. An optional `protocol` selects `http` (default), `https`, `grpc`, or `grpcs`. To register a URL directly, send `{"detect_ip": false, "url": "https://replica.internal:8443/"}` instead of separate `port` and `protocol` fields. `PATCH` preserves the destination unless address settings change; switching from URL mode to IP detection requires a port. Start fresh health state when a replica destination changes.
+
+The destination migration copies the old service URL to each existing IP-detected replica and retains its dial IP. It leaves existing explicit replica URLs unchanged. Back up before applying: distinct replica destinations cannot be reconstructed as a single service URL on rollback.
 
 ### Admin API
 
@@ -73,18 +75,32 @@ cargo fmt --all
 ## Caller Groups and Load Balancing
 
 1. Resolve the client IP from the socket peer. Read a forwarded client IP only from a configured trusted proxy using its expected forwarding format. Classify the IP into a configured caller group by the longest matching IPv4 or IPv6 CIDR. One CIDR belongs to one group. An unmatched IP can use a route without a caller-group predicate. There is no geographic lookup.
-2. Match the caller group and host together when both are specified. Use route priority to choose among matches, with a higher priority checked first. For example, `office` and `partners` can both call `orders.internal` and match routes for the same service with different replica groups. Host-independent routes can still match by other predicates and be reached through the gateway's IP address.
+2. Match the caller group and host together when both are specified. Check routes by descending priority and use the route ULID as a deterministic tiebreaker. For example, `office` and `partners` can both call `orders.internal` and match routes for the same service with different replica groups. Host-independent routes can still match by other predicates and be reached through the gateway's IP address.
 3. Treat replica groups at the same priority as one tier for the matched route. Start with the highest priority and use weighted round-robin over its healthy replicas, with a default weight of one. Count each replica once per tier even if it is in more than one group at that priority. For a URL-backed replica, balance across its healthy resolved IPs without multiplying its configured weight.
 4. Skip unhealthy IPs and replicas. Use a lower-priority group only when no eligible replicas or addresses remain in the preferred tier. Return `503` if every tier is unavailable. Keep replica health in memory; use passive failures to mark endpoints unavailable and active probes for recovery. Fall back before sending request bytes upstream; never replay a streamed request or move an established gRPC stream.
 
 The [Kong Upstream reference](https://developer.konghq.com/gateway/entities/upstream/) distinguishes balancing among healthy targets from failover once all regular targets are unavailable. Vanguard uses that behavior with explicit priority tiers instead of a single backup flag.
 
+## Request Pipeline
+
+Hyper handles connection setup and HTTP decoding. The [SEC orchestrator](proxy/src/orchestrator.rs) is compiled once per worker, and each HTTP request or gRPC stream gets its own components. A matched route owns a reference to that request's configuration revision, so an update cannot change which route or policies the remaining handlers use.
+
+| Stage | Responsibility |
+| --- | --- |
+| Route | Match the decoded head and peer against the in-memory snapshot. Return `404` if no route matches. |
+| Policy | Run enabled built-ins and the service middleware callback. A local response or denial can end the request here. |
+| Balance | Select a healthy replica and handle fallback before sending request bytes upstream. |
+| Forward | Stream the request and response with backpressure and preserve gRPC trailers and cancellation. |
+| Finish | Apply response headers before streaming; record the terminal outcome when the stream completes or is dropped. |
+
+The first stage runs in SEC through `handlers/route.rs`; `handlers/respond.rs` handles local responses. A route match returns `503` until forwarding is implemented. Keep SEC scheduling at request boundaries rather than dispatching a handler for every body chunk.
+
 ## Built-In Plugins and Config Reloads
 
 - Register the complete set of built-in plugin handlers in SEC at startup. Code defines each plugin's behavior and execution order. Services select optional plugins by name; an empty list adds no optional plugins, and an unknown name rejects the registration. There is no plugin table or plugin CRUD API.
-- At startup, load and validate the database configuration, then compile it into one routing snapshot exposed as a SEC `World` resource. Store routes, caller CIDR groups, replica groups and addresses, per-service plugin selections, and middleware bindings in the snapshot. SEC `World` stores one resource per Rust type, so individual rows are not inserted as separate resources.
+- The [routing snapshot](proxy/src/routing/snapshot.rs) holds services and their plugin selections, compiled routes, and caller CIDRs. The supervisor publishes one immutable snapshot per revision. Each worker stores a shared reference in its local SEC `World` and swaps that reference when it receives an update. Workers do not copy the routing tables or lock on the request path. All persisted services and routes are eligible; there is no enabled flag yet. Replica groups and middleware bindings will be loaded when forwarding is wired in.
 - Run a single admin writer. Use PostgreSQL transactions for overlapping requests and lock the service row for writes to its child records. Admin advances the shared revision and emits a PostgreSQL `NOTIFY` on `vanguard_config` in the same transaction. A rolled-back write emits no notification and leaves the revision unchanged. `GET /config/revision` returns the current revision.
-- Proxy-only instances use a read-only database role. Subscribe with `LISTEN` before reading the initial revision, then read and compile each snapshot in one read-only repeatable-read transaction. Notifications trigger reloads; check the stored revision after reconnect and periodically to catch missed notices. Publish only newer, valid snapshots on the owner thread. Proxy snapshot loading is still to be wired into the listener.
+- Configure a read-only database role with `VANGUARD_PROXY_DATABASE_URL`; local development falls back to `DATABASE_URL`. [Kong's versioned router rebuild](https://github.com/Kong/kong/blob/3.9.5/kong/runloop/handler.lua#L340) keeps the active router until a replacement is ready. Vanguard subscribes with `LISTEN` before the initial read and loads each revision and its rows in one read-only repeatable-read transaction. Compile before publishing; a failed reload keeps the previous snapshot. Check the stored revision every five seconds and after reconnect to catch missed notices.
 - Proxy requests use the current snapshot without querying Postgres or rebuilding the SEC schedule. Keep live upstream health and round-robin counters separate so an unrelated config update does not reset them.
 
 ### Kong Reference for Plugin Implementation
@@ -158,11 +174,11 @@ Follow the useful parts of [Kong's access logs](https://developer.konghq.com/plu
 - **Upstream and stream timing:** Measure `upstream_ttfb_us` from the start of the final upstream attempt to receipt of upstream response headers; it can include connection setup and request upload, so it is not backend compute time. Record `response_stream_us` from response-header readiness to the last chunk or trailers handed off to the downstream transport, or termination. Record `total_us` from request-head receipt to that same terminal point. Use a monotonic clock; omit phases that did not occur.
 - **Operational events:** Log startup and listener bindings, migration outcomes, admin updates and snapshot revisions, upstream health changes and priority-tier fallback, and middleware failures. Use stable error categories. Log retry details only where retries are supported. Keep detailed events filterable by target.
 
-Use an allowlist of log fields. Prefer route names or patterns over raw URLs, and omit query values, bodies, cookies, bearer tokens, and arbitrary header dumps. Count bytes or inspect gRPC status only through normal streaming; do not collect a body or log per chunk. Keep log records and repeated-error aggregation bounded. Use the process log sink by default and leave Hero's synchronous file tee disabled in production. Test for output backpressure on the single event loop; if an off-thread logger is needed, use a bounded queue and count dropped records. Evaluate memory and latency with production logging enabled.
+Use an allowlist of log fields. Prefer route names or patterns over raw URLs, and omit query values, bodies, cookies, bearer tokens, and arbitrary header dumps. Count bytes or inspect gRPC status only through normal streaming; do not collect a body or log per chunk. Keep log records and repeated-error aggregation bounded. Use the process log sink by default and leave Hero's synchronous file tee disabled in production. Test for output backpressure on each event loop; if an off-thread logger is needed, use a bounded queue and count dropped records. Evaluate memory and latency with production logging enabled.
 
 ## Verification
 
-- Confirm all enabled listeners run handlers on the same thread and a slow gRPC stream does not block admin updates or other proxy traffic. Verify tonic receives upstream gRPC status trailers over both cleartext HTTP/2 and TLS.
+- Confirm each proxy connection stays on its worker, all workers adopt new routing revisions, and slow proxy requests do not block the admin listener. Verify tonic receives upstream gRPC status trailers over both cleartext HTTP/2 and TLS.
 - Verify HTTPS certificate selection for exact, wildcard, and unmatched SNI, certificate reload and rejection of invalid material, and certificate name verification when dialing a replica by IP. Include TLS handshakes and HTTPS streams in the memory and latency measurements.
 - Send the same host and path from two caller groups and verify selection of different replica groups. Cover overlapping CIDRs, an unmapped client IP, and a host-independent route accessed by IP. Verify equal-priority balancing, individual address failure, fallback when the preferred tier is exhausted, and recovery back to the preferred tier.
 - Verify that registering the same replica ID at a new IP replaces its address, deleting it leaves the service and other replicas intact, and a URL is accepted only with `detect_ip: false`.
@@ -178,7 +194,6 @@ Use an allowlist of log fields. Prefer route names or patterns over raw URLs, an
 
 ## Open Decisions
 
-- Route precedence when matching routes have the same priority.
 - Health-check thresholds and probe intervals.
 - The callback wire format and how Vanguard authenticates callback endpoints and upstream connections.
 - Which auth service to register first, whether existing Cosin cookies need to work unchanged, and whether the initial release needs gRPC-Web.
