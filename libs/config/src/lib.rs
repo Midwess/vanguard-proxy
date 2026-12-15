@@ -3,7 +3,9 @@
 use std::env::{self, VarError};
 
 mod proxy;
+mod tls;
 pub use proxy::ProxyConfig;
+pub use tls::{CertificateFiles, TlsListenerConfig, TlsSettings};
 
 /// PostgreSQL connection settings. The default matches the local Compose service.
 pub struct DatabaseConfig {

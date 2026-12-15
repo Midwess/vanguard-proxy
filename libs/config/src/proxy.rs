@@ -1,12 +1,14 @@
+use crate::TlsSettings;
 use std::{env, io, net::SocketAddr, num::NonZeroUsize, thread};
 
 const MAX_PROXY_WORKERS: usize = 32;
 
-/// Bind addresses for the plaintext proxy and private admin listeners.
+/// Listener addresses, worker count, and TLS settings.
 pub struct ProxyConfig {
     pub proxy_addr: SocketAddr,
     pub admin_addr: Option<SocketAddr>,
     pub proxy_workers: NonZeroUsize,
+    pub tls: TlsSettings,
 }
 
 impl Default for ProxyConfig {
@@ -15,12 +17,14 @@ impl Default for ProxyConfig {
             proxy_addr: SocketAddr::from(([127, 0, 0, 1], 8000)),
             admin_addr: Some(([127, 0, 0, 1], 8001).into()),
             proxy_workers: NonZeroUsize::MIN,
+            tls: TlsSettings::default(),
         }
     }
 }
 
 impl ProxyConfig {
-    /// Reads bind addresses, the admin toggle, and `VANGUARD_PROXY_WORKERS`.
+    /// Reads bind addresses, the admin toggle, `VANGUARD_PROXY_WORKERS`, and the TLS
+    /// settings ([`TlsSettings::from_env`]).
     pub fn from_env() -> io::Result<Self> {
         let defaults = Self::default();
         let admin_enabled = match env::var("VANGUARD_ADMIN_ENABLED").as_deref() {
@@ -45,6 +49,7 @@ impl ProxyConfig {
             proxy_addr: bind_addr("VANGUARD_PROXY_ADDR", defaults.proxy_addr)?,
             admin_addr,
             proxy_workers: proxy_workers()?,
+            tls: TlsSettings::from_env()?,
         })
     }
 }
