@@ -1,0 +1,16 @@
+[package]
+name = "vanguard-loadgen"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+publish = false
+
+[[bin]]
+name = "vanguard-loadgen"
+path = "src/main.rs"
+
+[dependencies]
+http-body-util = "0.1"
+hyper = { version = "1", default-features = false, features = ["client", "http1", "http2"] }
+hyper-util = { version = "0.1", default-features = false, features = ["tokio"] }
+tokio = { version = "1", default-features = false, features = ["macros", "net", "rt-multi-thread", "time"] }

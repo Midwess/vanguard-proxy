@@ -3455,6 +3455,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "vanguard-loadgen"
+version = "0.1.0"
+dependencies = [
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "tokio",
+]
+
+[[package]]
 name = "vanguard-postgres"
 version = "0.1.0"
 dependencies = [

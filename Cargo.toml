@@ -7,6 +7,7 @@ members = [
     "libs/sec",
     "libs/sec/stream-events",
     "proxy",
+    "tools/loadgen",
 ]
 default-members = ["proxy"]
 resolver = "3"
