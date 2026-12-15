@@ -12,26 +12,58 @@ use actix_web::{
     middleware::{ErrorHandlerResponse, ErrorHandlers},
     web,
 };
-use std::{io, rc::Rc, time::Duration};
-use tokio::net::TcpListener;
+use std::{io, rc::Rc, sync::Arc, time::Duration};
+use tokio::{net::TcpListener, sync::Notify};
 use tokio_util::sync::CancellationToken;
-use vanguard_config::DatabaseConfig;
+use vanguard_config::{DatabaseConfig, ManagedTlsConfig};
 use vanguard_connection::listener;
 
 const MAX_CONNECTIONS: usize = 32;
 
-/// Serves the private admin listener on the caller's Tokio `LocalSet`.
+/// Serves the private admin listener on the caller's Tokio `LocalSet`. Managed TLS
+/// maintenance runs alongside when `VANGUARD_TLS_DOMAINS` lists domains; invalid managed
+/// TLS settings stop the admin from starting.
 pub async fn serve(socket: TcpListener, stop: CancellationToken) -> io::Result<()> {
+    let database =
+        DatabaseConfig::from_env().map_err(|_| io::Error::other("invalid DATABASE_URL"))?;
+    let managed =
+        ManagedTlsConfig::from_env()?.map(|config| (config, acme::MaintenanceOptions::default()));
+    serve_with(socket, stop, &database, managed).await
+}
+
+/// [`serve`] with explicit settings, for tests.
+pub async fn serve_with(
+    socket: TcpListener,
+    stop: CancellationToken,
+    database: &DatabaseConfig,
+    managed: Option<(ManagedTlsConfig, acme::MaintenanceOptions)>,
+) -> io::Result<()> {
     let addr = socket.local_addr()?;
     let shutdown = stop.clone();
-    let config =
-        DatabaseConfig::from_env().map_err(|_| io::Error::other("invalid DATABASE_URL"))?;
-    let db = vanguard_postgres::connect_lazy(&config)
+    let db = vanguard_postgres::connect_lazy(database)
         .await
         .map_err(|_| io::Error::other("could not configure the admin PostgreSQL pool"))?;
+    let maintenance = match managed {
+        Some((config, options)) => Some(acme::Maintenance::new(db.clone(), config, options)?),
+        None => None,
+    };
+    let wake = maintenance
+        .as_ref()
+        .map(|_| controllers::tls::Wake(Arc::new(Notify::new())));
+    let maintaining = match (maintenance, &wake) {
+        (Some(maintenance), Some(wake)) => Some(tokio::task::spawn_local(
+            maintenance.run(Arc::clone(&wake.0), stop.clone()),
+        )),
+        _ => None,
+    };
     let app = App::new()
         .app_data(web::Data::new(controllers::AdminState::new(db)))
-        .configure(controllers::configure)
+        .configure(|config| {
+            controllers::configure(config);
+            if let Some(wake) = &wake {
+                controllers::tls::configure(config, wake.clone());
+            }
+        })
         .service(web::resource("/healthz").route(web::get().to(health)))
         .wrap(ErrorHandlers::new().handler(StatusCode::METHOD_NOT_ALLOWED, method_not_allowed))
         .default_service(web::to(|| async {
@@ -50,7 +82,7 @@ pub async fn serve(socket: TcpListener, stop: CancellationToken) -> io::Result<(
         .map_err(|_| io::Error::other("could not initialize the admin service"))?;
     let service = Rc::new(service);
 
-    listener::serve(socket, stop, MAX_CONNECTIONS, move |stream, peer| {
+    let served = listener::serve(socket, stop, MAX_CONNECTIONS, move |stream, peer| {
         let service = Rc::clone(&service);
         async move {
             if let Err(error) = service.call((stream, Some(peer))).await {
@@ -58,7 +90,11 @@ pub async fn serve(socket: TcpListener, stop: CancellationToken) -> io::Result<(
             }
         }
     })
-    .await
+    .await;
+    if let Some(maintaining) = maintaining {
+        let _ = maintaining.await;
+    }
+    served
 }
 
 fn method_not_allowed<B>(

@@ -6,7 +6,9 @@
 mod cloudflare;
 mod http;
 mod issuer;
+mod maintenance;
 
 pub use cloudflare::{API as CLOUDFLARE_API, Cloudflare, CloudflareError, Zone};
 pub use http::{Connector, connector};
 pub use issuer::{IssueError, Issuer};
+pub use maintenance::{Maintenance, MaintenanceOptions, PassReport};

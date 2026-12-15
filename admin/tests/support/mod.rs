@@ -101,8 +101,43 @@ impl Admin {
     }
 }
 
-/// The configuration revision is database-wide; tests that assert on it take turns.
-static REVISION: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+/// The configuration revision and the managed domain list are database-wide; tests that
+/// depend on either take turns.
+pub static REVISION: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// Serves the admin API, with managed TLS maintenance, for the duration of `test`.
+pub async fn with_admin_tls(
+    managed: vanguard_config::ManagedTlsConfig,
+    options: vanguard_admin::acme::MaintenanceOptions,
+    test: impl AsyncFnOnce(&Admin),
+) -> TestResult {
+    env::var("DATABASE_URL")?;
+    let _turn = REVISION.lock().await;
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let admin = Admin {
+        addr: listener.local_addr()?,
+    };
+    let stop = CancellationToken::new();
+    let serving_stop = stop.clone();
+    let database = vanguard_config::DatabaseConfig::from_env()?;
+    LocalSet::new()
+        .run_until(async {
+            let serving = tokio::task::spawn_local(async move {
+                vanguard_admin::serve_with(
+                    listener,
+                    serving_stop,
+                    &database,
+                    Some((managed, options)),
+                )
+                .await
+            });
+            test(&admin).await;
+            stop.cancel();
+            serving.await.expect("admin task")?;
+            Ok(())
+        })
+        .await
+}
 
 /// Serves the admin API on an ephemeral port for the duration of `test`.
 pub async fn with_admin(test: impl AsyncFnOnce(&Admin)) -> TestResult {
