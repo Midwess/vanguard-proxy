@@ -209,17 +209,14 @@ fn header_names(names: Vec<String>) -> Result<Vec<String>> {
 
 fn secret(value: &str) -> Result<Vec<u8>> {
     let invalid = Error::BadRequest("signing_secret must be hex for at least 32 bytes");
-    if value.len() < SECRET_BYTES * 2 || value.len() % 2 != 0 {
+    let (pairs, rest) = value.as_bytes().as_chunks::<2>();
+    if pairs.len() < SECRET_BYTES || !rest.is_empty() {
         return Err(invalid);
     }
-    value
-        .as_bytes()
-        .chunks_exact(2)
-        .map(|pair| {
-            std::str::from_utf8(pair)
-                .ok()
-                .and_then(|pair| u8::from_str_radix(pair, 16).ok())
-        })
+    let digit = |byte: u8| char::from(byte).to_digit(16);
+    pairs
+        .iter()
+        .map(|&[high, low]| u8::try_from(digit(high)? << 4 | digit(low)?).ok())
         .collect::<Option<Vec<u8>>>()
         .ok_or(invalid)
 }
