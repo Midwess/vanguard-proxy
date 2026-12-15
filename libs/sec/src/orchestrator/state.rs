@@ -162,6 +162,7 @@ impl_bundle!(a: A: 0, b: B: 1, c: C: 2, d: D: 3, e: E: 4);
 impl_bundle!(a: A: 0, b: B: 1, c: C: 2, d: D: 3, e: E: 4, f: F: 5);
 impl_bundle!(a: A: 0, b: B: 1, c: C: 2, d: D: 3, e: E: 4, f: F: 5, g: G: 6);
 impl_bundle!(a: A: 0, b: B: 1, c: C: 2, d: D: 3, e: E: 4, f: F: 5, g: G: 6, h: H: 7);
+// Vanguard: bundles of up to twelve components; see VANGUARD.md.
 impl_bundle!(a: A: 0, b: B: 1, c: C: 2, d: D: 3, e: E: 4, f: F: 5, g: G: 6, h: H: 7, i: I: 8);
 impl_bundle!(a: A: 0, b: B: 1, c: C: 2, d: D: 3, e: E: 4, f: F: 5, g: G: 6, h: H: 7, i: I: 8, j: J: 9);
 impl_bundle!(a: A: 0, b: B: 1, c: C: 2, d: D: 3, e: E: 4, f: F: 5, g: G: 6, h: H: 7, i: I: 8, j: J: 9, k: K: 10);
@@ -377,4 +378,10 @@ fn missing_resource<T>() -> Error {
 
 fn borrowed<T>() -> Error {
     Error::ComponentBorrowed(type_name::<T>())
+}
+
+impl<'a, T> From<&'a T> for Read<'a, T> {
+    fn from(value: &'a T) -> Self {
+        Self::shared(value)
+    }
 }

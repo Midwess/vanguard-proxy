@@ -137,6 +137,7 @@ impl HandlerOutput for () {
     }
 }
 
+// Vanguard: see VANGUARD.md.
 /// Whether the current dispatch continues after a handler returns.
 ///
 /// `Stop` ends the dispatch successfully: no later handler or event block for this

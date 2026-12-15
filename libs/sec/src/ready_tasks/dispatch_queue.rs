@@ -68,6 +68,27 @@ impl<F: Future> DispatchQueue<F> {
             .push(future);
     }
 
+    /// Wait for a pollable slot without invoking a handler. A caller can
+    /// release topology access before polling even a just-woken future.
+    pub async fn ready(&self) {
+        poll_fn(|cx| {
+            if self.slot.is_some() {
+                self.ready.thread.register(cx.waker());
+                if self.ready.bits.load(Ordering::Acquire) != 0 {
+                    return Poll::Ready(());
+                }
+            }
+            if let Some(queue) = &self.concurrent {
+                queue.notifications.owner.register(cx.waker());
+                if !queue.notifications.ready.lock().unwrap().fifo.is_empty() {
+                    return Poll::Ready(());
+                }
+            }
+            Poll::Pending
+        })
+        .await
+    }
+
     /// Check once with the current executor waker. A pending dispatch
     /// remains pinned and can complete on a later stream poll.
     pub async fn poll_once(&mut self) -> Option<F::Output> {

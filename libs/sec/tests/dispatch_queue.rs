@@ -276,3 +276,38 @@ fn growing_the_queue_keeps_sleepers_pinned_and_cancels_once() {
         assert_eq!(drops.get(), 82);
     });
 }
+
+#[test]
+fn readiness_wait_never_polls_or_migrates_a_handler() {
+    let polls = Cell::new(0);
+    let thread = std::thread::current().id();
+    let mut queue = DispatchQueue::new();
+    let call = || {
+        std::future::poll_fn(|cx| {
+            assert_eq!(thread, std::thread::current().id());
+            let count = polls.get();
+            polls.set(count + 1);
+            if count == 0 {
+                let wake = cx.waker().clone();
+                std::thread::spawn(move || wake.wake()).join().unwrap();
+                Poll::Pending
+            } else {
+                Poll::Ready(count)
+            }
+        })
+    };
+    block_on(async {
+        queue.push(call());
+        queue.ready().await;
+        assert_eq!(polls.get(), 0);
+        assert_eq!(queue.poll_once().await, None);
+        queue.ready().await;
+        assert_eq!(polls.get(), 1);
+        queue.push_concurrent(call());
+        assert_eq!(queue.poll_once().await, Some(1));
+        queue.ready().await;
+        assert_eq!(polls.get(), 2);
+        assert_eq!(queue.poll_once().await, Some(2));
+        assert!(queue.is_empty());
+    });
+}

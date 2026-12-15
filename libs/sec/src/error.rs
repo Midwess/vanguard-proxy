@@ -4,6 +4,8 @@ pub type Result<T> = std::result::Result<T, Error>;
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
+    #[error("missing or ambiguous resource access for event {0}")]
+    InvalidAccess(i64),
     #[error(transparent)]
     Io(#[from] io::Error),
     #[error("component {0} is missing")]
@@ -26,6 +28,7 @@ pub enum Error {
     InvalidPoolLimits,
     #[error("SEC scheduler closed")]
     PoolClosed,
+    // Vanguard: see VANGUARD.md.
     /// A handler returned `Flow::Stop`. Dispatch turns this into success before returning,
     /// so callers never observe it; it travels as an error only to unwind the executor.
     #[doc(hidden)]

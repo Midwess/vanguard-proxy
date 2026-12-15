@@ -5,12 +5,13 @@ edition = "2024"
 license-file = "LICENSE"
 publish = false
 
-# Osant's SEC (osant/crates/sec at f691fda), with `Flow` and bundles of up to twelve
-# components added for Vanguard's request pipeline.
+# Osant's SEC (osant/crates/sec), kept identical apart from the deviations listed in
+# VANGUARD.md, until the projects share one SEC library.
 
 [dependencies]
 async-channel = "2.5"
 atomic-waker = "1.1"
+concurrent-queue = "2.5"
 bumpalo = { version = "3", features = ["boxed"] }
 futures-buffered = "0.2.14"
 futures-lite = "2"
