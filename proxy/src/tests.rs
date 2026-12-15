@@ -40,7 +40,14 @@ impl log::Log for RequestThreads {
             .name()
             .is_some_and(|name| name.starts_with("vanguard-proxy-"));
         if record.module_path() == Some("vanguard_proxy::pipeline::log") && worker {
-            self.completions.fetch_add(1, Ordering::Relaxed);
+            // Other tests run gateways in this process too; count this test's routes only.
+            let route = record
+                .key_values()
+                .get(log::kv::Key::from("route"))
+                .map(|route| route.to_string());
+            if matches!(route.as_deref(), Some("orders" | "")) {
+                self.completions.fetch_add(1, Ordering::Relaxed);
+            }
             return;
         }
         let observed = match record.module_path() {

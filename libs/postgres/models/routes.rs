@@ -27,6 +27,8 @@ pub struct Model {
     pub strip_path: bool,
     pub preserve_host: bool,
     pub listeners: Vec<String>,
+    #[sea_orm(column_type = "Text", nullable)]
+    pub strip_prefix: Option<String>,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]

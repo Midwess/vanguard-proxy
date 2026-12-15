@@ -798,3 +798,120 @@ mod verification {
             .await;
     }
 }
+
+/// Hero 1.5.2 `GatewayRouteExpression` shapes, mapped to Vanguard route fields.
+mod hero_shapes {
+    use super::*;
+
+    async fn forwarded_path(
+        route: routes::Model,
+        scheme: &str,
+        speaks: Speaks,
+        path: &str,
+    ) -> String {
+        let upstream = TestUpstream::start(speaks, Duration::ZERO).await;
+        let rows = SnapshotRows {
+            revision: 1,
+            services: vec![crate::fixtures::service()],
+            routes: vec![routes::Model {
+                id: "r".into(),
+                ..route
+            }],
+            replica_groups: vec![replica_groups::Model {
+                id: "g".into(),
+                service_id: "service".into(),
+                route_id: "r".into(),
+                name: "g".into(),
+                priority: 0,
+            }],
+            replicas: vec![replicas::Model {
+                service_id: "service".into(),
+                id: "replica".into(),
+                ip: None,
+                url: format!("{scheme}://{}/", upstream.addr),
+                weight: 1,
+            }],
+            memberships: vec![replica_group_memberships::Model {
+                service_id: "service".into(),
+                replica_id: "replica".into(),
+                replica_group_id: "g".into(),
+            }],
+            ..Default::default()
+        };
+        let gateway = Rc::new(
+            RequestPipeline::new(Router::new(Arc::new(Snapshot::compile(rows).unwrap()))).unwrap(),
+        );
+        let reply = send(&gateway, get(path)).await;
+        assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+        let uri = reply.body["uri"].as_str().unwrap();
+        // h2c upstreams see an absolute URI; compare paths.
+        uri.parse::<hyper::Uri>()
+            .unwrap()
+            .path_and_query()
+            .unwrap()
+            .to_string()
+    }
+
+    #[tokio::test]
+    async fn start_with_keeps_or_strips_the_literal_prefix() {
+        LocalSet::new()
+            .run_until(async {
+                // GatewayRouteExpression::start_with("/orders"), strip_path(false)
+                let kept = routes::Model {
+                    path_prefix: Some("/orders".into()),
+                    ..crate::fixtures::route()
+                };
+                assert_eq!(
+                    forwarded_path(kept, "http", Speaks::Http1, "/orders/7?expand=1").await,
+                    "/orders/7?expand=1"
+                );
+                // GatewayRouteExpression::start_with("/public"), strip_path(true)
+                let stripped = routes::Model {
+                    path_prefix: Some("/public".into()),
+                    strip_path: true,
+                    ..crate::fixtures::route()
+                };
+                assert_eq!(
+                    forwarded_path(stripped, "http", Speaks::Http1, "/public/items").await,
+                    "/items"
+                );
+            })
+            .await;
+    }
+
+    #[tokio::test]
+    async fn proto_namespace_forwards_the_grpc_path_unchanged() {
+        LocalSet::new()
+            .run_until(async {
+                // GatewayRouteExpression::proto_namespace("orders.v1")
+                let route = routes::Model {
+                    path_prefix: Some("/orders.v1".into()),
+                    ..crate::fixtures::route()
+                };
+                assert_eq!(
+                    forwarded_path(route, "grpc", Speaks::H2c, "/orders.v1.Orders/Get").await,
+                    "/orders.v1.Orders/Get"
+                );
+            })
+            .await;
+    }
+
+    #[tokio::test]
+    async fn proto_namespace_capture_strips_only_the_public_prefix() {
+        LocalSet::new()
+            .run_until(async {
+                // GatewayRouteExpression::proto_namespace_capture("api", "orders.v1.Orders"),
+                // strip_path(true): Kong strips the part before the capture group.
+                let route = routes::Model {
+                    path_prefix: Some("/api/orders.v1.Orders/".into()),
+                    strip_prefix: Some("/api".into()),
+                    ..crate::fixtures::route()
+                };
+                assert_eq!(
+                    forwarded_path(route, "grpc", Speaks::H2c, "/api/orders.v1.Orders/Get").await,
+                    "/orders.v1.Orders/Get"
+                );
+            })
+            .await;
+    }
+}

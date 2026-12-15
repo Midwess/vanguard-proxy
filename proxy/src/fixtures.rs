@@ -28,6 +28,7 @@ pub fn route() -> routes::Model {
         strip_path: false,
         preserve_host: false,
         listeners: Vec::new(),
+        strip_prefix: None,
     }
 }
 

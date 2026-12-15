@@ -39,7 +39,8 @@ struct Route {
     plugins: RoutePlugins,
     /// Replica tiers, highest priority first; empty tiers are omitted.
     tiers: Box<[Tier]>,
-    strip_path: bool,
+    /// `path_prefix` with `strip_path`, or `strip_prefix`.
+    strip: Option<String>,
     preserve_host: bool,
     /// Bits of the listeners the route accepts.
     listeners: u8,
@@ -50,8 +51,8 @@ pub struct Matched<'a> {
     pub route: &'a str,
     pub route_id: &'a str,
     pub plugins: &'a RoutePlugins,
-    pub path_prefix: Option<&'a str>,
-    pub strip_path: bool,
+    /// The leading part of the path removed before forwarding, if any.
+    pub strip: Option<&'a str>,
     pub preserve_host: bool,
 }
 
@@ -236,8 +237,7 @@ impl Snapshot {
             route: &route.name,
             route_id: &route.id,
             plugins: &route.plugins,
-            path_prefix: route.path_prefix.as_deref(),
-            strip_path: route.strip_path,
+            strip: route.strip.as_deref(),
             preserve_host: route.preserve_host,
         }
     }
@@ -272,6 +272,23 @@ impl Route {
         }) {
             return Err(invalid("invalid route path prefix"));
         }
+        let strip = match (&route.strip_prefix, route.strip_path) {
+            (Some(prefix), _)
+                if route
+                    .path_prefix
+                    .as_deref()
+                    .is_some_and(|path| path.starts_with(prefix.as_str())) =>
+            {
+                Some(prefix.clone())
+            }
+            (Some(_), _) => {
+                return Err(invalid(
+                    "strip_prefix must be a leading part of path_prefix",
+                ));
+            }
+            (None, true) => route.path_prefix.clone(),
+            (None, false) => None,
+        };
         // An empty list accepts every listener.
         let listeners = if route.listeners.is_empty() {
             u8::MAX
@@ -325,7 +342,7 @@ impl Route {
             caller_group,
             plugins,
             tiers,
-            strip_path: route.strip_path,
+            strip,
             preserve_host: route.preserve_host,
             listeners,
         })

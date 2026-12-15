@@ -165,9 +165,9 @@ fn upstream_request(
 ) -> Result<Request<RequestBody>, ForwardError> {
     let matched = route.matched();
     let path = parts.uri.path();
-    let remaining = match matched.path_prefix {
-        Some(prefix) if matched.strip_path => path.strip_prefix(prefix).unwrap_or(path),
-        _ => path,
+    let remaining = match matched.strip {
+        Some(prefix) => path.strip_prefix(prefix).unwrap_or(path),
+        None => path,
     };
     let base = &*replica.destination.base_path;
     let query = parts.uri.query();

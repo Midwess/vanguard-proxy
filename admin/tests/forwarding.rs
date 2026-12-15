@@ -219,3 +219,32 @@ async fn services_store_retries_and_timeouts_with_kong_defaults() -> TestResult 
     })
     .await
 }
+
+#[tokio::test]
+#[ignore = "requires a migrated PostgreSQL instance; set DATABASE_URL"]
+async fn strip_prefix_must_be_a_leading_part_of_the_path_prefix() -> TestResult {
+    with_admin(async |admin| {
+        let service = admin.service().await;
+        let path = format!("/services/{service}/routes/checkout");
+        let (status, route) = admin
+            .call(
+                Method::PATCH,
+                &path,
+                Some(json!({"path_prefix": "/api/orders.v1.Orders/", "strip_prefix": "/api"})),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{route}");
+        assert_eq!(route["strip_prefix"], "/api");
+
+        for bad in [
+            json!({"strip_prefix": "/other"}),
+            json!({"strip_prefix": "api"}),
+            json!({"strip_prefix": "/"}),
+            json!({"strip_prefix": "/api", "strip_path": true}),
+        ] {
+            let (status, body) = admin.call(Method::PATCH, &path, Some(bad.clone())).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{bad} -> {body}");
+        }
+    })
+    .await
+}

@@ -5,6 +5,7 @@ mod m20261215_000001_add_config_revision;
 mod m20261215_000002_move_destination_to_replicas;
 mod m20261215_000003_create_plugins;
 mod m20261215_000004_add_forwarding_settings;
+mod m20261215_000005_add_route_strip_prefix;
 
 /// The ordered Vanguard PostgreSQL migrations.
 pub struct Migrator;
@@ -17,6 +18,7 @@ impl MigratorTrait for Migrator {
             Box::new(m20261215_000002_move_destination_to_replicas::Migration),
             Box::new(m20261215_000003_create_plugins::Migration),
             Box::new(m20261215_000004_add_forwarding_settings::Migration),
+            Box::new(m20261215_000005_add_route_strip_prefix::Migration),
         ]
     }
 }

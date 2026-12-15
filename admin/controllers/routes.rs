@@ -68,6 +68,9 @@ struct RouteInput {
     /// Listeners the route accepts; empty accepts every listener.
     #[serde(default)]
     listeners: Vec<String>,
+    /// A leading part of `path_prefix` to remove instead of all of it (Kong strips the part
+    /// of a regex path before its capture group).
+    strip_prefix: Option<String>,
 }
 
 /// Listener names a route can be restricted to.
@@ -119,6 +122,22 @@ impl RouteInput {
             return Err(Error::BadRequest("listeners must be proxy or proxy_tls"));
         }
         unique(self.listeners.iter(), "duplicate listener")?;
+        if let Some(strip) = &self.strip_prefix {
+            if self.strip_path {
+                return Err(Error::BadRequest(
+                    "use either strip_path or strip_prefix, not both",
+                ));
+            }
+            let covered = self
+                .path_prefix
+                .as_deref()
+                .is_some_and(|prefix| prefix.starts_with(strip.as_str()));
+            if !strip.starts_with('/') || strip.len() < 2 || !covered {
+                return Err(Error::BadRequest(
+                    "strip_prefix must be a leading part of path_prefix",
+                ));
+            }
+        }
         replica_groups::validate_list(self.replica_groups.as_deref().unwrap_or_default())
     }
 }
@@ -203,6 +222,7 @@ async fn save(
         strip_path: Set(input.strip_path),
         preserve_host: Set(input.preserve_host),
         listeners: Set(input.listeners),
+        strip_prefix: Set(input.strip_prefix),
     });
     if !matches!(write, Write::Create) {
         insert = insert.on_conflict(
@@ -217,6 +237,7 @@ async fn save(
                     Column::StripPath,
                     Column::PreserveHost,
                     Column::Listeners,
+                    Column::StripPrefix,
                 ])
                 .to_owned(),
         );
@@ -259,7 +280,7 @@ fn view(route: routes::Model, replica_groups: Vec<Value>) -> Value {
         "path_prefix": route.path_prefix, "methods": route.methods, "headers": route.headers,
         "caller_group_id": route.caller_group_id, "strip_path": route.strip_path,
         "preserve_host": route.preserve_host, "listeners": route.listeners,
-        "replica_groups": replica_groups})
+        "strip_prefix": route.strip_prefix, "replica_groups": replica_groups})
 }
 
 async fn list(
@@ -279,7 +300,8 @@ async fn list(
 fn fields(route: routes::Model) -> Value {
     json!({"id":route.id,"name":route.name,"host":route.host,"path_prefix":route.path_prefix,
         "priority":route.priority,"methods":route.methods,"headers":route.headers,"caller_group_id":route.caller_group_id,
-        "strip_path":route.strip_path,"preserve_host":route.preserve_host,"listeners":route.listeners})
+        "strip_path":route.strip_path,"preserve_host":route.preserve_host,"listeners":route.listeners,
+        "strip_prefix":route.strip_prefix})
 }
 
 async fn get(
@@ -344,7 +366,8 @@ async fn update(
     let input: RouteInput = patch(
         json!({"host":existing.host,"path_prefix":existing.path_prefix,"priority":existing.priority,
         "methods":existing.methods,"headers":existing.headers,"caller_group_id":existing.caller_group_id,
-        "strip_path":existing.strip_path,"preserve_host":existing.preserve_host,"listeners":existing.listeners}),
+        "strip_path":existing.strip_path,"preserve_host":existing.preserve_host,"listeners":existing.listeners,
+        "strip_prefix":existing.strip_prefix}),
         body.into_inner(),
     )?;
     input.validate()?;
