@@ -55,6 +55,11 @@ The admin issues and renews certificates for the domains in `VANGUARD_TLS_DOMAIN
 - **Peak:** Stay at or below 50 MB RSS through normal traffic and bursts. Bound connections, concurrent HTTP/2 streams, queued work, and buffered bytes. Apply backpressure or reject excess work before allocating beyond those limits. Keep sufficient headroom for the runtime and allocator.
 - **After a burst:** Release burst-only state as requests and streams finish. Trim idle buffers and connections as load falls, without waiting for a long idle timeout or requiring a restart. Once the burst workload has drained, return to at most 8 MB by the first one-second post-drain sample.
 - **Result:** On Linux aarch64 (glibc), one worker: ready idle 6.8 MB, peak 15.9 MB, and 7.7–7.8 MB one second after HTTP, gRPC, and slow-upstream bursts drain ([acceptance record](research/measurements/2026-12-15-memory.md)). This needs the release profile's fat LTO, one codegen unit, and `opt-level = "s"` (7–10% below `opt-level` 3 in single-worker throughput); `malloc_trim(0)` while no client connection is open; and a 500 ms pool idle timeout.
+- **Allocator:** `#[hero::main(memory = "lean")]` ([midwess-hero](https://crates.io/crates/midwess-hero) 1.7) installs jemalloc for the gateway binary, and so for the admin it serves.
+  - The lean profile uses one arena shared by every worker, small per-thread caches, and freed pages returned after 1 s by a background thread. That thread is not used on macOS.
+  - It also turns transparent huge pages off on Linux before the first allocation.
+  - The stripped macOS arm64 release binary grew from 7,727,680 to 8,224,272 bytes.
+  - The results above were measured with glibc as the global allocator; re-measure them with jemalloc before relying on them. The idle `malloc_trim` task now reaches only memory that C code allocates with glibc.
 - **Measurement:** Measure the Vanguard release process, including its runtime, allocator, routing state, and PostgreSQL and middleware client pools. Exclude the separate PostgreSQL and middleware processes. Use process RSS and the OS-reported peak RSS where available. Dropping Rust allocations does not prove RSS fell; verify reclamation on the deployment target.
 
 ## Service Registration and Storage
