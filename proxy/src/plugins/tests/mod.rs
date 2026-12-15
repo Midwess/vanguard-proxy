@@ -4,6 +4,7 @@
 //! upstream as a JSON object, so tests can observe what an upstream would receive.
 
 mod correlation_id;
+mod request_size;
 
 use crate::{
     pipeline::{
