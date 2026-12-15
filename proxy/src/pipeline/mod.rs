@@ -163,7 +163,7 @@ impl RequestPipeline {
         &self,
         exchange: &mut Components,
         body: RequestBody,
-    ) -> Result<Response<hyper::body::Incoming>, ForwardError> {
+    ) -> Result<Response<crate::upstream::timeouts::ReadTimeout>, ForwardError> {
         let (route, target) = {
             let matched = exchange.read::<MatchedRoute>();
             let target = exchange.read::<UpstreamTarget>();

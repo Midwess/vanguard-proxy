@@ -9,6 +9,7 @@ pub(crate) mod headers;
 pub(crate) mod pool;
 #[cfg(test)]
 pub(crate) mod testing;
+pub(crate) mod timeouts;
 
 use std::{
     cell::RefCell,

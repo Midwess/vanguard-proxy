@@ -1,5 +1,6 @@
+use crate::upstream::timeouts::ReadTimeout;
 use http_body_util::Full;
-use hyper::body::{Body, Bytes, Frame, Incoming, SizeHint};
+use hyper::body::{Body, Bytes, Frame, SizeHint};
 use std::{
     error::Error,
     pin::Pin,
@@ -11,7 +12,7 @@ type BoxError = Box<dyn Error + Send + Sync>;
 /// A response body: one Vanguard produced, or the upstream's own body moved through.
 pub enum ResponseBody {
     Local(Full<Bytes>),
-    Upstream(Incoming),
+    Upstream(ReadTimeout),
 }
 
 impl Body for ResponseBody {
@@ -26,9 +27,7 @@ impl Body for ResponseBody {
             ResponseBody::Local(body) => Pin::new(body)
                 .poll_frame(cx)
                 .map(|frame| frame.map(|frame| frame.map_err(|never| match never {}))),
-            ResponseBody::Upstream(body) => Pin::new(body)
-                .poll_frame(cx)
-                .map(|frame| frame.map(|frame| frame.map_err(Into::into))),
+            ResponseBody::Upstream(body) => Pin::new(body).poll_frame(cx),
         }
     }
 

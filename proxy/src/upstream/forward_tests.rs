@@ -21,6 +21,8 @@ struct Setup {
     preserve_host: bool,
     plugins: Vec<plugins::Model>,
     with_replica: bool,
+    /// Connect, write, and read timeouts in milliseconds.
+    timeouts: (i32, i32, i32),
 }
 
 impl Setup {
@@ -31,13 +33,19 @@ impl Setup {
             preserve_host: false,
             plugins: Vec::new(),
             with_replica: true,
+            timeouts: (60_000, 60_000, 60_000),
         }
     }
 
     fn gateway(self) -> Rc<RequestPipeline> {
         let mut rows = SnapshotRows {
             revision: 1,
-            services: vec![crate::fixtures::service()],
+            services: vec![vanguard_postgres::models::services::Model {
+                connect_timeout_ms: self.timeouts.0,
+                write_timeout_ms: self.timeouts.1,
+                read_timeout_ms: self.timeouts.2,
+                ..crate::fixtures::service()
+            }],
             routes: vec![routes::Model {
                 id: "r".into(),
                 path_prefix: Some("/r".into()),
@@ -277,4 +285,109 @@ async fn grpc_trailers_reach_the_client_unchanged() {
             assert_eq!(trailers["grpc-message"], "done");
         })
         .await;
+}
+
+mod timeouts {
+    use super::*;
+    use std::time::Instant;
+
+    fn timing_out() -> Value {
+        json!({"message": "The upstream server is timing out"})
+    }
+
+    #[tokio::test]
+    async fn a_slow_response_head_answers_kongs_504() {
+        LocalSet::new()
+            .run_until(async {
+                let upstream = TestUpstream::start(Speaks::Http1, Duration::from_millis(400)).await;
+                let gateway = Setup {
+                    timeouts: (1_000, 1_000, 100),
+                    ..Setup::to(base(&upstream, "http"))
+                }
+                .gateway();
+                let started = Instant::now();
+                let reply = send(&gateway, get("/r")).await;
+                assert_eq!(reply.status, StatusCode::GATEWAY_TIMEOUT);
+                assert_eq!(reply.body, timing_out());
+                assert!(started.elapsed() < Duration::from_millis(350));
+            })
+            .await;
+    }
+
+    #[tokio::test]
+    async fn an_upstream_that_stalls_mid_body_resets_the_stream() {
+        LocalSet::new()
+            .run_until(async {
+                let upstream = TestUpstream::start(Speaks::Http1, Duration::ZERO).await;
+                let gateway = Setup {
+                    timeouts: (1_000, 1_000, 100),
+                    ..Setup::to(base(&upstream, "http"))
+                }
+                .gateway();
+                let request = Request::builder()
+                    .uri("/r")
+                    .header("x-stall-ms", "600")
+                    .body(Bytes::new())
+                    .unwrap();
+                let response = gateway.handle(request, "192.0.2.10".parse().unwrap()).await;
+                assert_eq!(response.status(), StatusCode::OK);
+                let started = Instant::now();
+                let collected = response.into_body().collect().await;
+                assert!(collected.is_err(), "a stalled body completed");
+                assert!(started.elapsed() < Duration::from_millis(500));
+            })
+            .await;
+    }
+
+    #[tokio::test]
+    async fn a_slow_client_does_not_count_as_an_upstream_stall() {
+        LocalSet::new()
+            .run_until(async {
+                let upstream = TestUpstream::start(Speaks::Http1, Duration::ZERO).await;
+                let gateway = Setup {
+                    timeouts: (1_000, 1_000, 100),
+                    ..Setup::to(base(&upstream, "http"))
+                }
+                .gateway();
+                let response = gateway
+                    .handle(get("/r"), "192.0.2.10".parse().unwrap())
+                    .await;
+                // The client waits longer than the read timeout before reading the body.
+                tokio::time::sleep(Duration::from_millis(250)).await;
+                assert!(response.into_body().collect().await.is_ok());
+            })
+            .await;
+    }
+
+    #[tokio::test]
+    async fn an_upstream_that_stops_reading_the_request_answers_504() {
+        LocalSet::new()
+            .run_until(async {
+                // Accepts connections but never reads, so the request body backs up.
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let addr = listener.local_addr().unwrap();
+                tokio::task::spawn_local(async move {
+                    let mut held = Vec::new();
+                    while let Ok((stream, _)) = listener.accept().await {
+                        held.push(stream);
+                    }
+                });
+                let gateway = Setup {
+                    timeouts: (1_000, 150, 60_000),
+                    ..Setup::to(format!("http://{addr}/"))
+                }
+                .gateway();
+                let request = Request::builder()
+                    .method("POST")
+                    .uri("/r")
+                    .body(Bytes::from(vec![b'x'; 32 * 1024 * 1024]))
+                    .unwrap();
+                let started = Instant::now();
+                let reply = send(&gateway, request).await;
+                assert_eq!(reply.status, StatusCode::GATEWAY_TIMEOUT);
+                assert_eq!(reply.body, timing_out());
+                assert!(started.elapsed() < Duration::from_secs(2));
+            })
+            .await;
+    }
 }

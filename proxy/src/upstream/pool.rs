@@ -4,6 +4,7 @@
 //! when there is none, send, and hand the sender back (`checkin`). No `RefCell` borrow of
 //! the pool is held across an `await`.
 
+use super::timeouts::WriteTimeout;
 use crate::body::RequestBody;
 use hyper::{
     Request, Response,
@@ -193,13 +194,18 @@ impl Pool {
     }
 }
 
-/// Opens a new connection and spawns its driver on the current `LocalSet`.
-pub async fn connect(origin: Origin, connect_timeout: Duration) -> io::Result<Sender> {
+/// Opens a new connection and spawns its driver on the current `LocalSet`. Writes that
+/// stay blocked for `write_timeout` fail the connection.
+pub async fn connect(
+    origin: Origin,
+    connect_timeout: Duration,
+    write_timeout: Duration,
+) -> io::Result<Sender> {
     let stream = timeout(connect_timeout, TcpStream::connect(origin.address))
         .await
         .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "upstream connect timed out"))??;
     stream.set_nodelay(true)?;
-    let io = TokioIo::new(stream);
+    let io = TokioIo::new(WriteTimeout::new(stream, write_timeout));
     match origin.protocol {
         Protocol::Http1 => {
             let (sender, connection) = http1::handshake(io).await.map_err(io::Error::other)?;
@@ -255,7 +261,7 @@ mod tests {
         let checked_out = pool.borrow_mut().checkout(origin, Instant::now());
         let mut sender = match checked_out {
             Some(sender) => sender,
-            None => connect(origin, CONNECT).await.unwrap(),
+            None => connect(origin, CONNECT, CONNECT).await.unwrap(),
         };
         sender.ready().await.unwrap();
         let mut request = Request::builder().uri("/");

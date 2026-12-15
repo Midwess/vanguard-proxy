@@ -1,5 +1,6 @@
 //! A local upstream for tests: answers every request with JSON describing what it received.
 
+use futures_util::StreamExt;
 use http_body_util::{BodyExt, StreamBody};
 use hyper::{
     HeaderMap, Request, Response,
@@ -76,14 +77,21 @@ impl TestUpstream {
     }
 }
 
-type Frames = std::vec::IntoIter<Result<Frame<Bytes>, Infallible>>;
-pub type DescribedBody = StreamBody<futures_util::stream::Iter<Frames>>;
+pub type DescribedBody = StreamBody<
+    std::pin::Pin<Box<dyn futures_util::Stream<Item = Result<Frame<Bytes>, Infallible>>>>,
+>;
 
 /// Answers with a JSON description; a request with `x-want-trailers` also gets
-/// `grpc-status: 0` trailers, the way a gRPC server ends a call.
+/// `grpc-status: 0` trailers, the way a gRPC server ends a call. With `x-stall-ms`, the
+/// body's first frame is followed by a pause that long before the final frame.
 async fn describe(request: Request<hyper::body::Incoming>) -> Response<DescribedBody> {
     let (head, body) = request.into_parts();
     let want_trailers = head.headers.contains_key("x-want-trailers");
+    let stall = head
+        .headers
+        .get("x-stall-ms")
+        .and_then(|value| value.to_str().ok()?.parse().ok())
+        .map(Duration::from_millis);
     let body = body
         .collect()
         .await
@@ -107,13 +115,25 @@ async fn describe(request: Request<hyper::body::Incoming>) -> Response<Described
         "body_bytes": body.len(),
     });
     let mut frames = vec![Ok(Frame::data(Bytes::from(description.to_string())))];
+    if stall.is_some() {
+        frames.push(Ok(Frame::data(Bytes::from_static(b" "))));
+    }
     if want_trailers {
         let mut trailers = HeaderMap::new();
         trailers.insert("grpc-status", HeaderValue::from_static("0"));
         trailers.insert("grpc-message", HeaderValue::from_static("done"));
         frames.push(Ok(Frame::trailers(trailers)));
     }
-    Response::new(StreamBody::new(futures_util::stream::iter(frames)))
+    let frames = futures_util::stream::iter(frames).then(move |frame| async move {
+        // Hold back every frame after the first one when asked to stall.
+        if let (Some(pause), Ok(frame)) = (stall, &frame)
+            && frame.data_ref().is_some_and(|data| data.as_ref() == b" ")
+        {
+            tokio::time::sleep(pause).await;
+        }
+        frame
+    });
+    Response::new(StreamBody::new(Box::pin(frames)))
 }
 
 #[derive(Clone, Copy)]

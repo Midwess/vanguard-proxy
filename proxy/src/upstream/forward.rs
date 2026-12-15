@@ -6,6 +6,7 @@
 use super::{
     headers::remove_hop_by_hop,
     pool::{self, Origin, Pool, Protocol},
+    timeouts::{ReadTimeout, timed_out},
 };
 use crate::{
     body::RequestBody,
@@ -13,7 +14,6 @@ use crate::{
 };
 use hyper::{
     Request, Response, Uri, Version,
-    body::Incoming,
     header::{HOST, HeaderValue},
     http::{request, uri::Authority},
 };
@@ -71,7 +71,7 @@ pub async fn forward(
     address: SocketAddr,
     parts: request::Parts,
     body: RequestBody,
-) -> Result<Response<Incoming>, ForwardError> {
+) -> Result<Response<ReadTimeout>, ForwardError> {
     let protocol = match replica.destination.scheme {
         Scheme::Http => Protocol::Http1,
         Scheme::Grpc => Protocol::H2c,
@@ -80,26 +80,44 @@ pub async fn forward(
     let request = upstream_request(route, replica, protocol, parts, body)?;
     let service = route.matched().service;
     let connect_timeout = millis(service.connect_timeout_ms);
+    let write_timeout = millis(service.write_timeout_ms);
     let read_timeout = millis(service.read_timeout_ms);
 
     let origin = Origin { address, protocol };
     let checked_out = pool.borrow_mut().checkout(origin, Instant::now());
     let mut sender = match checked_out {
         Some(sender) => sender,
-        None => pool::connect(origin, connect_timeout)
+        None => pool::connect(origin, connect_timeout, write_timeout)
             .await
-            .map_err(ForwardError::Connect)?,
+            .map_err(|error| match error.kind() {
+                io::ErrorKind::TimedOut => ForwardError::Timeout,
+                _ => ForwardError::Connect(error),
+            })?,
     };
-    sender.ready().await.map_err(ForwardError::Upstream)?;
+    sender.ready().await.map_err(upstream_error)?;
     let response = sender.send(request);
     // HTTP/1.1 connections become ready again when this response's body ends.
     pool.borrow_mut().checkin(origin, sender, Instant::now());
-    let mut response = timeout(read_timeout, response)
+    let response = timeout(read_timeout, response)
         .await
         .map_err(|_| ForwardError::Timeout)?
-        .map_err(ForwardError::Upstream)?;
-    remove_hop_by_hop(response.headers_mut());
-    Ok(response)
+        .map_err(upstream_error)?;
+    let (mut head, body) = response.into_parts();
+    remove_hop_by_hop(&mut head.headers);
+    Ok(Response::from_parts(
+        head,
+        ReadTimeout::new(body, read_timeout),
+    ))
+}
+
+/// A blocked write (the write timeout) is a timeout, like nginx's; anything else is a
+/// broken upstream connection.
+fn upstream_error(error: hyper::Error) -> ForwardError {
+    if timed_out(&error) {
+        ForwardError::Timeout
+    } else {
+        ForwardError::Upstream(error)
+    }
 }
 
 fn millis(value: i32) -> Duration {
