@@ -1,0 +1,57 @@
+//! `ip-restriction` (Kong 3.9.5 reference; see `vanguard_plugins::ip_restriction`).
+
+use crate::pipeline::exchange::{LocalResponse, MatchedRoute, RequestHead};
+use hyper::StatusCode;
+use ipnetwork::IpNetwork;
+use sec::{Flow, Mut, Read};
+use std::{io, net::IpAddr};
+use vanguard_plugins::ip_restriction::Config;
+
+pub struct Compiled {
+    allow: Box<[IpNetwork]>,
+    deny: Box<[IpNetwork]>,
+    status: StatusCode,
+    message: Option<Box<str>>,
+}
+
+impl Compiled {
+    pub fn new(config: &Config) -> io::Result<Self> {
+        let (allow, deny) = config.networks();
+        let status = StatusCode::from_u16(config.status.unwrap_or(403))
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid status"))?;
+        Ok(Self {
+            allow: allow.into_boxed_slice(),
+            deny: deny.into_boxed_slice(),
+            status,
+            message: config.message.as_deref().map(Into::into),
+        })
+    }
+
+    fn permits(&self, peer: IpAddr) -> bool {
+        let matches =
+            |networks: &[IpNetwork]| networks.iter().any(|network| network.contains(peer));
+        // A denied address is rejected even when an allow entry also covers it.
+        !matches(&self.deny) && (self.allow.is_empty() || matches(&self.allow))
+    }
+}
+
+pub async fn access(
+    matched: Read<'_, MatchedRoute>,
+    head: Read<'_, RequestHead>,
+    mut local: Mut<'_, LocalResponse>,
+) -> sec::Result<Flow> {
+    let Some(config) = matched.plugins().ip_restriction() else {
+        return Ok(Flow::Continue);
+    };
+    let peer = head.peer.to_canonical();
+    if config.permits(peer) {
+        return Ok(Flow::Continue);
+    }
+    let message = match &config.message {
+        Some(message) => message.to_string(),
+        None => format!("IP address not allowed: {peer}"),
+    };
+    log::warn!(event = "plugin.ip_restriction_denied", peer:% = peer, status = config.status.as_u16(); "{message}");
+    local.message(config.status, &message);
+    Ok(Flow::Stop)
+}

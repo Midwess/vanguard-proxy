@@ -5,6 +5,7 @@
 
 mod correlation_id;
 mod cors;
+mod ip_restriction;
 mod request_size;
 
 use crate::{

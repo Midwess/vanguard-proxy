@@ -8,6 +8,7 @@
 
 pub mod correlation_id;
 pub mod cors;
+pub mod ip_restriction;
 pub mod request_size_limiting;
 
 use serde::{Serialize, de::DeserializeOwned};
@@ -19,6 +20,7 @@ use std::{fmt, str::FromStr};
 pub enum PluginName {
     CorrelationId,
     Cors,
+    IpRestriction,
     RequestSizeLimiting,
 }
 
@@ -27,6 +29,7 @@ impl PluginName {
     pub const ALL: &'static [PluginName] = &[
         PluginName::CorrelationId,
         PluginName::Cors,
+        PluginName::IpRestriction,
         PluginName::RequestSizeLimiting,
     ];
 
@@ -35,6 +38,7 @@ impl PluginName {
         match self {
             PluginName::CorrelationId => "correlation-id",
             PluginName::Cors => "cors",
+            PluginName::IpRestriction => "ip-restriction",
             PluginName::RequestSizeLimiting => "request-size-limiting",
         }
     }
@@ -68,6 +72,7 @@ pub struct UnknownPlugin;
 pub enum PluginConfig {
     CorrelationId(correlation_id::Config),
     Cors(cors::Config),
+    IpRestriction(ip_restriction::Config),
     RequestSizeLimiting(request_size_limiting::Config),
 }
 
@@ -76,6 +81,7 @@ impl PluginConfig {
         match self {
             PluginConfig::CorrelationId(_) => PluginName::CorrelationId,
             PluginConfig::Cors(_) => PluginName::Cors,
+            PluginConfig::IpRestriction(_) => PluginName::IpRestriction,
             PluginConfig::RequestSizeLimiting(_) => PluginName::RequestSizeLimiting,
         }
     }
@@ -85,6 +91,7 @@ impl PluginConfig {
         match self {
             PluginConfig::CorrelationId(config) => to_value(config),
             PluginConfig::Cors(config) => to_value(config),
+            PluginConfig::IpRestriction(config) => to_value(config),
             PluginConfig::RequestSizeLimiting(config) => to_value(config),
         }
     }
@@ -121,6 +128,11 @@ pub fn validate(name: &str, config: &Value) -> Result<PluginConfig, ConfigError>
             let config: cors::Config = parse(config).map_err(invalid)?;
             config.check().map_err(|m| invalid(m.to_owned()))?;
             Ok(PluginConfig::Cors(config))
+        }
+        PluginName::IpRestriction => {
+            let config: ip_restriction::Config = parse(config).map_err(invalid)?;
+            config.check().map_err(|m| invalid(m.to_owned()))?;
+            Ok(PluginConfig::IpRestriction(config))
         }
         PluginName::RequestSizeLimiting => {
             let config: request_size_limiting::Config = parse(config).map_err(invalid)?;

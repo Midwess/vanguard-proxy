@@ -3474,6 +3474,7 @@ name = "vanguard-plugins"
 version = "0.1.0"
 dependencies = [
  "http 1.6.0",
+ "ipnetwork",
  "regex",
  "serde",
  "serde_json",

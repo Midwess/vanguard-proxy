@@ -5,6 +5,7 @@
 
 pub(crate) mod correlation_id;
 pub(crate) mod cors;
+pub(crate) mod ip_restriction;
 pub(crate) mod request_size;
 #[cfg(test)]
 mod tests;
@@ -20,6 +21,7 @@ use vanguard_plugins::PluginConfig;
 pub struct RoutePlugins {
     correlation_id: Option<Arc<correlation_id::Compiled>>,
     cors: Option<Arc<cors::Compiled>>,
+    ip_restriction: Option<Arc<ip_restriction::Compiled>>,
     request_size: Option<Arc<request_size::Compiled>>,
 }
 
@@ -28,6 +30,7 @@ impl RoutePlugins {
     pub const NONE: RoutePlugins = RoutePlugins {
         correlation_id: None,
         cors: None,
+        ip_restriction: None,
         request_size: None,
     };
 
@@ -39,6 +42,10 @@ impl RoutePlugins {
         self.cors.as_deref()
     }
 
+    pub fn ip_restriction(&self) -> Option<&ip_restriction::Compiled> {
+        self.ip_restriction.as_deref()
+    }
+
     pub fn request_size(&self) -> Option<&request_size::Compiled> {
         self.request_size.as_deref()
     }
@@ -48,6 +55,7 @@ impl RoutePlugins {
         match plugin {
             CompiledPlugin::CorrelationId(config) => self.correlation_id = Some(config),
             CompiledPlugin::Cors(config) => self.cors = Some(config),
+            CompiledPlugin::IpRestriction(config) => self.ip_restriction = Some(config),
             CompiledPlugin::RequestSize(config) => self.request_size = Some(config),
         }
     }
@@ -58,6 +66,7 @@ impl RoutePlugins {
 pub enum CompiledPlugin {
     CorrelationId(Arc<correlation_id::Compiled>),
     Cors(Arc<cors::Compiled>),
+    IpRestriction(Arc<ip_restriction::Compiled>),
     RequestSize(Arc<request_size::Compiled>),
 }
 
@@ -75,6 +84,9 @@ pub fn compile(name: &str, config: &Value) -> io::Result<CompiledPlugin> {
             CompiledPlugin::CorrelationId(Arc::new(correlation_id::Compiled::new(config)?))
         }
         PluginConfig::Cors(config) => CompiledPlugin::Cors(Arc::new(cors::Compiled::new(&config)?)),
+        PluginConfig::IpRestriction(config) => {
+            CompiledPlugin::IpRestriction(Arc::new(ip_restriction::Compiled::new(&config)?))
+        }
         PluginConfig::RequestSizeLimiting(config) => {
             CompiledPlugin::RequestSize(Arc::new(request_size::Compiled::new(&config)))
         }

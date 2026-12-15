@@ -14,12 +14,20 @@ fn rejects_an_unknown_plugin_name() {
     }
 }
 
+/// The smallest configuration each plugin accepts.
+fn minimal(name: PluginName) -> serde_json::Value {
+    match name {
+        PluginName::IpRestriction => json!({"deny": []}),
+        _ => json!({}),
+    }
+}
+
 #[test]
 fn resolves_built_in_names() {
     for name in PluginName::ALL {
         assert_eq!(name.as_str().parse::<PluginName>(), Ok(*name));
         assert_eq!(
-            validate(name.as_str(), &json!({})).map(|c| c.name()),
+            validate(name.as_str(), &minimal(*name)).map(|c| c.name()),
             Ok(*name)
         );
     }
@@ -233,6 +241,34 @@ mod cors {
                         ..
                     })
                 ),
+                "{config} was accepted"
+            );
+        }
+    }
+}
+
+mod ip_restriction {
+    use super::*;
+
+    #[test]
+    fn needs_allow_or_deny_and_valid_entries() {
+        assert!(
+            validate(
+                "ip-restriction",
+                &json!({"deny": ["127.0.0.1", "10.0.0.0/8", "::1/128"]})
+            )
+            .is_ok()
+        );
+        assert!(validate("ip-restriction", &json!({"allow": []})).is_ok());
+        for config in [
+            json!({}),
+            json!({"status": 401}),
+            json!({"deny": ["not-an-ip"]}),
+            json!({"allow": ["10.0.0.0/33"]}),
+            json!({"deny": ["127.0.0.1"], "status": 99}),
+        ] {
+            assert!(
+                validate("ip-restriction", &config).is_err(),
                 "{config} was accepted"
             );
         }

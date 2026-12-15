@@ -44,6 +44,7 @@ macro_rules! schedule {
             on $crate::pipeline::Phase::Access {
                 async $crate::plugins::correlation_id::access;
                 async $crate::plugins::cors::access;
+                async $crate::plugins::ip_restriction::access;
                 async $crate::plugins::request_size::access;
             }
             on $crate::pipeline::Phase::Balance {
