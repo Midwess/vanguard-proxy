@@ -3,8 +3,8 @@ use super::{
 };
 use actix_web::{HttpRequest, HttpResponse, web};
 use sea_orm::{
-    ActiveModelTrait, ConnectionTrait, DatabaseTransaction, EntityTrait, QueryFilter, QuerySelect,
-    Set, TransactionTrait, sea_query::OnConflict,
+    ConnectionTrait, DatabaseTransaction, EntityTrait, QueryFilter, QuerySelect, Set,
+    TransactionTrait, sea_query::OnConflict,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -29,15 +29,13 @@ pub(super) fn configure(config: &mut web::ServiceConfig) {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ServiceInput {
-    #[serde(default)]
-    plugins: Vec<String>,
     routes: Option<Vec<routes::NamedRoute>>,
 }
 
+/// Service fields that `PATCH` may change. Plugins are managed through plugin collections.
 #[derive(Deserialize)]
-struct ServiceFields {
-    plugins: Vec<String>,
-}
+#[serde(deny_unknown_fields)]
+struct ServiceFields {}
 
 pub(super) async fn find(db: &impl ConnectionTrait, service: &str) -> Result<services::Model> {
     query(service)
@@ -76,7 +74,7 @@ async fn list(
         &req,
         rows,
         |row| &row.name,
-        |row| json!({"id":row.id,"name":row.name,"plugins":row.plugins}),
+        |row| json!({"id":row.id,"name":row.name}),
     ))
 }
 
@@ -111,9 +109,6 @@ async fn save(
     create: bool,
 ) -> Result<Value> {
     name(&service)?;
-    if !input.plugins.is_empty() {
-        return Err(Error::BadRequest("no built-in plugins are available yet"));
-    }
     let desired_routes = match input.routes {
         Some(routes) => routes,
         None if create => Vec::new(),
@@ -129,12 +124,12 @@ async fn save(
     let mut insert = services::Entity::insert(services::ActiveModel {
         id: Set(new_id()),
         name: Set(service.clone()),
-        plugins: Set(input.plugins),
     });
     if !create {
+        // Rewriting the name to itself keeps the existing row and returns it.
         insert = insert.on_conflict(
             OnConflict::column(services::Column::Name)
-                .update_column(services::Column::Plugins)
+                .update_column(services::Column::Name)
                 .to_owned(),
         );
     }
@@ -152,15 +147,10 @@ async fn update(
 ) -> Result<HttpResponse> {
     let tx = state.db.begin().await?;
     let existing = lock(&tx, &path).await?;
-    let fields: ServiceFields = patch(json!({"plugins": existing.plugins}), body.into_inner())?;
-    if !fields.plugins.is_empty() {
-        return Err(Error::BadRequest("no built-in plugins are available yet"));
-    }
-    let mut model: services::ActiveModel = existing.into();
-    model.plugins = Set(fields.plugins);
-    let model = model.update(&tx).await?;
-    let response = view(&tx, model).await?;
-    commit(tx, "service", &path).await?;
+    let ServiceFields {} = patch(json!({}), body.into_inner())?;
+    // No field changed, so the configuration revision stays where it is.
+    let response = view(&tx, existing).await?;
+    tx.rollback().await?;
     Ok(HttpResponse::Ok().json(response))
 }
 
@@ -184,7 +174,5 @@ async fn delete(state: web::Data<AdminState>, path: web::Path<String>) -> Result
 
 async fn view(db: &impl ConnectionTrait, service: services::Model) -> Result<Value> {
     let routes = routes::all(db, &service.id).await?;
-    Ok(
-        json!({"id": service.id, "name": service.name, "plugins": service.plugins, "routes": routes}),
-    )
+    Ok(json!({"id": service.id, "name": service.name, "routes": routes}))
 }

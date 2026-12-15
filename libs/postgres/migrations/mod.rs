@@ -3,6 +3,7 @@ use sea_orm_migration::prelude::*;
 mod m20261214_000001_create_gateway_config;
 mod m20261215_000001_add_config_revision;
 mod m20261215_000002_move_destination_to_replicas;
+mod m20261215_000003_create_plugins;
 
 /// The ordered Vanguard PostgreSQL migrations.
 pub struct Migrator;
@@ -13,6 +14,7 @@ impl MigratorTrait for Migrator {
             Box::new(m20261214_000001_create_gateway_config::Migration),
             Box::new(m20261215_000001_add_config_revision::Migration),
             Box::new(m20261215_000002_move_destination_to_replicas::Migration),
+            Box::new(m20261215_000003_create_plugins::Migration),
         ]
     }
 }

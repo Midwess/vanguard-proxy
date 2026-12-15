@@ -10,7 +10,6 @@ fn service() -> services::Model {
     services::Model {
         id: "service".into(),
         name: "orders".into(),
-        plugins: Vec::new(),
     }
 }
 

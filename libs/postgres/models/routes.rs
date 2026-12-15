@@ -36,6 +36,8 @@ pub enum Relation {
         on_delete = "Restrict"
     )]
     CallerGroups,
+    #[sea_orm(has_many = "super::plugins::Entity")]
+    Plugins,
     #[sea_orm(has_many = "super::replica_groups::Entity")]
     ReplicaGroups,
     #[sea_orm(
@@ -51,6 +53,12 @@ pub enum Relation {
 impl Related<super::caller_groups::Entity> for Entity {
     fn to() -> RelationDef {
         Relation::CallerGroups.def()
+    }
+}
+
+impl Related<super::plugins::Entity> for Entity {
+    fn to() -> RelationDef {
+        Relation::Plugins.def()
     }
 }
 

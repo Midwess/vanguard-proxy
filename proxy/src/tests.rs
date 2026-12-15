@@ -71,7 +71,6 @@ async fn serves_admin_on_supervisor_and_hyper_on_proxy_worker() -> Result<(), Bo
         services: vec![services::Model {
             id: "orders".into(),
             name: "orders".into(),
-            plugins: Vec::new(),
         }],
         routes: vec![routes::Model {
             id: "orders-route".into(),

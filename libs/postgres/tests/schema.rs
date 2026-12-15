@@ -57,7 +57,6 @@ async fn replica_registration_replaces_the_address_and_memberships() -> Result<(
     services::Entity::insert(services::ActiveModel {
         id: Set(service_id.clone()),
         name: Set(service_id.clone()),
-        ..Default::default()
     })
     .exec(&tx)
     .await?;

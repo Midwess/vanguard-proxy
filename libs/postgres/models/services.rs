@@ -9,13 +9,14 @@ pub struct Model {
     pub id: String,
     #[sea_orm(column_type = "Text", unique)]
     pub name: String,
-    pub plugins: Vec<String>,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
 pub enum Relation {
     #[sea_orm(has_one = "super::middleware_bindings::Entity")]
     MiddlewareBindings,
+    #[sea_orm(has_many = "super::plugins::Entity")]
+    Plugins,
     #[sea_orm(has_many = "super::replicas::Entity")]
     Replicas,
     #[sea_orm(has_many = "super::routes::Entity")]
@@ -25,6 +26,12 @@ pub enum Relation {
 impl Related<super::middleware_bindings::Entity> for Entity {
     fn to() -> RelationDef {
         Relation::MiddlewareBindings.def()
+    }
+}
+
+impl Related<super::plugins::Entity> for Entity {
+    fn to() -> RelationDef {
+        Relation::Plugins.def()
     }
 }
 
