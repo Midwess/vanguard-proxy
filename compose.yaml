@@ -15,5 +15,26 @@ services:
       timeout: 3s
       retries: 15
 
+  # Let's Encrypt's test ACME server and its DNS test server, for managed TLS tests:
+  # `mocker compose --profile acme up -d`. Never used outside tests.
+  pebble:
+    image: ghcr.io/letsencrypt/pebble:latest
+    profiles: [acme]
+    command: -config test/config/pebble-config.json -strict -dnsserver challtestsrv:8053
+    environment:
+      PEBBLE_VA_NOSLEEP: "1"
+      PEBBLE_WFE_NONCEREJECT: "0"
+      PEBBLE_AUTHZREUSE: "0"
+    ports:
+      - "127.0.0.1:${PEBBLE_PORT:-14000}:14000"
+    depends_on:
+      - challtestsrv
+  challtestsrv:
+    image: ghcr.io/letsencrypt/pebble-challtestsrv:latest
+    profiles: [acme]
+    command: -defaultIPv6 "" -defaultIPv4 127.0.0.1
+    ports:
+      - "127.0.0.1:${CHALLTESTSRV_PORT:-8055}:8055"
+
 volumes:
   postgres_data:
