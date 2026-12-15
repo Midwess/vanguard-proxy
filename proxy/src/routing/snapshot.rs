@@ -1,3 +1,4 @@
+use crate::plugins::{self, CompiledPlugin, RoutePlugins};
 use hyper::{
     Method, Request,
     header::{self, HeaderName, HeaderValue},
@@ -27,12 +28,14 @@ struct Route {
     methods: Box<[Method]>,
     headers: Box<[(HeaderName, Box<[HeaderValue]>)]>,
     caller_group: Option<usize>,
+    plugins: RoutePlugins,
 }
 
 pub struct Matched<'a> {
     pub service: &'a services::Model,
     pub route: &'a str,
     pub route_id: &'a str,
+    pub plugins: &'a RoutePlugins,
 }
 
 /// Owns the snapshot revision used to choose a route for this request.
@@ -65,6 +68,24 @@ impl Snapshot {
         // Lookup stops at the first matching network; more specific CIDRs must come first.
         networks.sort_unstable_by_key(|(network, _)| std::cmp::Reverse(network.prefix()));
 
+        // Service-level plugins are compiled once and shared by the service's routes;
+        // route-level plugins replace them on their own route.
+        let mut service_plugins = vec![RoutePlugins::default(); rows.services.len()];
+        let mut route_plugins: HashMap<String, Vec<(usize, CompiledPlugin)>> = HashMap::new();
+        for row in rows.plugins.iter().filter(|row| row.enabled) {
+            let service = *service_indices
+                .get(row.service_id.as_str())
+                .ok_or_else(|| invalid("plugin references a missing service"))?;
+            let plugin = plugins::compile(&row.name, &row.config)?;
+            match &row.route_id {
+                None => service_plugins[service].set(plugin),
+                Some(route) => route_plugins
+                    .entry(route.clone())
+                    .or_default()
+                    .push((service, plugin)),
+            }
+        }
+
         rows.routes
             .sort_unstable_by(|a, b| b.priority.cmp(&a.priority).then_with(|| a.id.cmp(&b.id)));
         let routes = rows
@@ -79,9 +100,19 @@ impl Snapshot {
                     .caller_group_id
                     .as_ref()
                     .map(|id| groups.get(id).copied().unwrap_or(groups.len()));
-                Route::compile(route, service, caller_group)
+                let mut plugins = service_plugins[service].clone();
+                for (owner, plugin) in route_plugins.remove(&route.id).unwrap_or_default() {
+                    if owner != service {
+                        return Err(invalid("plugin references a route of another service"));
+                    }
+                    plugins.set(plugin);
+                }
+                Route::compile(route, service, caller_group, plugins)
             })
             .collect::<io::Result<Box<[_]>>>()?;
+        if !route_plugins.is_empty() {
+            return Err(invalid("plugin references a missing route"));
+        }
 
         Ok(Self {
             revision: rows.revision,
@@ -136,6 +167,7 @@ impl Snapshot {
             service: &self.services[route.service],
             route: &route.name,
             route_id: &route.id,
+            plugins: &route.plugins,
         }
     }
 }
@@ -145,6 +177,7 @@ impl Route {
         route: routes::Model,
         service: usize,
         caller_group: Option<usize>,
+        plugins: RoutePlugins,
     ) -> io::Result<Self> {
         let host = route
             .host
@@ -208,6 +241,7 @@ impl Route {
             methods,
             headers,
             caller_group,
+            plugins,
         })
     }
 

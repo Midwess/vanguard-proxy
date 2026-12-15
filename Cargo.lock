@@ -3504,11 +3504,13 @@ dependencies = [
  "log",
  "midwess-hero",
  "sec",
+ "serde_json",
  "tokio",
  "tokio-util",
  "vanguard-admin",
  "vanguard-config",
  "vanguard-connection",
+ "vanguard-plugins",
  "vanguard-postgres",
 ]
 

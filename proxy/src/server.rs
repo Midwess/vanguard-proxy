@@ -3,6 +3,7 @@
 mod handlers;
 mod http;
 mod orchestrator;
+mod plugins;
 mod routing;
 #[cfg(test)]
 mod tests;

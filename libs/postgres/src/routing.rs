@@ -2,11 +2,12 @@
 
 use crate::{
     connect,
-    models::{caller_group_networks, routes, services},
+    models::{caller_group_networks, plugins, routes, services},
     revision,
 };
 use sea_orm::{
-    AccessMode, DatabaseConnection, DbErr, EntityTrait, IsolationLevel, TransactionTrait, sqlx,
+    AccessMode, ColumnTrait, DatabaseConnection, DbErr, EntityTrait, IsolationLevel, QueryFilter,
+    TransactionTrait, sqlx,
 };
 use vanguard_config::DatabaseConfig;
 
@@ -16,6 +17,8 @@ pub struct SnapshotRows {
     pub revision: i64,
     pub services: Vec<services::Model>,
     pub routes: Vec<routes::Model>,
+    /// Enabled plugins only.
+    pub plugins: Vec<plugins::Model>,
     pub networks: Vec<caller_group_networks::Model>,
 }
 
@@ -42,6 +45,10 @@ impl Reader {
             revision,
             services: services::Entity::find().all(&tx).await?,
             routes: routes::Entity::find().all(&tx).await?,
+            plugins: plugins::Entity::find()
+                .filter(plugins::Column::Enabled.eq(true))
+                .all(&tx)
+                .await?,
             networks: caller_group_networks::Entity::find().all(&tx).await?,
         };
         tx.commit().await?;

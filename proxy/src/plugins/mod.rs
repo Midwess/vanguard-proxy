@@ -1,0 +1,59 @@
+//! Built-in plugins: compiled configuration per route and the phase handlers that read it.
+//!
+//! Stored configuration is validated by `vanguard-plugins` and compiled once per routing
+//! snapshot. Handlers only read the compiled form, so no request parses JSON.
+
+pub(crate) mod correlation_id;
+pub(crate) mod request_size;
+
+use serde_json::Value;
+use std::{io, sync::Arc};
+use vanguard_plugins::PluginConfig;
+
+/// The plugins that apply to one route: its own, or its service's when the route has none.
+///
+/// A service-level plugin is compiled once and shared by every route of the service.
+#[derive(Clone, Default)]
+pub struct RoutePlugins {
+    correlation_id: Option<Arc<correlation_id::Compiled>>,
+    request_size: Option<Arc<request_size::Compiled>>,
+}
+
+impl RoutePlugins {
+    pub fn correlation_id(&self) -> Option<&correlation_id::Compiled> {
+        self.correlation_id.as_deref()
+    }
+
+    pub fn request_size(&self) -> Option<&request_size::Compiled> {
+        self.request_size.as_deref()
+    }
+
+    /// Installs a plugin, replacing any plugin of the same name.
+    pub fn set(&mut self, plugin: CompiledPlugin) {
+        match plugin {
+            CompiledPlugin::CorrelationId(config) => self.correlation_id = Some(config),
+            CompiledPlugin::RequestSize(config) => self.request_size = Some(config),
+        }
+    }
+}
+
+/// One plugin's runtime configuration, ready to install on routes.
+#[derive(Clone)]
+pub enum CompiledPlugin {
+    CorrelationId(Arc<correlation_id::Compiled>),
+    RequestSize(Arc<request_size::Compiled>),
+}
+
+/// Validates a stored plugin row and builds its runtime form.
+pub fn compile(name: &str, config: &Value) -> io::Result<CompiledPlugin> {
+    let config = vanguard_plugins::validate(name, config)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error.to_string()))?;
+    Ok(match config {
+        PluginConfig::CorrelationId(config) => {
+            CompiledPlugin::CorrelationId(Arc::new(correlation_id::Compiled::new(config)?))
+        }
+        PluginConfig::RequestSizeLimiting(config) => {
+            CompiledPlugin::RequestSize(Arc::new(request_size::Compiled::new(&config)))
+        }
+    })
+}

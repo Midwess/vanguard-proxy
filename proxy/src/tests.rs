@@ -83,6 +83,7 @@ async fn serves_admin_on_supervisor_and_hyper_on_proxy_worker() -> Result<(), Bo
             headers: "{}".parse()?,
             caller_group_id: None,
         }],
+        plugins: Vec::new(),
         networks: Vec::new(),
     })?;
     let (stop, stopped) = tokio::sync::oneshot::channel();
