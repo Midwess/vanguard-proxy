@@ -239,7 +239,7 @@ async fn serves_admin_on_supervisor_and_hyper_on_proxy_worker() -> Result<(), Bo
         tokio::try_join!(
             async {
                 gateway
-                    .serve(snapshot, None, async {
+                    .serve(snapshot, Default::default(), None, async {
                         let _ = stopped.await;
                         Ok(())
                     })

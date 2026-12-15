@@ -4,6 +4,7 @@ use crate::{
     http,
     pipeline::RequestPipeline,
     routing::{Router, Snapshot},
+    upstream::dns::AddressBook,
 };
 use futures_util::{StreamExt, stream::FuturesUnordered};
 use std::{io, net::TcpListener as StdListener, rc::Rc, sync::Arc, thread};
@@ -13,6 +14,13 @@ use tokio::{
     task::LocalSet,
 };
 use tokio_util::sync::CancellationToken;
+
+/// Configuration each worker follows: routing snapshots and resolved replica addresses.
+#[derive(Clone)]
+pub struct Updates {
+    pub snapshots: watch::Receiver<Arc<Snapshot>>,
+    pub addresses: watch::Receiver<Arc<AddressBook>>,
+}
 
 #[derive(Default)]
 pub struct Workers {
@@ -24,7 +32,7 @@ impl Workers {
         &mut self,
         socket: StdListener,
         count: usize,
-        updates: watch::Receiver<Arc<Snapshot>>,
+        updates: Updates,
         stop: &CancellationToken,
     ) -> io::Result<()> {
         let budget = http::MAX_CONNECTIONS;
@@ -72,7 +80,7 @@ impl Workers {
 
 fn run(
     socket: StdListener,
-    mut updates: watch::Receiver<Arc<Snapshot>>,
+    mut updates: Updates,
     stop: CancellationToken,
     limit: usize,
 ) -> io::Result<()> {
@@ -81,7 +89,8 @@ fn run(
         .build()?;
     LocalSet::new().block_on(&runtime, async {
         let socket = TcpListener::from_std(socket)?;
-        let router = Router::new(Arc::clone(&updates.borrow_and_update()));
+        let router = Router::new(Arc::clone(&updates.snapshots.borrow_and_update()));
+        router.replace_addresses(Arc::clone(&updates.addresses.borrow_and_update()));
         let pipeline = Rc::new(RequestPipeline::new(router.clone()).map_err(io::Error::other)?);
         log::debug!(event = "proxy.worker_started", worker = thread::current().name().unwrap_or("proxy"), connection_limit = limit; "proxy worker started");
         let serve = http::serve(socket, stop.clone(), pipeline, limit);

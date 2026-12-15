@@ -1,6 +1,7 @@
 //! Upstream selection and forwarding. Forwarding arrives with the upstream sub-project.
 
 pub(crate) mod balance;
+pub(crate) mod dns;
 pub(crate) mod headers;
 
 use std::cell::RefCell;

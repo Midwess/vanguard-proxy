@@ -21,6 +21,7 @@ use std::{
 };
 use tokio::{net::TcpListener, signal, sync::watch, task::LocalSet};
 use tokio_util::sync::CancellationToken;
+use upstream::dns::{self, AddressBook, SystemResolver};
 use vanguard_config::{DatabaseConfig, ProxyConfig};
 
 fn main() -> io::Result<()> {
@@ -33,9 +34,12 @@ fn main() -> io::Result<()> {
         .build()?
         .block_on(async {
             let (snapshot, reload) = Reload::start(&database).await?;
+            // Resolve replica host names before serving so the first requests can use them.
+            let addresses =
+                AddressBook::refresh(&AddressBook::default(), &snapshot, &SystemResolver).await;
             Gateway::bind(&config)
                 .await?
-                .serve(snapshot, Some(reload), shutdown_signal())
+                .serve(snapshot, addresses, Some(reload), shutdown_signal())
                 .await
         })
 }
@@ -71,6 +75,7 @@ impl Gateway {
     async fn serve(
         self,
         snapshot: Snapshot,
+        addresses: AddressBook,
         reload: Option<Reload>,
         shutdown: impl Future<Output = io::Result<()>>,
     ) -> io::Result<()> {
@@ -87,14 +92,24 @@ impl Gateway {
                 let stop = CancellationToken::new();
                 let _stop_on_exit = stop.clone().drop_guard();
                 let (snapshots, updates) = watch::channel(Arc::new(snapshot));
+                let (address_book, address_updates) = watch::channel(Arc::new(addresses));
+                let resolving = snapshots.subscribe();
                 let mut workers = worker::Workers::default();
-                if let Err(error) = workers.start(self.proxy, self.workers, updates, &stop) {
+                if let Err(error) = workers.start(
+                    self.proxy,
+                    self.workers,
+                    worker::Updates {
+                        snapshots: updates,
+                        addresses: address_updates,
+                    },
+                    &stop,
+                ) {
                     stop.cancel();
                     let _ = workers.wait(&stop).await;
                     return Err(error);
                 }
                 let mut listeners = pin!(async {
-                    let (workers, admin, ()) = tokio::join!(
+                    let (workers, admin, (), ()) = tokio::join!(
                         workers.wait(&stop),
                         async {
                             let result = match self.admin {
@@ -113,6 +128,7 @@ impl Gateway {
                                 stop.cancelled().await;
                             }
                         },
+                        dns::run(resolving, address_book, stop.clone()),
                     );
                     workers.and(admin)
                 });

@@ -156,6 +156,21 @@ impl Snapshot {
         })
     }
 
+    /// Host names that replicas are dialed by; may repeat.
+    pub fn dial_names(&self) -> impl Iterator<Item = &str> {
+        self.replicas
+            .iter()
+            .filter_map(|replica| match &replica.destination.dial {
+                super::replicas::Dial::Name { host, .. } => Some(&**host),
+                super::replicas::Dial::Address(_) => None,
+            })
+    }
+
+    #[cfg(test)]
+    pub fn replicas(&self) -> &[Replica] {
+        &self.replicas
+    }
+
     /// Every `(route ID, tier priority, replica ID)` the snapshot can balance across.
     pub fn tier_members(&self) -> impl Iterator<Item = (&str, i32, &str)> {
         self.routes.iter().flat_map(move |route| {
