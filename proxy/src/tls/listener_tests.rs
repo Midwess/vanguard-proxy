@@ -237,3 +237,159 @@ async fn reloads_valid_certificates_and_keeps_serving_after_a_failed_reload() ->
     .await??;
     Ok(())
 }
+
+#[tokio::test]
+async fn the_listener_selects_certificates_by_sni() -> TestResult {
+    let dir = TempDir::new()?;
+    let ca = TestCa::new();
+    // The default also names 127.0.0.1, so a client dialing the IP (no SNI) can verify it.
+    let (default, default_der) = ca.issue(dir.path(), "default", &["default.test", "127.0.0.1"]);
+    let (wildcard, wildcard_der) = ca.issue(dir.path(), "wildcard", &["*.example.com"]);
+    let (exact, exact_der) = ca.issue(dir.path(), "exact", &["api.example.com"]);
+    let config = ProxyConfig {
+        proxy_addr: ([127, 0, 0, 1], 0).into(),
+        admin_addr: None,
+        tls: TlsSettings {
+            listener: Some(TlsListenerConfig {
+                addr: ([127, 0, 0, 1], 0).into(),
+                default_certificate: default,
+                certificates: vec![wildcard, exact],
+            }),
+            upstream_ca_bundle: None,
+        },
+        ..ProxyConfig::default()
+    };
+    let gateway = Gateway::bind(&config).await?;
+    let https = gateway.https_addr()?.expect("HTTPS is enabled");
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    timeout(Duration::from_secs(10), async {
+        tokio::try_join!(
+            async {
+                gateway
+                    .serve(snapshot(), Default::default(), None, async {
+                        let _ = stopped.await;
+                        Ok(())
+                    })
+                    .await?;
+                Ok::<_, Box<dyn Error>>(())
+            },
+            async {
+                assert_eq!(served(&ca, https, "api.example.com").await, exact_der);
+                assert_eq!(served(&ca, https, "orders.example.com").await, wildcard_der);
+                // No SNI when dialing an IP address.
+                assert_eq!(served(&ca, https, "127.0.0.1").await, default_der);
+                // An unknown name gets the default, which the client may then reject.
+                let unverified = super::testing::unverified_client();
+                for name in ["unknown.test", "a.b.example.com"] {
+                    let stream = connect(&unverified, https, name).await?;
+                    let leaf = stream.get_ref().1.peer_certificates().unwrap()[0].to_vec();
+                    assert_eq!(leaf, default_der, "{name}");
+                }
+                let _ = stop.send(());
+                Ok(())
+            },
+        )
+    })
+    .await??;
+    Ok(())
+}
+
+#[tokio::test]
+async fn grpc_status_trailers_cross_the_tls_listener_unchanged() -> TestResult {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            use crate::upstream::testing::{Speaks, TestUpstream};
+            use vanguard_postgres::models::{replica_group_memberships, replica_groups, replicas};
+            let upstream = TestUpstream::start(Speaks::H2c, Duration::ZERO).await;
+            let dir = TempDir::new()?;
+            let ca = TestCa::new();
+            let (default, _) = ca.issue(dir.path(), "default", &["gateway.test"]);
+            let config = ProxyConfig {
+                proxy_addr: ([127, 0, 0, 1], 0).into(),
+                admin_addr: None,
+                tls: TlsSettings {
+                    listener: Some(TlsListenerConfig {
+                        addr: ([127, 0, 0, 1], 0).into(),
+                        default_certificate: default,
+                        certificates: Vec::new(),
+                    }),
+                    upstream_ca_bundle: None,
+                },
+                ..ProxyConfig::default()
+            };
+            let snapshot = Snapshot::compile(SnapshotRows {
+                revision: 1,
+                services: vec![crate::fixtures::service()],
+                routes: vec![routes::Model {
+                    id: "grpc".into(),
+                    name: "grpc".into(),
+                    path_prefix: Some("/pkg.Service/".into()),
+                    ..crate::fixtures::route()
+                }],
+                replica_groups: vec![replica_groups::Model {
+                    id: "g".into(),
+                    service_id: "service".into(),
+                    route_id: "grpc".into(),
+                    name: "g".into(),
+                    priority: 0,
+                }],
+                replicas: vec![replicas::Model {
+                    service_id: "service".into(),
+                    id: "replica".into(),
+                    ip: None,
+                    url: format!("grpc://{}/", upstream.addr),
+                    weight: 1,
+                }],
+                memberships: vec![replica_group_memberships::Model {
+                    service_id: "service".into(),
+                    replica_id: "replica".into(),
+                    replica_group_id: "g".into(),
+                }],
+                ..Default::default()
+            })?;
+            let gateway = Gateway::bind(&config).await?;
+            let https = gateway.https_addr()?.expect("HTTPS is enabled");
+            let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+            timeout(Duration::from_secs(10), async {
+                tokio::try_join!(
+                    async {
+                        gateway
+                            .serve(snapshot, Default::default(), None, async {
+                                let _ = stopped.await;
+                                Ok(())
+                            })
+                            .await?;
+                        Ok::<_, Box<dyn Error>>(())
+                    },
+                    async {
+                        let stream = connect(&ca.client(&[b"h2"]), https, "gateway.test").await?;
+                        let (mut client, connection) =
+                            conn::http2::handshake(TokioExecutor::new(), TokioIo::new(stream))
+                                .await?;
+                        tokio::spawn(connection);
+                        let response = client
+                            .send_request(
+                                Request::builder()
+                                    .method("POST")
+                                    .uri("https://gateway.test/pkg.Service/Call")
+                                    .header("content-type", "application/grpc")
+                                    .header("te", "trailers")
+                                    .header("x-want-grpc-status", "7")
+                                    .body(Empty::<Bytes>::new())?,
+                            )
+                            .await?;
+                        assert_eq!(response.status(), StatusCode::OK);
+                        let collected = response.into_body().collect().await?;
+                        let trailers = collected.trailers().expect("trailers");
+                        assert_eq!(trailers["grpc-status"], "7");
+                        assert_eq!(trailers["grpc-message"], "done");
+                        let _ = stop.send(());
+                        Ok(())
+                    },
+                )
+            })
+            .await??;
+            Ok(())
+        })
+        .await
+}
