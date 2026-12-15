@@ -23,6 +23,10 @@ pub(crate) struct Setup {
     pub with_replica: bool,
     /// Connect, write, and read timeouts in milliseconds.
     pub timeouts: (i32, i32, i32),
+    /// The replica's stored dial IP; the URL host stays the TLS verification name.
+    pub ip: Option<ipnetwork::IpNetwork>,
+    /// Trust for TLS replicas; the public roots only when `None`.
+    pub upstream_tls: Option<std::sync::Arc<super::tls::UpstreamTls>>,
 }
 
 impl Setup {
@@ -34,6 +38,8 @@ impl Setup {
             plugins: Vec::new(),
             with_replica: true,
             timeouts: (60_000, 60_000, 60_000),
+            ip: None,
+            upstream_tls: None,
         }
     }
 
@@ -67,7 +73,7 @@ impl Setup {
             rows.replicas.push(replicas::Model {
                 service_id: "service".into(),
                 id: "replica".into(),
-                ip: None,
+                ip: self.ip,
                 url: self.url,
                 weight: 1,
             });
@@ -78,6 +84,9 @@ impl Setup {
             });
         }
         let router = Router::new(Arc::new(Snapshot::compile(rows).unwrap()));
+        if let Some(upstream_tls) = self.upstream_tls {
+            router.replace_upstream_tls(upstream_tls);
+        }
         Rc::new(RequestPipeline::new(router).unwrap())
     }
 }

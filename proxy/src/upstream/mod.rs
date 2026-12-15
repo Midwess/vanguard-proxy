@@ -1,4 +1,5 @@
-//! Upstream selection and forwarding. Forwarding arrives with the upstream sub-project.
+//! Upstream selection and forwarding: balancing, health, connection pooling, and TLS to
+//! replicas.
 
 pub(crate) mod balance;
 pub(crate) mod dns;
@@ -11,6 +12,9 @@ pub(crate) mod pool;
 #[cfg(test)]
 pub(crate) mod testing;
 pub(crate) mod timeouts;
+pub(crate) mod tls;
+#[cfg(test)]
+mod tls_tests;
 
 use std::{
     cell::RefCell,
@@ -28,6 +32,9 @@ pub fn install_worker_state(world: &mut sec::World) {
     world.insert_resource(RefCell::new(dns::AddressCursors::default()));
     world.insert_resource(RefCell::new(pool::Pool::default()));
     world.insert_resource(RefCell::new(health::Health::default()));
+    world.insert_resource(RefCell::new(std::sync::Arc::new(
+        tls::UpstreamTls::default(),
+    )));
 }
 
 /// Trims idle upstream connections and probes unhealthy addresses until the worker stops.

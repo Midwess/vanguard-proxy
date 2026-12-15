@@ -23,6 +23,7 @@ use crate::{
         headers::remove_hop_by_hop,
         health::Health,
         pool::Pool,
+        tls::UpstreamTls,
     },
 };
 use exchange::{
@@ -33,7 +34,7 @@ use futures_util::FutureExt;
 use http_body_util::Full;
 use hyper::{Method, Request, Response, StatusCode};
 use sec::{Components, Orchestrator};
-use std::{cell::RefCell, mem, rc::Rc, time::Instant};
+use std::{cell::RefCell, mem, rc::Rc, sync::Arc, time::Instant};
 
 /// The built-in schedule. Handler order within a phase follows Kong plugin priorities.
 /// Tests substitute their own `Balance` handler to observe the upstream request.
@@ -223,6 +224,11 @@ impl RequestPipeline {
         let health = world
             .resource::<RefCell<Health>>()
             .map_err(|_| ForwardError::InvalidTarget)?;
+        let upstream_tls = world
+            .resource::<RefCell<Arc<UpstreamTls>>>()
+            .map_err(|_| ForwardError::InvalidTarget)?
+            .borrow()
+            .clone();
         let retries = u16::try_from(route.matched().service.retries).unwrap_or(0);
         let mut attempt = 0;
         let connection = loop {
@@ -230,11 +236,18 @@ impl RequestPipeline {
             if let Ok(mut timings) = exchange.write::<RequestTimings>() {
                 timings.attempt_started(Instant::now());
             }
-            let failure =
-                match forward::connect(&pool, &route, route.replica(replica), address).await {
-                    Ok(connection) => break connection,
-                    Err(failure) => failure,
-                };
+            let failure = match forward::connect(
+                &pool,
+                &upstream_tls,
+                &route,
+                route.replica(replica),
+                address,
+            )
+            .await
+            {
+                Ok(connection) => break connection,
+                Err(failure) => failure,
+            };
             // Running out of local ports says nothing about the upstream's health.
             if !matches!(&failure, ForwardError::Connect(error) if error.kind() == std::io::ErrorKind::AddrNotAvailable)
             {
@@ -366,10 +379,9 @@ fn local(reply: LocalReply) -> (ResponseHead, ResponseBody) {
 fn answer_for(error: &ForwardError) -> Answer {
     match error {
         ForwardError::Timeout => Answer::Timeout,
-        ForwardError::Connect(_)
-        | ForwardError::Upstream(_)
-        | ForwardError::Unsupported(_)
-        | ForwardError::InvalidTarget => Answer::UpstreamFailed,
+        ForwardError::Connect(_) | ForwardError::Upstream(_) | ForwardError::InvalidTarget => {
+            Answer::UpstreamFailed
+        }
     }
 }
 
@@ -380,7 +392,7 @@ fn forward_error(error: ForwardError, route_id: &str) -> LocalReply {
             StatusCode::GATEWAY_TIMEOUT,
             "The upstream server is timing out",
         ),
-        ForwardError::Connect(_) | ForwardError::Upstream(_) | ForwardError::Unsupported(_) => (
+        ForwardError::Connect(_) | ForwardError::Upstream(_) => (
             StatusCode::BAD_GATEWAY,
             "An invalid response was received from the upstream server",
         ),

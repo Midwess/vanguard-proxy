@@ -36,6 +36,23 @@ impl TestUpstream {
     /// Serves on the current `LocalSet` until the test's runtime ends. `delay` holds each
     /// response head back to keep requests in flight.
     pub async fn start(speaks: Speaks, delay: Duration) -> Self {
+        Self::serve(speaks, delay, None).await
+    }
+
+    /// Like [`TestUpstream::start`], behind TLS with `config`.
+    pub async fn start_tls(
+        speaks: Speaks,
+        delay: Duration,
+        config: std::sync::Arc<rustls::ServerConfig>,
+    ) -> Self {
+        Self::serve(speaks, delay, Some(tokio_rustls::TlsAcceptor::from(config))).await
+    }
+
+    async fn serve(
+        speaks: Speaks,
+        delay: Duration,
+        tls: Option<tokio_rustls::TlsAcceptor>,
+    ) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let observed = Rc::new(Observed::default());
@@ -48,7 +65,18 @@ impl TestUpstream {
                 counts.accepted.set(counts.accepted.get() + 1);
                 counts.open.set(counts.open.get() + 1);
                 let counts = Rc::clone(&counts);
+                let tls = tls.clone();
                 tokio::task::spawn_local(async move {
+                    let stream: Box<dyn Stream> = match tls {
+                        Some(acceptor) => match acceptor.accept(stream).await {
+                            Ok(stream) => Box::new(stream),
+                            Err(_) => {
+                                counts.open.set(counts.open.get() - 1);
+                                return;
+                            }
+                        },
+                        None => Box::new(stream),
+                    };
                     let requests = Rc::clone(&counts);
                     let service = service_fn(move |request: Request<hyper::body::Incoming>| {
                         let requests = Rc::clone(&requests);
@@ -76,6 +104,10 @@ impl TestUpstream {
         Self { addr, observed }
     }
 }
+
+/// A plain or TLS connection to the test upstream.
+trait Stream: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin {}
+impl<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin> Stream for T {}
 
 pub type DescribedBody = StreamBody<
     std::pin::Pin<Box<dyn futures_util::Stream<Item = Result<Frame<Bytes>, Infallible>>>>,

@@ -4,7 +4,7 @@ use crate::{
     http,
     pipeline::RequestPipeline,
     routing::{Router, Snapshot},
-    upstream::dns::AddressBook,
+    upstream::{dns::AddressBook, tls::UpstreamTls},
 };
 use futures_util::{StreamExt, stream::FuturesUnordered};
 use std::{io, net::TcpListener as StdListener, rc::Rc, sync::Arc, thread};
@@ -47,6 +47,7 @@ impl Workers {
         &mut self,
         socket: StdListener,
         https: Option<HttpsListener>,
+        upstream_tls: Arc<UpstreamTls>,
         count: usize,
         updates: Updates,
         stop: &CancellationToken,
@@ -61,6 +62,7 @@ impl Workers {
         for index in 0..count {
             let socket = socket.try_clone()?;
             let https = https.as_ref().map(HttpsListener::try_clone).transpose()?;
+            let upstream_tls = Arc::clone(&upstream_tls);
             let updates = updates.clone();
             let stop = stop.clone();
             let limit = budget / count + usize::from(index < budget % count);
@@ -68,7 +70,7 @@ impl Workers {
             thread::Builder::new()
                 .name(format!("vanguard-proxy-{index}"))
                 .spawn(move || {
-                    let result = run(socket, https, updates, stop, limit);
+                    let result = run(socket, https, upstream_tls, updates, stop, limit);
                     let _ = done.send(result);
                 })?;
             self.exits.push(result);
@@ -98,6 +100,7 @@ impl Workers {
 fn run(
     socket: StdListener,
     https: Option<HttpsListener>,
+    upstream_tls: Arc<UpstreamTls>,
     mut updates: Updates,
     stop: CancellationToken,
     limit: usize,
@@ -113,6 +116,7 @@ fn run(
         };
         let router = Router::new(Arc::clone(&updates.snapshots.borrow_and_update()));
         router.replace_addresses(Arc::clone(&updates.addresses.borrow_and_update()));
+        router.replace_upstream_tls(upstream_tls);
         let pipeline = Rc::new(RequestPipeline::new(router.clone()).map_err(io::Error::other)?);
         log::debug!(event = "proxy.worker_started", worker = thread::current().name().unwrap_or("proxy"), connection_limit = limit; "proxy worker started");
         let cleartext = http::serve(

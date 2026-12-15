@@ -7,6 +7,7 @@ use super::{
     headers::remove_hop_by_hop,
     pool::{self, Origin, Pool, Protocol, Sender},
     timeouts::{ReadTimeout, timed_out},
+    tls::UpstreamTls,
 };
 use crate::{
     body::RequestBody,
@@ -35,8 +36,6 @@ pub enum ForwardError {
     Timeout,
     /// The connection failed after the request started.
     Upstream(hyper::Error),
-    /// The replica needs a transport this build does not have yet (TLS).
-    Unsupported(Scheme),
     /// The forwarded URI could not be built.
     InvalidTarget,
 }
@@ -50,12 +49,6 @@ impl std::fmt::Display for ForwardError {
             }
             ForwardError::Upstream(error) => {
                 write!(formatter, "upstream connection failed: {error}")
-            }
-            ForwardError::Unsupported(scheme) => {
-                write!(
-                    formatter,
-                    "{scheme:?} replicas need TLS, which is not available yet"
-                )
             }
             ForwardError::InvalidTarget => {
                 formatter.write_str("could not build the upstream request")
@@ -74,22 +67,31 @@ pub struct Connection {
 /// bytes, so the caller may try another address.
 pub async fn connect(
     pool: &RefCell<Pool>,
+    upstream_tls: &UpstreamTls,
     route: &SelectedRoute,
     replica: &Replica,
     address: SocketAddr,
 ) -> Result<Connection, ForwardError> {
     let protocol = match replica.destination.scheme {
-        Scheme::Http => Protocol::Http1,
-        Scheme::Grpc => Protocol::H2c,
-        scheme @ (Scheme::Https | Scheme::Grpcs) => return Err(ForwardError::Unsupported(scheme)),
+        Scheme::Http | Scheme::Https => Protocol::Http1,
+        Scheme::Grpc | Scheme::Grpcs => Protocol::H2,
     };
     let service = route.matched().service;
-    let origin = Origin { address, protocol };
-    let checked_out = pool.borrow_mut().checkout(origin, Instant::now());
+    let tls_name = replica.destination.tls_name.as_deref();
+    let (origin, checked_out) = {
+        let mut pool = pool.borrow_mut();
+        let origin = Origin {
+            address,
+            protocol,
+            tls: tls_name.map(|name| pool.tls_name(name)),
+        };
+        (origin, pool.checkout(origin, Instant::now()))
+    };
     let mut sender = match checked_out {
         Some(sender) => sender,
         None => pool::connect(
             origin,
+            tls_name.map(|name| (name, upstream_tls)),
             millis(service.connect_timeout_ms),
             millis(service.write_timeout_ms),
         )
@@ -150,6 +152,8 @@ impl ForwardError {
                 io::ErrorKind::ConnectionRefused => "connect_refused",
                 io::ErrorKind::AddrNotAvailable => "local_ports_exhausted",
                 io::ErrorKind::HostUnreachable | io::ErrorKind::NetworkUnreachable => "unreachable",
+                // rustls reports handshake and certificate failures as invalid data.
+                io::ErrorKind::InvalidData => "tls_failed",
                 _ => "connect_failed",
             },
             ForwardError::Timeout => "timeout",
@@ -158,7 +162,6 @@ impl ForwardError {
                 "upstream_closed"
             }
             ForwardError::Upstream(_) => "upstream_failed",
-            ForwardError::Unsupported(_) => "unsupported_scheme",
             ForwardError::InvalidTarget => "invalid_target",
         }
     }
@@ -233,7 +236,7 @@ fn upstream_request(
                 .map_err(|_| ForwardError::InvalidTarget)?;
             parts.headers.insert(HOST, host);
         }
-        Protocol::H2c => {
+        Protocol::H2 => {
             parts.uri = Uri::builder()
                 .scheme("http")
                 .authority(authority)

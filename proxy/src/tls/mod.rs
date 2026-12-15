@@ -31,6 +31,6 @@ pub fn provider() -> Arc<CryptoProvider> {
 #[cfg(test)]
 mod listener_tests;
 #[cfg(test)]
-mod testing;
+pub(crate) mod testing;
 #[cfg(test)]
 mod tests;

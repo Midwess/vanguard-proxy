@@ -30,6 +30,7 @@ vanguard-config = { path = "../libs/config" }
 vanguard-connection = { path = "../libs/connection", features = ["listener"] }
 vanguard-plugins = { path = "../libs/plugins" }
 vanguard-postgres = { path = "../libs/postgres" }
+webpki-roots = "1"
 webpki = { package = "rustls-webpki", version = "0.103", default-features = false, features = ["ring", "std"] }
 
 [dev-dependencies]

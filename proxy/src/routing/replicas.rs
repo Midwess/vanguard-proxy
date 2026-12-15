@@ -81,6 +81,9 @@ pub struct Destination {
     /// The URL path without a trailing slash, prefixed to forwarded paths.
     pub base_path: Box<str>,
     pub dial: Dial,
+    /// For `https` and `grpcs`: the URL host, which the replica's certificate must match
+    /// even when Vanguard dials a stored IP. A DNS name or an IP address.
+    pub tls_name: Option<Box<str>>,
 }
 
 impl Destination {
@@ -101,11 +104,15 @@ impl Destination {
         }
         let port = authority.port_u16().unwrap_or(scheme.default_port());
         let host = authority.host();
-        let literal = host
-            .trim_start_matches('[')
-            .trim_end_matches(']')
-            .parse::<IpAddr>()
-            .ok();
+        let bare_host = host.trim_start_matches('[').trim_end_matches(']');
+        let literal = bare_host.parse::<IpAddr>().ok();
+        let tls_name = if scheme.is_tls() {
+            rustls::pki_types::ServerName::try_from(bare_host)
+                .map_err(|_| invalid("replica URL host is not a valid TLS server name"))?;
+            Some(bare_host.into())
+        } else {
+            None
+        };
         let dial = match ip.map(|ip| ip.ip()).or(literal) {
             Some(ip) => Dial::Address(SocketAddr::new(ip, port)),
             None => Dial::Name {
@@ -118,6 +125,7 @@ impl Destination {
             base_path: uri.path().trim_end_matches('/').into(),
             authority,
             dial,
+            tls_name,
         })
     }
 }

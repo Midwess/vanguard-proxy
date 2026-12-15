@@ -42,6 +42,11 @@ impl TestCa {
         (files, leaf.der().to_vec())
     }
 
+    /// The CA certificate as PEM, for a CA bundle file.
+    pub fn pem(&self) -> String {
+        self.certificate.pem()
+    }
+
     /// A client that trusts only this CA and offers `alpn`.
     pub fn client(&self, alpn: &[&[u8]]) -> TlsConnector {
         let mut roots = RootCertStore::empty();

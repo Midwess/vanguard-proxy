@@ -46,6 +46,14 @@ impl Router {
             .expect("router always registers an address book")
     }
 
+    /// Uses `upstream_tls` (the configured CA bundle) for new TLS connections to replicas.
+    pub fn replace_upstream_tls(&self, upstream_tls: Arc<crate::upstream::tls::UpstreamTls>) {
+        self.0
+            .resource::<RefCell<Arc<crate::upstream::tls::UpstreamTls>>>()
+            .expect("router always registers upstream TLS")
+            .replace(upstream_tls);
+    }
+
     pub fn replace_addresses(&self, addresses: Arc<AddressBook>) {
         self.addresses().replace(addresses);
     }

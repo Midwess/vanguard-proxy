@@ -4,7 +4,7 @@
 //! when there is none, send, and hand the sender back (`checkin`). No `RefCell` borrow of
 //! the pool is held across an `await`.
 
-use super::timeouts::WriteTimeout;
+use super::{timeouts::WriteTimeout, tls::UpstreamTls};
 use crate::body::RequestBody;
 use hyper::{
     Request, Response,
@@ -12,28 +12,40 @@ use hyper::{
     client::conn::{http1, http2},
 };
 use hyper_util::rt::TokioIo;
+use rustls::pki_types::ServerName;
 use std::{
     collections::HashMap,
     io,
     net::SocketAddr,
     time::{Duration, Instant},
 };
-use tokio::{net::TcpStream, time::timeout};
+use tokio::{
+    io::{AsyncRead, AsyncWrite},
+    net::TcpStream,
+    time::{self, timeout_at},
+};
 
 /// How Vanguard talks to one upstream address.
 #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
 pub enum Protocol {
     Http1,
-    /// Cleartext HTTP/2 with prior knowledge (gRPC).
-    H2c,
+    /// HTTP/2: prior knowledge on cleartext (gRPC), or ALPN `h2` over TLS (gRPC over TLS).
+    H2,
 }
 
-/// Connections are shared only between requests with the same origin.
+/// Connections are shared only between requests with the same origin: the same address,
+/// protocol, and TLS verification name.
 #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
 pub struct Origin {
     pub address: SocketAddr,
     pub protocol: Protocol,
+    /// Set for TLS: the name the replica's certificate was verified against.
+    pub tls: Option<NameId>,
 }
+
+/// A TLS verification name interned by the pool that owns it.
+#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
+pub struct NameId(u32);
 
 /// A connection's request side.
 pub enum Sender {
@@ -104,6 +116,8 @@ pub struct Pool {
     limits: PoolLimits,
     http1: HashMap<Origin, Vec<Idle>>,
     http2: HashMap<Origin, Multiplexed>,
+    /// Every TLS verification name seen on this worker; replica host names, so few.
+    names: HashMap<Box<str>, NameId>,
 }
 
 impl Pool {
@@ -115,10 +129,20 @@ impl Pool {
         }
     }
 
+    /// The id for a TLS verification name, the same for equal names.
+    pub fn tls_name(&mut self, name: &str) -> NameId {
+        if let Some(id) = self.names.get(name) {
+            return *id;
+        }
+        let id = NameId(u32::try_from(self.names.len()).expect("fewer than 2^32 host names"));
+        self.names.insert(name.into(), id);
+        id
+    }
+
     /// A sender that can take a request now, if the pool has one for `origin`.
     pub fn checkout(&mut self, origin: Origin, now: Instant) -> Option<Sender> {
         match origin.protocol {
-            Protocol::H2c => {
+            Protocol::H2 => {
                 let entry = self.http2.get_mut(&origin)?;
                 if entry.sender.is_closed() {
                     self.http2.remove(&origin);
@@ -197,19 +221,41 @@ impl Pool {
     }
 }
 
-/// Opens a new connection and spawns its driver on the current `LocalSet`. Writes that
-/// stay blocked for `write_timeout` fail the connection.
+/// Opens a new connection and spawns its driver on the current `LocalSet`. With `tls`,
+/// the TLS handshake verifies the certificate against that name, whatever address was
+/// dialed. The connect timeout covers both handshakes; writes that stay blocked for
+/// `write_timeout` fail the connection.
 pub async fn connect(
     origin: Origin,
+    tls: Option<(&str, &UpstreamTls)>,
     connect_timeout: Duration,
     write_timeout: Duration,
 ) -> io::Result<Sender> {
-    let stream = timeout(connect_timeout, TcpStream::connect(origin.address))
+    let deadline = time::Instant::now() + connect_timeout;
+    let timed_out = |_| io::Error::new(io::ErrorKind::TimedOut, "upstream connect timed out");
+    let stream = timeout_at(deadline, TcpStream::connect(origin.address))
         .await
-        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "upstream connect timed out"))??;
+        .map_err(timed_out)??;
     stream.set_nodelay(true)?;
-    let io = TokioIo::new(WriteTimeout::new(stream, write_timeout));
-    match origin.protocol {
+    let Some((name, upstream_tls)) = tls else {
+        return handshake(origin.protocol, WriteTimeout::new(stream, write_timeout)).await;
+    };
+    let name = ServerName::try_from(name.to_owned())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid TLS server name"))?;
+    let connector = upstream_tls.connector(origin.protocol);
+    let stream = timeout_at(deadline, connector.connect(name, stream))
+        .await
+        .map_err(timed_out)??;
+    handshake(origin.protocol, WriteTimeout::new(stream, write_timeout)).await
+}
+
+/// The HTTP handshake on an established stream.
+async fn handshake<S>(protocol: Protocol, stream: S) -> io::Result<Sender>
+where
+    S: AsyncRead + AsyncWrite + Unpin + 'static,
+{
+    let io = TokioIo::new(stream);
+    match protocol {
         Protocol::Http1 => {
             let (sender, connection) = http1::handshake(io).await.map_err(io::Error::other)?;
             tokio::task::spawn_local(async move {
@@ -219,7 +265,7 @@ pub async fn connect(
             });
             Ok(Sender::Http1(sender))
         }
-        Protocol::H2c => {
+        Protocol::H2 => {
             let (sender, connection) = http2::handshake(LocalExecutor, io)
                 .await
                 .map_err(io::Error::other)?;
@@ -256,6 +302,7 @@ mod tests {
         Origin {
             address: upstream.addr,
             protocol,
+            tls: None,
         }
     }
 
@@ -264,11 +311,11 @@ mod tests {
         let checked_out = pool.borrow_mut().checkout(origin, Instant::now());
         let mut sender = match checked_out {
             Some(sender) => sender,
-            None => connect(origin, CONNECT, CONNECT).await.unwrap(),
+            None => connect(origin, None, CONNECT, CONNECT).await.unwrap(),
         };
         sender.ready().await.unwrap();
         let mut request = Request::builder().uri("/");
-        if origin.protocol == Protocol::H2c {
+        if origin.protocol == Protocol::H2 {
             request = request.uri(format!("http://{}/", origin.address));
         } else {
             request = request.header("host", "upstream");
@@ -343,7 +390,7 @@ mod tests {
             .run_until(async {
                 let upstream = TestUpstream::start(Speaks::H2c, Duration::from_millis(20)).await;
                 let pool = Rc::new(RefCell::new(Pool::default()));
-                let origin = origin(&upstream, Protocol::H2c);
+                let origin = origin(&upstream, Protocol::H2);
                 send(&pool, origin, false).await;
                 let sends: Vec<_> = (0..4)
                     .map(|_| {

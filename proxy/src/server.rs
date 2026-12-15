@@ -65,6 +65,8 @@ struct Gateway {
     proxy: StdListener,
     admin: Option<TcpListener>,
     https: Option<Https>,
+    /// Trust for `https` and `grpcs` replicas, shared by every worker.
+    upstream_tls: Arc<upstream::tls::UpstreamTls>,
     workers: usize,
 }
 
@@ -95,8 +97,12 @@ impl Gateway {
             }),
             _ => None,
         };
+        let upstream_tls = Arc::new(upstream::tls::UpstreamTls::new(
+            config.tls.upstream_ca_bundle.as_deref(),
+        )?);
         Ok(Self {
             https,
+            upstream_tls,
             proxy: bind("proxy", config.proxy_addr).await?.into_std()?,
             admin: match config.admin_addr {
                 Some(addr) => Some(bind("admin", addr).await?),
@@ -180,6 +186,7 @@ impl Gateway {
                 if let Err(error) = workers.start(
                     self.proxy,
                     https,
+                    self.upstream_tls,
                     self.workers,
                     worker::Updates {
                         snapshots: updates,
