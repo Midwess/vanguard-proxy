@@ -1,5 +1,6 @@
 //! Default rows for tests; literals override the fields they care about with struct update.
 
+use crate::pipeline::exchange::Client;
 use vanguard_postgres::models::{routes, services};
 
 pub fn service() -> services::Model {
@@ -28,4 +29,12 @@ pub fn route() -> routes::Model {
         preserve_host: false,
         listeners: Vec::new(),
     }
+}
+
+/// A cleartext-listener client at a documentation address.
+pub fn client() -> Client {
+    "192.0.2.10"
+        .parse::<std::net::IpAddr>()
+        .expect("a valid address")
+        .into()
 }

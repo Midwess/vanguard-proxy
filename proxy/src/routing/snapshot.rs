@@ -1,4 +1,4 @@
-use super::replicas::{Destination, Replica, ReplicaIndex, Tier};
+use super::replicas::{Destination, Listener, Replica, ReplicaIndex, Tier};
 use crate::plugins::{self, CompiledPlugin, RoutePlugins};
 use hyper::{
     Method,
@@ -41,6 +41,8 @@ struct Route {
     tiers: Box<[Tier]>,
     strip_path: bool,
     preserve_host: bool,
+    /// Bits of the listeners the route accepts.
+    listeners: u8,
 }
 
 pub struct Matched<'a> {
@@ -204,6 +206,7 @@ impl Snapshot {
         self: &Arc<Self>,
         request: &request::Parts,
         peer: IpAddr,
+        listener: Listener,
     ) -> Option<SelectedRoute> {
         let host = request.uri.authority().map(Authority::as_str).or_else(|| {
             request
@@ -217,10 +220,9 @@ impl Snapshot {
             .iter()
             .find(|(network, _)| network.contains(peer))
             .map(|(_, group)| *group);
-        let index = self
-            .routes
-            .iter()
-            .position(|route| route.matches(request, host, caller_group))?;
+        let index = self.routes.iter().position(|route| {
+            route.listeners & listener.bit() != 0 && route.matches(request, host, caller_group)
+        })?;
         Some(SelectedRoute {
             snapshot: Arc::clone(self),
             index,
@@ -270,6 +272,16 @@ impl Route {
         }) {
             return Err(invalid("invalid route path prefix"));
         }
+        // An empty list accepts every listener.
+        let listeners = if route.listeners.is_empty() {
+            u8::MAX
+        } else {
+            route.listeners.iter().try_fold(0, |bits, name| {
+                Listener::parse(name)
+                    .map(|listener| bits | listener.bit())
+                    .ok_or_else(|| invalid("invalid route listener"))
+            })?
+        };
         let methods = route
             .methods
             .iter()
@@ -315,6 +327,7 @@ impl Route {
             tiers,
             strip_path: route.strip_path,
             preserve_host: route.preserve_host,
+            listeners,
         })
     }
 

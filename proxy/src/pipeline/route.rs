@@ -12,7 +12,7 @@ pub async fn select(
     mut local: Mut<'_, LocalResponse>,
 ) -> sec::Result<Flow> {
     let snapshot = active.borrow();
-    match snapshot.select(&head.parts, head.peer) {
+    match snapshot.select(&head.parts, head.peer, head.listener) {
         Some(route) => {
             matched.set(route);
             Ok(Flow::Continue)

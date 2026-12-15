@@ -11,7 +11,7 @@ use tokio_util::sync::CancellationToken;
 
 pub use refresh::Reload;
 #[allow(unused_imports, reason = "used as forwarding lands")]
-pub use replicas::{Destination, Dial, Replica, ReplicaIndex, Scheme, Tier};
+pub use replicas::{Destination, Dial, Listener, Replica, ReplicaIndex, Scheme, Tier};
 pub use snapshot::{SelectedRoute, Snapshot};
 
 #[derive(Clone)]

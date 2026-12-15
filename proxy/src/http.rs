@@ -1,4 +1,7 @@
-use crate::pipeline::RequestPipeline;
+use crate::{
+    pipeline::{RequestPipeline, exchange::Client},
+    routing::Listener,
+};
 use hyper::{rt::Executor, service::service_fn};
 use hyper_util::{
     rt::{TokioIo, TokioTimer},
@@ -50,7 +53,13 @@ pub async fn serve(
             }
             let service = service_fn(|req| {
                 // Open the exchange now, not on first poll, so a dropped request is recorded.
-                let handling = pipeline.handle(req, peer.ip());
+                let handling = pipeline.handle(
+                    req,
+                    Client {
+                        peer: peer.ip(),
+                        listener: Listener::Proxy,
+                    },
+                );
                 async move { Ok::<_, Infallible>(handling.await) }
             });
             let mut connection = pin!(builder.serve_connection(TokioIo::new(stream), service));

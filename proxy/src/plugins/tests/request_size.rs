@@ -131,7 +131,7 @@ async fn rejections_use_kongs_messages_and_keep_response_plugins() {
         },
     ]);
     let bodies = async |request| {
-        let response = gateway.handle(request, "192.0.2.10".parse().unwrap()).await;
+        let response = gateway.handle(request, crate::fixtures::client()).await;
         let status = response.status();
         let echoed = response.headers().contains_key("kong-request-id");
         let body = http_body_util::BodyExt::collect(response.into_body())

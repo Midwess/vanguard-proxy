@@ -64,7 +64,11 @@ fn matches_priority_and_longest_cidr_without_leaking_a_group_rule() -> Result<()
         .body(())?
         .into_parts()
         .0;
-    let selected = |peer: IpAddr| snapshot.select(&query, peer).unwrap();
+    let selected = |peer: IpAddr| {
+        snapshot
+            .select(&query, peer, crate::routing::Listener::Proxy)
+            .unwrap()
+    };
     assert_eq!(selected("10.1.3.4".parse()?).matched().route, "office");
     assert_eq!(
         selected("::ffff:10.1.3.4".parse()?).matched().route,
@@ -80,7 +84,11 @@ fn matches_priority_and_longest_cidr_without_leaking_a_group_rule() -> Result<()
         .0;
     assert_eq!(
         snapshot
-            .select(&nonmatching, "10.1.3.4".parse()?)
+            .select(
+                &nonmatching,
+                "10.1.3.4".parse()?,
+                crate::routing::Listener::Proxy
+            )
             .unwrap()
             .matched()
             .route,
@@ -155,7 +163,11 @@ mod plugins_per_route {
 
     fn header_for(snapshot: &Arc<Snapshot>, path: &str) -> Option<String> {
         let (request, ()) = Request::builder().uri(path).body(()).unwrap().into_parts();
-        let selected = snapshot.select(&request, "192.0.2.1".parse().unwrap())?;
+        let selected = snapshot.select(
+            &request,
+            "192.0.2.1".parse().unwrap(),
+            crate::routing::Listener::Proxy,
+        )?;
         selected
             .matched()
             .plugins
@@ -190,7 +202,11 @@ mod plugins_per_route {
         let plugin_of = |path: &str| {
             let (request, ()) = Request::builder().uri(path).body(()).unwrap().into_parts();
             let selected = snapshot
-                .select(&request, "192.0.2.1".parse().unwrap())
+                .select(
+                    &request,
+                    "192.0.2.1".parse().unwrap(),
+                    crate::routing::Listener::Proxy,
+                )
                 .unwrap();
             selected.matched().plugins.correlation_id().unwrap() as *const _
         };
@@ -330,7 +346,11 @@ mod tiers {
     fn select(snapshot: &Arc<Snapshot>, path: &str) -> crate::routing::SelectedRoute {
         let (request, ()) = Request::builder().uri(path).body(()).unwrap().into_parts();
         snapshot
-            .select(&request, "192.0.2.1".parse().unwrap())
+            .select(
+                &request,
+                "192.0.2.1".parse().unwrap(),
+                crate::routing::Listener::Proxy,
+            )
             .unwrap()
     }
 
@@ -412,5 +432,53 @@ mod tiers {
                 "{bad:?} compiled"
             );
         }
+    }
+}
+
+mod listeners {
+    use super::*;
+    use crate::routing::Listener;
+
+    fn restricted(listeners: &[&str]) -> std::io::Result<Arc<Snapshot>> {
+        let mut only = route("only", "only", 0);
+        only.path_prefix = Some("/x".into());
+        only.listeners = listeners.iter().map(|name| (*name).to_owned()).collect();
+        Snapshot::compile(SnapshotRows {
+            revision: 1,
+            services: vec![service()],
+            routes: vec![only],
+            ..Default::default()
+        })
+        .map(Arc::new)
+    }
+
+    fn matches(snapshot: &Arc<Snapshot>, listener: Listener) -> bool {
+        let (head, ()) = Request::builder().uri("/x").body(()).unwrap().into_parts();
+        snapshot
+            .select(&head, "192.0.2.1".parse().unwrap(), listener)
+            .is_some()
+    }
+
+    #[test]
+    fn an_empty_list_accepts_every_listener() {
+        let snapshot = restricted(&[]).unwrap();
+        assert!(matches(&snapshot, Listener::Proxy));
+        assert!(matches(&snapshot, Listener::ProxyTls));
+    }
+
+    #[test]
+    fn a_route_matches_only_on_its_listeners() {
+        let internal = restricted(&["proxy"]).unwrap();
+        assert!(matches(&internal, Listener::Proxy));
+        assert!(!matches(&internal, Listener::ProxyTls));
+
+        let public = restricted(&["proxy_tls"]).unwrap();
+        assert!(!matches(&public, Listener::Proxy));
+        assert!(matches(&public, Listener::ProxyTls));
+    }
+
+    #[test]
+    fn an_unknown_listener_rejects_the_snapshot() {
+        assert!(restricted(&["public"]).is_err());
     }
 }

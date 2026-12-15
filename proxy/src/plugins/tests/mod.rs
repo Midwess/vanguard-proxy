@@ -104,7 +104,7 @@ pub(super) struct Reply {
 }
 
 pub(super) async fn send(gateway: &Rc<RequestPipeline>, request: Request<()>) -> Reply {
-    let response = gateway.handle(request, "192.0.2.10".parse().unwrap()).await;
+    let response = gateway.handle(request, crate::fixtures::client()).await;
     let status = response.status();
     let headers = response.headers().clone();
     let body = response.into_body().collect().await.unwrap().to_bytes();

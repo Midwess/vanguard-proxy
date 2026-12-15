@@ -139,7 +139,11 @@ mod tests {
     fn route(snapshot: &Arc<Snapshot>) -> SelectedRoute {
         let (head, ()) = Request::builder().uri("/r").body(()).unwrap().into_parts();
         snapshot
-            .select(&head, "192.0.2.1".parse().unwrap())
+            .select(
+                &head,
+                "192.0.2.1".parse().unwrap(),
+                crate::routing::Listener::Proxy,
+            )
             .unwrap()
     }
 

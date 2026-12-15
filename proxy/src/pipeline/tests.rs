@@ -8,7 +8,7 @@ use crate::routing::{Router, Snapshot};
 use http_body_util::BodyExt;
 use hyper::{Request, StatusCode, header::HeaderValue};
 use sec::{Flow, Mut, Orchestrator, Read, orchestrator};
-use std::{cell::RefCell, io, net::IpAddr, rc::Rc, sync::Arc};
+use std::{cell::RefCell, io, rc::Rc, sync::Arc};
 use vanguard_postgres::{
     models::{routes, services},
     routing::SnapshotRows,
@@ -102,8 +102,9 @@ async fn send(pipeline: &Rc<RequestPipeline>, path: &str, header: Option<&str>) 
     if let Some(header) = header {
         request = request.header(header, "1");
     }
-    let peer: IpAddr = "192.0.2.10".parse().unwrap();
-    let response = pipeline.handle(request.body(()).unwrap(), peer).await;
+    let response = pipeline
+        .handle(request.body(()).unwrap(), crate::fixtures::client())
+        .await;
     Answer {
         status: response.status(),
         response_phase: response.headers().contains_key("x-response-phase"),
@@ -194,9 +195,7 @@ async fn hop_by_hop_headers_are_gone_before_balance() {
         .header("x-end-to-end", "1")
         .body(())
         .unwrap();
-    let response = pipeline
-        .handle(request, "192.0.2.10".parse().unwrap())
-        .await;
+    let response = pipeline.handle(request, crate::fixtures::client()).await;
     assert_eq!(response.status(), StatusCode::OK);
 }
 
@@ -223,9 +222,7 @@ mod completion {
     async fn a_response_dropped_before_its_body_ends_records_client_gone() {
         let pipeline = pipeline();
         let request = Request::builder().uri("/orders/1").body(()).unwrap();
-        let response = pipeline
-            .handle(request, "192.0.2.10".parse().unwrap())
-            .await;
+        let response = pipeline.handle(request, crate::fixtures::client()).await;
         assert!(
             completions().is_empty(),
             "recorded before the response was sent"
@@ -245,11 +242,7 @@ mod completion {
             .uri("/orders/1")
             .body(())
             .unwrap();
-        drop(
-            pipeline
-                .handle(request, "192.0.2.10".parse().unwrap())
-                .await,
-        );
+        drop(pipeline.handle(request, crate::fixtures::client()).await);
         assert_eq!(
             completions(),
             [(StatusCode::SERVICE_UNAVAILABLE, Outcome::Finished)]
@@ -264,7 +257,7 @@ mod cancellation {
     async fn a_request_dropped_before_it_is_polled_still_records_one_completion() {
         let pipeline = pipeline();
         let request = Request::builder().uri("/orders/1").body(()).unwrap();
-        drop(pipeline.handle(request, "192.0.2.10".parse().unwrap()));
+        drop(pipeline.handle(request, crate::fixtures::client()));
         assert_eq!(
             completions(),
             [(StatusCode::from_u16(499).unwrap(), Outcome::ClientGone)]
@@ -292,7 +285,7 @@ mod cancellation {
         ));
         {
             let request = Request::builder().uri("/orders/1").body(()).unwrap();
-            let mut handling = pin!(pipeline.handle(request, "192.0.2.10".parse().unwrap()));
+            let mut handling = pin!(pipeline.handle(request, crate::fixtures::client()));
             let mut cx = Context::from_waker(std::task::Waker::noop());
             assert!(handling.as_mut().poll(&mut cx).is_pending());
             assert!(completions().is_empty());

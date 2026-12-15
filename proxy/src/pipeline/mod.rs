@@ -31,7 +31,7 @@ use futures_util::FutureExt;
 use http_body_util::Full;
 use hyper::{Method, Request, Response, StatusCode};
 use sec::{Components, Orchestrator};
-use std::{cell::RefCell, mem, net::IpAddr, rc::Rc, time::Instant};
+use std::{cell::RefCell, mem, rc::Rc, time::Instant};
 
 /// The built-in schedule. Handler order within a phase follows Kong plugin priorities.
 /// Tests substitute their own `Balance` handler to observe the upstream request.
@@ -92,14 +92,14 @@ impl RequestPipeline {
     pub fn handle<B: Into<RequestBody>>(
         self: &Rc<Self>,
         request: Request<B>,
-        peer: IpAddr,
+        client: exchange::Client,
     ) -> impl Future<Output = Response<Body>> + use<B> {
         let received = Instant::now();
         let (parts, body) = request.into_parts();
         let head_only = parts.method == Method::HEAD;
         let mut components = Components::default();
         components.insert_bundle((
-            RequestHead::new(parts, peer),
+            RequestHead::new(parts, client),
             MatchedRoute::default(),
             LocalResponse::default(),
             ResponseHead::default(),

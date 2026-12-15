@@ -2,7 +2,7 @@
 
 use crate::{
     plugins::RoutePlugins,
-    routing::{ReplicaIndex, SelectedRoute},
+    routing::{Listener, ReplicaIndex, SelectedRoute},
 };
 use hyper::{
     HeaderMap, Method, StatusCode,
@@ -21,15 +21,34 @@ use std::{
 pub struct RequestHead {
     pub parts: request::Parts,
     pub peer: IpAddr,
+    pub listener: Listener,
     method: Method,
 }
 
+/// Where a request came from: the client's address and the listener that accepted it.
+#[derive(Clone, Copy, Debug)]
+pub struct Client {
+    pub peer: IpAddr,
+    pub listener: Listener,
+}
+
+/// Tests and the cleartext listener address clients by IP alone.
+impl From<IpAddr> for Client {
+    fn from(peer: IpAddr) -> Self {
+        Client {
+            peer,
+            listener: Listener::Proxy,
+        }
+    }
+}
+
 impl RequestHead {
-    pub fn new(parts: request::Parts, peer: IpAddr) -> Self {
+    pub fn new(parts: request::Parts, client: Client) -> Self {
         let method = parts.method.clone();
         Self {
             parts,
-            peer,
+            peer: client.peer,
+            listener: client.listener,
             method,
         }
     }

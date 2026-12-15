@@ -89,7 +89,7 @@ struct Reply {
 }
 
 async fn send(gateway: &Rc<RequestPipeline>, request: Request<Bytes>) -> Reply {
-    let response = gateway.handle(request, "192.0.2.10".parse().unwrap()).await;
+    let response = gateway.handle(request, crate::fixtures::client()).await;
     let status = response.status();
     let headers = response.headers().clone();
     let bytes = response.into_body().collect().await.unwrap().to_bytes();
@@ -274,7 +274,7 @@ async fn grpc_trailers_reach_the_client_unchanged() {
                 .header("x-want-trailers", "1")
                 .body(Bytes::new())
                 .unwrap();
-            let response = gateway.handle(request, "192.0.2.10".parse().unwrap()).await;
+            let response = gateway.handle(request, crate::fixtures::client()).await;
             assert_eq!(response.status(), StatusCode::OK);
             let collected = response.into_body().collect().await.unwrap();
             let trailers = collected
@@ -329,7 +329,7 @@ mod timeouts {
                     .header("x-stall-ms", "600")
                     .body(Bytes::new())
                     .unwrap();
-                let response = gateway.handle(request, "192.0.2.10".parse().unwrap()).await;
+                let response = gateway.handle(request, crate::fixtures::client()).await;
                 assert_eq!(response.status(), StatusCode::OK);
                 let started = Instant::now();
                 let collected = response.into_body().collect().await;
@@ -349,9 +349,7 @@ mod timeouts {
                     ..Setup::to(base(&upstream, "http"))
                 }
                 .gateway();
-                let response = gateway
-                    .handle(get("/r"), "192.0.2.10".parse().unwrap())
-                    .await;
+                let response = gateway.handle(get("/r"), crate::fixtures::client()).await;
                 // The client waits longer than the read timeout before reading the body.
                 tokio::time::sleep(Duration::from_millis(250)).await;
                 assert!(response.into_body().collect().await.is_ok());

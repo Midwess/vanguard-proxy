@@ -7,6 +7,33 @@ use std::{
     net::{IpAddr, SocketAddr},
 };
 
+/// The proxy listener a connection arrived on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Listener {
+    /// Cleartext HTTP/1.1 and h2c (`VANGUARD_PROXY_ADDR`).
+    Proxy,
+    /// TLS-terminated HTTP/1.1 and HTTP/2.
+    ProxyTls,
+}
+
+impl Listener {
+    /// The listener named in a route's `listeners` column.
+    pub fn parse(name: &str) -> Option<Self> {
+        match name {
+            "proxy" => Some(Listener::Proxy),
+            "proxy_tls" => Some(Listener::ProxyTls),
+            _ => None,
+        }
+    }
+
+    pub(super) fn bit(self) -> u8 {
+        match self {
+            Listener::Proxy => 1,
+            Listener::ProxyTls => 2,
+        }
+    }
+}
+
 /// How Vanguard speaks to a replica.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Scheme {
