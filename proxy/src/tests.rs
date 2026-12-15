@@ -1,4 +1,8 @@
-use super::{Gateway, ProxyConfig, routing::Snapshot};
+use super::{
+    Gateway, ProxyConfig,
+    routing::Snapshot,
+    upstream::testing::{Speaks, TestUpstream},
+};
 use http_body_util::{BodyExt, Empty};
 use hyper::{Request, StatusCode, Version, body::Bytes, client::conn};
 use hyper_util::rt::{TokioExecutor, TokioIo};
@@ -17,7 +21,7 @@ use tokio::{
     time::timeout,
 };
 use vanguard_postgres::{
-    models::{plugins, routes, services},
+    models::{plugins, replica_group_memberships, replica_groups, replicas, routes, services},
     routing::SnapshotRows,
 };
 
@@ -27,6 +31,32 @@ struct RequestThreads {
     proxy: AtomicBool,
     /// `request.complete` records emitted on gateway worker threads.
     completions: AtomicUsize,
+    /// Of those, the ones whose response came from the upstream, and timed-out ones.
+    upstream: AtomicUsize,
+    timeouts: AtomicUsize,
+    /// Any record, at any level and from any thread, mentioned a credential this test sent.
+    leaked: AtomicBool,
+}
+
+/// Credential values this test sends; no other test uses the marker.
+const SECRET: &str = "vanguard-secret";
+
+/// Whether the record's message or any field value contains `needle`.
+fn mentions(record: &log::Record<'_>, needle: &str) -> bool {
+    struct Search<'a>(&'a str, bool);
+    impl<'kvs> log::kv::VisitSource<'kvs> for Search<'_> {
+        fn visit_pair(
+            &mut self,
+            _: log::kv::Key<'kvs>,
+            value: log::kv::Value<'kvs>,
+        ) -> Result<(), log::kv::Error> {
+            self.1 |= value.to_string().contains(self.0);
+            Ok(())
+        }
+    }
+    let mut search = Search(needle, record.args().to_string().contains(needle));
+    let _ = record.key_values().visit(&mut search);
+    search.1
 }
 
 impl log::Log for RequestThreads {
@@ -35,19 +65,30 @@ impl log::Log for RequestThreads {
     }
 
     fn log(&self, record: &log::Record<'_>) {
+        if mentions(record, SECRET) {
+            self.leaked.store(true, Ordering::Relaxed);
+        }
         let current = thread::current();
         let worker = current
             .name()
             .is_some_and(|name| name.starts_with("vanguard-proxy-"));
         if record.module_path() == Some("vanguard_proxy::pipeline::log") && worker {
             // Other tests run gateways in this process too; count this test's routes only.
-            let route = record
-                .key_values()
-                .get(log::kv::Key::from("route"))
-                .map(|route| route.to_string());
+            let field = |name: &str| {
+                record
+                    .key_values()
+                    .get(log::kv::Key::from(name))
+                    .map(|value| value.to_string())
+            };
             // Unmatched requests have no `route` field.
-            if matches!(route.as_deref(), Some("orders") | None) {
+            let route = field("route");
+            if route.is_none() || route.as_deref().is_some_and(|r| r.starts_with("orders")) {
                 self.completions.fetch_add(1, Ordering::Relaxed);
+                match field("outcome").as_deref() {
+                    Some("upstream") => self.upstream.fetch_add(1, Ordering::Relaxed),
+                    Some("timeout") => self.timeouts.fetch_add(1, Ordering::Relaxed),
+                    _ => 0,
+                };
             }
             return;
         }
@@ -75,11 +116,21 @@ impl log::Log for RequestThreads {
 
 #[tokio::test]
 async fn serves_admin_on_supervisor_and_hyper_on_proxy_worker() -> Result<(), Box<dyn Error>> {
+    // The test upstreams serve on this thread's `LocalSet`.
+    tokio::task::LocalSet::new()
+        .run_until(serve_admin_and_proxy())
+        .await
+}
+
+async fn serve_admin_and_proxy() -> Result<(), Box<dyn Error>> {
     static REQUEST_THREADS: RequestThreads = RequestThreads {
         owner: OnceLock::new(),
         admin: AtomicBool::new(false),
         proxy: AtomicBool::new(false),
         completions: AtomicUsize::new(0),
+        upstream: AtomicUsize::new(0),
+        timeouts: AtomicUsize::new(0),
+        leaked: AtomicBool::new(false),
     };
     REQUEST_THREADS.owner.set(thread::current().id()).unwrap();
     log::set_logger(&REQUEST_THREADS).expect("test logger installs once");
@@ -92,7 +143,10 @@ async fn serves_admin_on_supervisor_and_hyper_on_proxy_worker() -> Result<(), Bo
     let gateway = Gateway::bind(&config).await?;
     let admin = gateway.admin_addr()?.expect("admin configured");
     let proxy = gateway.proxy_addr()?;
-    let snapshot = Snapshot::compile(SnapshotRows {
+    let live = TestUpstream::start(Speaks::Http1, Duration::ZERO).await;
+    // Holds its response head past the slow service's 100 ms read timeout.
+    let slow = TestUpstream::start(Speaks::Http1, Duration::from_millis(400)).await;
+    let mut rows = SnapshotRows {
         revision: 1,
         services: vec![services::Model {
             id: "orders".into(),
@@ -131,7 +185,43 @@ async fn serves_admin_on_supervisor_and_hyper_on_proxy_worker() -> Result<(), Bo
         ],
         networks: Vec::new(),
         ..Default::default()
-    })?;
+    };
+    for (name, upstream, read_timeout_ms) in [("live", &live, 60_000), ("slow", &slow, 100)] {
+        let service = format!("orders-{name}");
+        rows.services.push(services::Model {
+            id: service.clone(),
+            name: service.clone(),
+            read_timeout_ms,
+            ..crate::fixtures::service()
+        });
+        rows.routes.push(routes::Model {
+            id: service.clone(),
+            service_id: service.clone(),
+            name: service.clone(),
+            path_prefix: Some(format!("/{name}")),
+            ..crate::fixtures::route()
+        });
+        rows.replica_groups.push(replica_groups::Model {
+            id: service.clone(),
+            service_id: service.clone(),
+            route_id: service.clone(),
+            name: "g".into(),
+            priority: 0,
+        });
+        rows.replicas.push(replicas::Model {
+            service_id: service.clone(),
+            id: service.clone(),
+            ip: None,
+            url: format!("http://{}/", upstream.addr),
+            weight: 1,
+        });
+        rows.memberships.push(replica_group_memberships::Model {
+            service_id: service.clone(),
+            replica_id: service.clone(),
+            replica_group_id: service,
+        });
+    }
+    let snapshot = Snapshot::compile(rows)?;
     let (stop, stopped) = tokio::sync::oneshot::channel();
 
     let probe = async move {
@@ -220,6 +310,34 @@ async fn serves_admin_on_supervisor_and_hyper_on_proxy_worker() -> Result<(), Bo
             "{reply}"
         );
 
+        // Through the real listener: an upstream answer and an upstream timeout. Credentials
+        // in the query, `Authorization`, and cookies never reach any log record.
+        let reply = exchange_raw(
+            proxy,
+            &format!(
+                "GET /live/items?token={SECRET}-query HTTP/1.1\r\nHost: localhost\r\n\
+                 Authorization: Bearer {SECRET}-token\r\nCookie: session={SECRET}-cookie\r\n\
+                 Connection: close\r\n\r\n"
+            ),
+        )
+        .await?;
+        assert!(reply.starts_with("HTTP/1.1 200"), "{reply}");
+        let reply = exchange_raw(
+            proxy,
+            "GET /slow HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        )
+        .await?;
+        assert!(reply.starts_with("HTTP/1.1 504"), "{reply}");
+        let reply = exchange_raw(
+            proxy,
+            &format!(
+                "GET /missing?token={SECRET}-query HTTP/1.1\r\nHost: localhost\r\n\
+                 Authorization: Bearer {SECRET}-token\r\n\r\n"
+            ),
+        )
+        .await?;
+        assert!(reply.starts_with("HTTP/1.1 404"), "{reply}");
+
         // A client that leaves right after sending its request still gets one completion.
         let mut gone = TcpStream::connect(proxy).await?;
         gone.write_all(b"GET /orders HTTP/1.1\r\nHost: localhost\r\n\r\n")
@@ -228,7 +346,7 @@ async fn serves_admin_on_supervisor_and_hyper_on_proxy_worker() -> Result<(), Bo
 
         // Stopping cancels accepts, so let the departed client's request finish first.
         timeout(Duration::from_secs(2), async {
-            while REQUEST_THREADS.completions.load(Ordering::Relaxed) < 5 {
+            while REQUEST_THREADS.completions.load(Ordering::Relaxed) < 8 {
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
         })
@@ -261,8 +379,15 @@ async fn serves_admin_on_supervisor_and_hyper_on_proxy_worker() -> Result<(), Bo
 
     assert!(REQUEST_THREADS.admin.load(Ordering::Relaxed));
     assert!(REQUEST_THREADS.proxy.load(Ordering::Relaxed));
-    // h2: /healthz and /orders; h1: /missing, the oversized POST, and the departed client.
-    assert_eq!(REQUEST_THREADS.completions.load(Ordering::Relaxed), 5);
+    // h2: /healthz and /orders; h1: /missing, the oversized POST, /live, /slow, /missing
+    // with credentials, and the departed client.
+    assert_eq!(REQUEST_THREADS.completions.load(Ordering::Relaxed), 8);
+    assert_eq!(REQUEST_THREADS.upstream.load(Ordering::Relaxed), 1);
+    assert_eq!(REQUEST_THREADS.timeouts.load(Ordering::Relaxed), 1);
+    assert!(
+        !REQUEST_THREADS.leaked.load(Ordering::Relaxed),
+        "a log record contained a credential"
+    );
     assert!(TcpStream::connect(admin).await.is_err());
     assert!(TcpStream::connect(proxy).await.is_err());
     Ok(())
