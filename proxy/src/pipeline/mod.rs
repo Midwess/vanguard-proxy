@@ -55,6 +55,8 @@ macro_rules! schedule {
                 async $crate::plugins::request_size::access;
                 async $crate::plugins::rate_limiting::access;
                 async $crate::plugins::request_transformer::access;
+                // Service middleware runs after every built-in access plugin.
+                async $crate::middleware::access;
             }
             on $crate::pipeline::Phase::Balance {
                 async $balance;
@@ -64,6 +66,7 @@ macro_rules! schedule {
                 async $crate::plugins::cors::response;
                 async $crate::plugins::rate_limiting::response;
                 async $crate::plugins::response_transformer::response;
+                async $crate::middleware::response;
             }
             on $crate::pipeline::Phase::Log {
                 async $crate::pipeline::log::complete;

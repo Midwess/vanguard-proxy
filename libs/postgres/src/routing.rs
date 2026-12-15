@@ -3,8 +3,8 @@
 use crate::{
     connect,
     models::{
-        caller_group_networks, caller_groups, plugins, replica_group_memberships, replica_groups,
-        replicas, routes, services,
+        caller_group_networks, caller_groups, middleware_bindings, plugins,
+        replica_group_memberships, replica_groups, replicas, routes, services,
     },
     revision,
 };
@@ -29,6 +29,7 @@ pub struct SnapshotRows {
     pub replica_groups: Vec<replica_groups::Model>,
     pub memberships: Vec<replica_group_memberships::Model>,
     pub replicas: Vec<replicas::Model>,
+    pub middleware: Vec<middleware_bindings::Model>,
 }
 
 impl Reader {
@@ -63,6 +64,7 @@ impl Reader {
             replica_groups: replica_groups::Entity::find().all(&tx).await?,
             memberships: replica_group_memberships::Entity::find().all(&tx).await?,
             replicas: replicas::Entity::find().all(&tx).await?,
+            middleware: middleware_bindings::Entity::find().all(&tx).await?,
         };
         tx.commit().await?;
         Ok(Some(rows))

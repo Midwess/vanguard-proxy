@@ -27,6 +27,8 @@ pub(crate) struct Setup {
     pub ip: Option<ipnetwork::IpNetwork>,
     /// Trust for TLS replicas; the public roots only when `None`.
     pub upstream_tls: Option<std::sync::Arc<super::tls::UpstreamTls>>,
+    /// The service's middleware binding.
+    pub middleware: Option<vanguard_postgres::models::middleware_bindings::Model>,
 }
 
 impl Setup {
@@ -40,6 +42,7 @@ impl Setup {
             timeouts: (60_000, 60_000, 60_000),
             ip: None,
             upstream_tls: None,
+            middleware: None,
         }
     }
 
@@ -60,6 +63,7 @@ impl Setup {
                 ..crate::fixtures::route()
             }],
             plugins: self.plugins,
+            middleware: self.middleware.into_iter().collect(),
             ..Default::default()
         };
         if self.with_replica {

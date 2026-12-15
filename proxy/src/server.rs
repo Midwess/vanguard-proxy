@@ -6,6 +6,7 @@ mod calendar;
 mod fixtures;
 mod http;
 mod logging;
+mod middleware;
 mod pipeline;
 mod plugins;
 mod repeats;

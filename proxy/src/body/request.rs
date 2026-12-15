@@ -11,8 +11,7 @@ type BoxError = Box<dyn Error + Send + Sync>;
 pub enum RequestBody {
     Empty,
     Incoming(Incoming),
-    /// Bytes owned by the gateway; tests use it to stand in for client bodies.
-    #[cfg(test)]
+    /// Bytes the gateway owns: middleware callbacks, and client bodies in tests.
     Buffered(Option<Bytes>),
 }
 
@@ -28,7 +27,6 @@ impl From<()> for RequestBody {
     }
 }
 
-#[cfg(test)]
 impl From<Bytes> for RequestBody {
     fn from(bytes: Bytes) -> Self {
         RequestBody::Buffered(Some(bytes))
@@ -48,7 +46,6 @@ impl Body for RequestBody {
             RequestBody::Incoming(body) => Pin::new(body)
                 .poll_frame(cx)
                 .map(|frame| frame.map(|frame| frame.map_err(Into::into))),
-            #[cfg(test)]
             RequestBody::Buffered(bytes) => Poll::Ready(bytes.take().map(|b| Ok(Frame::data(b)))),
         }
     }
@@ -57,7 +54,6 @@ impl Body for RequestBody {
         match self {
             RequestBody::Empty => true,
             RequestBody::Incoming(body) => body.is_end_stream(),
-            #[cfg(test)]
             RequestBody::Buffered(bytes) => bytes.is_none(),
         }
     }
@@ -66,7 +62,6 @@ impl Body for RequestBody {
         match self {
             RequestBody::Empty => SizeHint::with_exact(0),
             RequestBody::Incoming(body) => body.size_hint(),
-            #[cfg(test)]
             RequestBody::Buffered(bytes) => {
                 SizeHint::with_exact(bytes.as_ref().map_or(0, |b| b.len() as u64))
             }

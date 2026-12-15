@@ -333,6 +333,7 @@ mod tiers {
                 member("r3", "backup"),
             ],
             replicas,
+            middleware: Vec::new(),
         }
     }
 
@@ -481,5 +482,92 @@ mod listeners {
     #[test]
     fn an_unknown_listener_rejects_the_snapshot() {
         assert!(restricted(&["public"]).is_err());
+    }
+}
+
+mod middleware {
+    use crate::routing::{Listener, Snapshot};
+    use hyper::Request;
+    use std::{sync::Arc, time::Duration};
+    use vanguard_postgres::{
+        models::{middleware_bindings, routes},
+        routing::SnapshotRows,
+    };
+
+    fn rows(binding: Option<middleware_bindings::Model>) -> SnapshotRows {
+        SnapshotRows {
+            revision: 1,
+            services: vec![crate::fixtures::service()],
+            routes: vec![routes::Model {
+                path_prefix: Some("/orders".into()),
+                ..crate::fixtures::route()
+            }],
+            middleware: binding.into_iter().collect(),
+            ..Default::default()
+        }
+    }
+
+    fn binding(secret: Option<Vec<u8>>) -> middleware_bindings::Model {
+        middleware_bindings::Model {
+            service_id: "service".into(),
+            callback_url: "https://auth.internal:9443/vanguard/check".into(),
+            signing_secret: secret,
+            timeout_ms: 250,
+            forward_headers: vec!["authorization".into(), "cookie".into()],
+        }
+    }
+
+    fn matched_binding(snapshot: &Arc<Snapshot>) -> bool {
+        let (head, ()) = Request::builder()
+            .uri("/orders")
+            .body(())
+            .unwrap()
+            .into_parts();
+        let selected = snapshot
+            .select(&head, "192.0.2.1".parse().unwrap(), Listener::Proxy)
+            .unwrap();
+        let matched = selected.matched();
+        let Some(binding) = matched.middleware else {
+            return false;
+        };
+        assert_eq!(binding.callback.authority.as_str(), "auth.internal:9443");
+        assert_eq!(&*binding.callback.base_path, "/vanguard/check");
+        assert_eq!(binding.timeout, Duration::from_millis(250));
+        let names: Vec<_> = binding
+            .forward_headers
+            .iter()
+            .map(|name| name.as_str())
+            .collect();
+        assert_eq!(names, ["authorization", "cookie"]);
+        true
+    }
+
+    #[test]
+    fn a_bound_service_carries_its_compiled_binding() {
+        let snapshot = Arc::new(Snapshot::compile(rows(Some(binding(Some(vec![7; 32]))))).unwrap());
+        assert!(matched_binding(&snapshot));
+        // Callbacks are dialed like replicas, so their host names are resolved too.
+        assert!(snapshot.dial_names().any(|name| name == "auth.internal"));
+    }
+
+    #[test]
+    fn a_service_without_a_binding_has_none() {
+        let snapshot = Arc::new(Snapshot::compile(rows(None)).unwrap());
+        assert!(!matched_binding(&snapshot));
+    }
+
+    #[test]
+    fn a_binding_without_a_secret_stays_bound_and_cannot_sign() {
+        let snapshot = Arc::new(Snapshot::compile(rows(Some(binding(None)))).unwrap());
+        assert!(matched_binding(&snapshot));
+        let (head, ()) = Request::builder()
+            .uri("/orders")
+            .body(())
+            .unwrap()
+            .into_parts();
+        let selected = snapshot
+            .select(&head, "192.0.2.1".parse().unwrap(), Listener::Proxy)
+            .unwrap();
+        assert!(selected.matched().middleware.unwrap().key.is_none());
     }
 }

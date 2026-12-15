@@ -1,4 +1,7 @@
-use super::replicas::{Destination, Listener, Replica, ReplicaIndex, Tier};
+use super::{
+    middleware::MiddlewareBinding,
+    replicas::{Destination, Listener, Replica, ReplicaIndex, Tier},
+};
 use crate::plugins::{self, CompiledPlugin, RoutePlugins};
 use hyper::{
     Method,
@@ -27,6 +30,8 @@ pub struct Snapshot {
     /// Caller-group names by the index `networks` maps to, for logs.
     caller_groups: Box<[Box<str>]>,
     replicas: Box<[Replica]>,
+    /// Each service's middleware binding, by service index.
+    middleware: Box<[Option<MiddlewareBinding>]>,
 }
 
 struct Route {
@@ -56,6 +61,8 @@ pub struct Matched<'a> {
     /// The leading part of the path removed before forwarding, if any.
     pub strip: Option<&'a str>,
     pub preserve_host: bool,
+    /// The service's middleware binding; requests are forwarded only after it approves.
+    pub middleware: Option<&'a MiddlewareBinding>,
 }
 
 /// Owns the snapshot revision used to choose a route for this request.
@@ -176,6 +183,16 @@ impl Snapshot {
             return Err(invalid("plugin references a missing route"));
         }
 
+        let mut middleware: Vec<Option<MiddlewareBinding>> = std::iter::repeat_with(|| None)
+            .take(rows.services.len())
+            .collect();
+        for row in &rows.middleware {
+            let service = *service_indices
+                .get(row.service_id.as_str())
+                .ok_or_else(|| invalid("middleware binding references a missing service"))?;
+            middleware[service] = Some(MiddlewareBinding::compile(row)?);
+        }
+
         Ok(Self {
             revision: rows.revision,
             services: rows.services.into_boxed_slice(),
@@ -183,14 +200,22 @@ impl Snapshot {
             networks: networks.into_boxed_slice(),
             caller_groups: caller_groups.into_boxed_slice(),
             replicas,
+            middleware: middleware.into_boxed_slice(),
         })
     }
 
     /// Host names that replicas are dialed by; may repeat.
     pub fn dial_names(&self) -> impl Iterator<Item = &str> {
+        let callbacks = self
+            .middleware
+            .iter()
+            .flatten()
+            .map(|binding| &binding.callback);
         self.replicas
             .iter()
-            .filter_map(|replica| match &replica.destination.dial {
+            .map(|replica| &replica.destination)
+            .chain(callbacks)
+            .filter_map(|destination| match &destination.dial {
                 super::replicas::Dial::Name { host, .. } => Some(&**host),
                 super::replicas::Dial::Address(_) => None,
             })
@@ -261,6 +286,7 @@ impl Snapshot {
             plugins: &route.plugins,
             strip: route.strip.as_deref(),
             preserve_host: route.preserve_host,
+            middleware: self.middleware[route.service].as_ref(),
         }
     }
 }

@@ -118,6 +118,7 @@ impl kv::Source for CompletionRecord<'_> {
         let durations = &self.durations;
         for (name, value) in [
             ("gateway_us", durations.gateway_us),
+            ("middleware_us", durations.middleware_us),
             ("upstream_ttfb_us", durations.upstream_ttfb_us),
             ("response_stream_us", durations.response_stream_us),
         ] {

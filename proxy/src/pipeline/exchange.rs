@@ -240,6 +240,8 @@ pub struct RequestTimings {
     upstream_head: Option<Instant>,
     /// When the response head, upstream or local, was ready for the client.
     responded: Option<Instant>,
+    /// How long the middleware callback took, when the service has one.
+    middleware: Option<std::time::Duration>,
 }
 
 /// Durations in microseconds at the terminal point; phases that did not occur are `None`.
@@ -247,6 +249,8 @@ pub struct RequestTimings {
 pub struct PhaseDurations {
     /// From receipt to the first upstream attempt, or to a local answer's readiness.
     pub gateway_us: Option<u64>,
+    /// The middleware callback, which `gateway_us` includes.
+    pub middleware_us: Option<u64>,
     /// From the start of the final upstream attempt to the upstream's response head.
     pub upstream_ttfb_us: Option<u64>,
     /// From response-head readiness to the terminal point.
@@ -261,7 +265,12 @@ impl RequestTimings {
             attempts: None,
             upstream_head: None,
             responded: None,
+            middleware: None,
         }
+    }
+
+    pub fn middleware_finished(&mut self, took: std::time::Duration) {
+        self.middleware = Some(took);
     }
 
     pub fn attempt_started(&mut self, at: Instant) {
@@ -284,6 +293,9 @@ impl RequestTimings {
         let gateway_end = self.attempts.map(|(first, _)| first).or(self.responded);
         PhaseDurations {
             gateway_us: gateway_end.map(|at| micros(self.received, at)),
+            middleware_us: self
+                .middleware
+                .map(|took| u64::try_from(took.as_micros()).unwrap_or(u64::MAX)),
             upstream_ttfb_us: self
                 .attempts
                 .zip(self.upstream_head)
@@ -404,4 +416,6 @@ pub struct PluginState {
     pub cors_preflight: bool,
     /// Rate-limit headers for the response.
     pub rate_limit_headers: Option<HeaderMap>,
+    /// Response headers the middleware callback approved.
+    pub middleware_response_headers: Option<HeaderMap>,
 }

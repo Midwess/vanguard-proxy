@@ -1,3 +1,4 @@
+mod middleware;
 mod refresh;
 mod replicas;
 mod snapshot;
@@ -9,10 +10,11 @@ use sec::{Res, World};
 use std::{cell::RefCell, rc::Rc, sync::Arc, thread};
 use tokio_util::sync::CancellationToken;
 
+pub use middleware::MiddlewareBinding;
 pub use refresh::Reload;
 #[allow(unused_imports, reason = "used as forwarding lands")]
 pub use replicas::{Destination, Dial, Listener, Replica, ReplicaIndex, Scheme, Tier};
-pub use snapshot::{SelectedRoute, Snapshot};
+pub use snapshot::{Matched, SelectedRoute, Snapshot};
 
 #[derive(Clone)]
 pub struct Router(Rc<World>);
