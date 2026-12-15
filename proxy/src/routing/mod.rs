@@ -14,9 +14,12 @@ pub use snapshot::{SelectedRoute, Snapshot};
 pub struct Router(Rc<World>);
 
 impl Router {
+    /// Builds the worker's SEC world: the routing snapshot plus per-worker plugin state,
+    /// which lives beside the snapshot so configuration reloads do not reset it.
     pub fn new(snapshot: Arc<Snapshot>) -> Self {
         let mut world = World::default();
         world.insert_resource(RefCell::new(snapshot));
+        crate::plugins::install_worker_state(&mut world);
         Self(Rc::new(world))
     }
 

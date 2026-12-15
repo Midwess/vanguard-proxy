@@ -69,17 +69,22 @@ pub struct LocalResponse(Option<LocalReply>);
 impl LocalResponse {
     /// Answers with Kong's error body shape: `{"message": "..."}`.
     pub fn message(&mut self, status: StatusCode, message: &str) {
+        let body = serde_json::to_vec(&serde_json::json!({ "message": message }))
+            .expect("a message serializes");
+        self.json(status, Bytes::from(body));
+    }
+
+    /// Answers with a JSON body that is already encoded.
+    pub fn json(&mut self, status: StatusCode, body: Bytes) {
         let mut headers = HeaderMap::new();
         headers.insert(
             CONTENT_TYPE,
             HeaderValue::from_static("application/json; charset=utf-8"),
         );
-        let body = serde_json::to_vec(&serde_json::json!({ "message": message }))
-            .expect("a message serializes");
         self.0 = Some(LocalReply {
             status,
             headers,
-            body: Bytes::from(body),
+            body,
         });
     }
 

@@ -1,0 +1,120 @@
+//! Plugin behavior through `RequestPipeline::handle`, using the production handler order.
+//!
+//! The test `Balance` handler answers `200` with the request headers it would forward
+//! upstream as a JSON object, so tests can observe what an upstream would receive.
+
+mod correlation_id;
+
+use crate::{
+    pipeline::{
+        RequestPipeline,
+        exchange::{LocalResponse, RequestHead},
+    },
+    routing::{Router, Snapshot},
+};
+use http_body_util::BodyExt;
+use hyper::{HeaderMap, Request, StatusCode, body::Bytes};
+use sec::{Flow, Mut, Read};
+use serde_json::{Map, Value};
+use std::{rc::Rc, sync::Arc};
+use vanguard_postgres::{
+    models::{plugins, routes, services},
+    routing::SnapshotRows,
+};
+
+/// Answers locally with the headers an upstream would receive.
+pub(super) async fn echo_upstream_headers(
+    head: Read<'_, RequestHead>,
+    mut local: Mut<'_, LocalResponse>,
+) -> sec::Result<Flow> {
+    let mut headers = Map::new();
+    for (name, value) in head.headers() {
+        headers.insert(
+            name.as_str().to_owned(),
+            Value::String(value.to_str().unwrap_or("<binary>").to_owned()),
+        );
+    }
+    local.json(
+        StatusCode::OK,
+        Bytes::from(Value::Object(headers).to_string()),
+    );
+    Ok(Flow::Stop)
+}
+
+/// One plugin row: `route` is `None` for a service-level plugin.
+pub(super) struct PluginRow<'a> {
+    pub route: Option<&'a str>,
+    pub name: &'a str,
+    pub config: Value,
+}
+
+/// A service `orders` with routes `a` (`/a`) and `b` (`/b`).
+pub(super) fn gateway(rows: Vec<PluginRow<'_>>) -> Rc<RequestPipeline> {
+    let route = |id: &str| routes::Model {
+        id: id.into(),
+        service_id: "orders".into(),
+        name: id.into(),
+        priority: 0,
+        host: None,
+        path_prefix: Some(format!("/{id}")),
+        methods: Vec::new(),
+        headers: Value::Object(Map::new()),
+        caller_group_id: None,
+    };
+    let plugins = rows
+        .into_iter()
+        .enumerate()
+        .map(|(index, row)| plugins::Model {
+            id: format!("plugin-{index}"),
+            service_id: "orders".into(),
+            route_id: row.route.map(Into::into),
+            name: row.name.into(),
+            config: row.config,
+            enabled: true,
+        })
+        .collect();
+    let snapshot = Snapshot::compile(SnapshotRows {
+        revision: 1,
+        services: vec![services::Model {
+            id: "orders".into(),
+            name: "orders".into(),
+        }],
+        routes: vec![route("a"), route("b")],
+        plugins,
+        networks: Vec::new(),
+    })
+    .expect("test snapshot compiles");
+    let schedule =
+        sec::Orchestrator::new(crate::pipeline::schedule!(echo_upstream_headers)).unwrap();
+    Rc::new(RequestPipeline::with_schedule(
+        Router::new(Arc::new(snapshot)),
+        schedule,
+    ))
+}
+
+pub(super) struct Reply {
+    pub status: StatusCode,
+    pub headers: HeaderMap,
+    /// Headers the upstream would receive, when the request reached `Balance`.
+    pub upstream: Map<String, Value>,
+}
+
+pub(super) async fn send(gateway: &Rc<RequestPipeline>, request: Request<()>) -> Reply {
+    let response = gateway.handle(request, "192.0.2.10".parse().unwrap()).await;
+    let status = response.status();
+    let headers = response.headers().clone();
+    let body = response.into_body().collect().await.unwrap().to_bytes();
+    let upstream = match serde_json::from_slice(&body) {
+        Ok(Value::Object(map)) if status == StatusCode::OK => map,
+        _ => Map::new(),
+    };
+    Reply {
+        status,
+        headers,
+        upstream,
+    }
+}
+
+pub(super) fn get(path: &str) -> hyper::http::request::Builder {
+    Request::builder().uri(path).header("host", "gateway")
+}

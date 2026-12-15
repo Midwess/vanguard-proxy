@@ -3,11 +3,11 @@
 //! SEC decides which handlers run and in what order; this module decides when each phase
 //! runs relative to I/O. Bodies never enter the exchange.
 
-mod balance;
+pub(crate) mod balance;
 pub(crate) mod exchange;
-mod log;
+pub(crate) mod log;
 mod phase;
-mod route;
+pub(crate) mod route;
 #[cfg(test)]
 mod tests;
 
@@ -24,6 +24,31 @@ use hyper::{Method, Request, Response, StatusCode, body::Bytes};
 use sec::{Components, Orchestrator};
 use std::{mem, net::IpAddr, rc::Rc, time::Instant};
 
+/// The built-in schedule. Handler order within a phase follows Kong plugin priorities.
+/// Tests substitute their own `Balance` handler to observe the upstream request.
+macro_rules! schedule {
+    ($balance:path) => {
+        ::sec::orchestrator! {
+            on $crate::pipeline::Phase::Route {
+                async $crate::pipeline::route::select;
+            }
+            on $crate::pipeline::Phase::Access {
+                async $crate::plugins::correlation_id::access;
+            }
+            on $crate::pipeline::Phase::Balance {
+                async $balance;
+            }
+            on $crate::pipeline::Phase::Response {
+                async $crate::plugins::correlation_id::response;
+            }
+            on $crate::pipeline::Phase::Log {
+                async $crate::pipeline::log::complete;
+            }
+        }
+    };
+}
+pub(crate) use schedule;
+
 /// Phases that run before a response exists, in order, until one answers locally.
 const REQUEST_PHASES: [Phase; 3] = [Phase::Route, Phase::Access, Phase::Balance];
 
@@ -37,16 +62,16 @@ pub struct RequestPipeline {
 impl RequestPipeline {
     /// Compiles the built-in schedule once per worker.
     pub fn new(router: Router) -> sec::Result<Self> {
-        let schedule = Orchestrator::new(sec::orchestrator! {
-            on Phase::Route { async route::select; }
-            on Phase::Balance { async balance::select; }
-            on Phase::Log { async log::complete; }
-        })?;
+        let schedule = Orchestrator::new(self::schedule!(balance::select))?;
         Ok(Self::with_schedule(router, schedule))
     }
 
     pub(crate) fn with_schedule(router: Router, schedule: Orchestrator) -> Self {
         Self { schedule, router }
+    }
+
+    pub(crate) fn router(&self) -> &Router {
+        &self.router
     }
 
     pub async fn handle<B>(

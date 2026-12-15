@@ -5,6 +5,8 @@
 
 pub(crate) mod correlation_id;
 pub(crate) mod request_size;
+#[cfg(test)]
+mod tests;
 
 use serde_json::Value;
 use std::{io, sync::Arc};
@@ -48,6 +50,11 @@ impl RoutePlugins {
 pub enum CompiledPlugin {
     CorrelationId(Arc<correlation_id::Compiled>),
     RequestSize(Arc<request_size::Compiled>),
+}
+
+/// Registers per-worker plugin state (counters, generators) in the worker's SEC world.
+pub fn install_worker_state(world: &mut sec::World) {
+    world.insert_resource(correlation_id::RequestIds::new());
 }
 
 /// Validates a stored plugin row and builds its runtime form.
