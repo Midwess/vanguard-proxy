@@ -32,6 +32,8 @@ pub struct Snapshot {
     replicas: Box<[Replica]>,
     /// Each service's middleware binding, by service index.
     middleware: Box<[Option<MiddlewareBinding>]>,
+    /// Managed certificates for the HTTPS listener; not used by request routing.
+    certificates: Arc<[crate::tls::ManagedCertificate]>,
 }
 
 struct Route {
@@ -201,7 +203,21 @@ impl Snapshot {
             caller_groups: caller_groups.into_boxed_slice(),
             replicas,
             middleware: middleware.into_boxed_slice(),
+            certificates: rows
+                .certificates
+                .into_iter()
+                .map(|row| crate::tls::ManagedCertificate {
+                    domain: row.domain,
+                    chain_pem: row.chain_pem,
+                    key_pem: row.key_pem,
+                })
+                .collect(),
         })
+    }
+
+    /// The managed certificates stored with this revision.
+    pub fn certificates(&self) -> &Arc<[crate::tls::ManagedCertificate]> {
+        &self.certificates
     }
 
     /// Host names that replicas are dialed by; may repeat.

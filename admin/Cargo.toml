@@ -12,16 +12,29 @@ actix-http = { version = "3.23", default-features = false }
 actix-service = "2"
 actix-web = { version = "4.23", default-features = false }
 base64 = "0.22"
+bytes = "1"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+fastrand = "2"
 getrandom = "0.3"
+http-body-util = "0.1"
+hyper = { version = "1", default-features = false, features = ["client", "http1"] }
+hyper-rustls = { version = "0.27", default-features = false, features = ["http1", "ring", "tls12"] }
+hyper-util = { version = "0.1", default-features = false, features = ["client-legacy", "http1", "tokio"] }
+# The ACME client gate-man uses. Its default features add aws-lc-rs and the platform
+# verifier; Vanguard supplies its own ring-based HTTPS client instead.
+instant-acme = { version = "0.8.6", default-features = false, features = ["ring", "rcgen"] }
 log = { version = "0.4", features = ["kv"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 sea-orm = { version = "2.0", default-features = false }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"
-tokio = { version = "1", default-features = false, features = ["net"] }
+tokio = { version = "1", default-features = false, features = ["macros", "net", "sync", "time"] }
 tokio-util = { version = "0.7", default-features = false, features = ["rt"] }
 ulid = "3"
 url = "2"
+webpki-roots = "1"
+x509-parser = "0.18"
 vanguard-config = { path = "../libs/config" }
 vanguard-connection = { path = "../libs/connection", features = ["listener"] }
 vanguard-plugins = { path = "../libs/plugins" }
@@ -29,6 +42,6 @@ vanguard-postgres = { path = "../libs/postgres" }
 
 [dev-dependencies]
 http-body-util = "0.1"
-hyper = { version = "1", default-features = false, features = ["client", "http1"] }
+hyper = { version = "1", default-features = false, features = ["client", "http1", "server"] }
 hyper-util = { version = "0.1", default-features = false, features = ["tokio"] }
-tokio = { version = "1", default-features = false, features = ["macros", "net", "rt", "sync"] }
+tokio = { version = "1", default-features = false, features = ["macros", "net", "rt", "rt-multi-thread", "sync"] }

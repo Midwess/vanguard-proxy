@@ -434,7 +434,7 @@ pub(crate) async fn exchange_raw(
 }
 
 #[tokio::test]
-async fn refuses_to_start_https_without_a_valid_default_certificate() {
+async fn refuses_to_start_https_with_an_invalid_default_certificate() {
     let dir = tempfile::TempDir::new().unwrap();
     let chain = dir.path().join("tls.crt");
     std::fs::write(&chain, "not a certificate").unwrap();
@@ -444,10 +444,10 @@ async fn refuses_to_start_https_without_a_valid_default_certificate() {
         tls: vanguard_config::TlsSettings {
             listener: Some(vanguard_config::TlsListenerConfig {
                 addr: ([127, 0, 0, 1], 0).into(),
-                default_certificate: vanguard_config::CertificateFiles {
+                default_certificate: Some(vanguard_config::CertificateFiles {
                     chain: chain.clone(),
                     key: dir.path().join("tls.key"),
-                },
+                }),
                 certificates: Vec::new(),
             }),
             upstream_ca_bundle: None,

@@ -1,4 +1,4 @@
-use super::CertificateStore;
+use super::{CertificateStore, ManagedCertificate};
 use rcgen::{CertificateParams, KeyPair};
 use std::{fs, net::SocketAddr, path::Path};
 use tempfile::TempDir;
@@ -25,13 +25,15 @@ fn issue(dir: &Path, file: &str, names: &[&str]) -> (CertificateFiles, Vec<u8>) 
 fn listener(default: CertificateFiles, certificates: Vec<CertificateFiles>) -> TlsListenerConfig {
     TlsListenerConfig {
         addr: SocketAddr::from(([127, 0, 0, 1], 0)),
-        default_certificate: default,
+        default_certificate: Some(default),
         certificates,
     }
 }
 
 fn served(store: &CertificateStore, name: Option<&str>) -> Vec<u8> {
-    store.select(name).cert[0].as_ref().to_vec()
+    store.select(name).expect("a certificate").cert[0]
+        .as_ref()
+        .to_vec()
 }
 
 #[test]
@@ -140,5 +142,99 @@ fn key_exchange_offers_x25519_and_p256_only() {
     assert_eq!(
         names,
         [rustls::NamedGroup::X25519, rustls::NamedGroup::secp256r1]
+    );
+}
+
+/// A managed certificate as the admin stores it, from a self-signed certificate.
+fn managed(dir: &Path, file: &str, domain: &str, names: &[&str]) -> (ManagedCertificate, Vec<u8>) {
+    let (files, der) = issue(dir, file, names);
+    let certificate = ManagedCertificate {
+        domain: domain.to_owned(),
+        chain_pem: fs::read_to_string(files.chain).unwrap(),
+        key_pem: fs::read_to_string(files.key).unwrap(),
+    };
+    (certificate, der)
+}
+
+#[test]
+fn managed_certificates_serve_the_names_no_file_covers() {
+    let dir = TempDir::new().unwrap();
+    let (default, default_der) = issue(dir.path(), "default", &["default.example.net"]);
+    let (wildcard, wildcard_der) = issue(dir.path(), "wildcard", &["*.example.com"]);
+    let (stored, stored_der) = managed(
+        dir.path(),
+        "managed",
+        "example.com",
+        &["example.com", "*.example.com"],
+    );
+    let (other, other_der) = managed(
+        dir.path(),
+        "other",
+        "example.org",
+        &["example.org", "*.example.org"],
+    );
+    let store =
+        CertificateStore::build(&listener(default, vec![wildcard]), &[stored, other]).unwrap();
+
+    assert_eq!(served(&store, Some("example.com")), stored_der);
+    // The configured file keeps the wildcard it covers.
+    assert_eq!(served(&store, Some("api.example.com")), wildcard_der);
+    assert_eq!(served(&store, Some("api.example.org")), other_der);
+    assert_eq!(served(&store, Some("unknown.test")), default_der);
+}
+
+#[test]
+fn an_unusable_managed_certificate_is_skipped_and_the_rest_are_served() {
+    let dir = TempDir::new().unwrap();
+    let (default, default_der) = issue(dir.path(), "default", &["default.example.net"]);
+    let (good, good_der) = managed(dir.path(), "good", "example.org", &["example.org"]);
+    let (mut mismatched, _) = managed(dir.path(), "mismatched", "example.com", &["example.com"]);
+    let (stranger, _) = managed(
+        dir.path(),
+        "stranger",
+        "unrelated.test",
+        &["unrelated.test"],
+    );
+    mismatched.key_pem = stranger.key_pem;
+    let garbage = ManagedCertificate {
+        domain: "broken.test".into(),
+        chain_pem: "chain".into(),
+        key_pem: "key".into(),
+    };
+    let store =
+        CertificateStore::build(&listener(default, Vec::new()), &[garbage, mismatched, good])
+            .unwrap();
+    assert_eq!(served(&store, Some("example.org")), good_der);
+    assert_eq!(
+        served(&store, Some("example.com")),
+        default_der,
+        "a key mismatch is not served"
+    );
+    assert_eq!(served(&store, Some("broken.test")), default_der);
+}
+
+#[test]
+fn without_a_default_unmatched_names_get_no_certificate() {
+    let dir = TempDir::new().unwrap();
+    let (stored, stored_der) = managed(
+        dir.path(),
+        "managed",
+        "example.org",
+        &["example.org", "*.example.org"],
+    );
+    let config = TlsListenerConfig {
+        addr: SocketAddr::from(([127, 0, 0, 1], 0)),
+        default_certificate: None,
+        certificates: Vec::new(),
+    };
+    let store = CertificateStore::build(&config, &[stored]).unwrap();
+    assert_eq!(served(&store, Some("www.example.org")), stored_der);
+    assert!(store.select(Some("other.test")).is_none());
+    assert!(store.select(None).is_none());
+    assert!(
+        CertificateStore::build(&config, &[])
+            .unwrap()
+            .select(None)
+            .is_none()
     );
 }

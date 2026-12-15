@@ -3,7 +3,7 @@
 mod certificates;
 pub(crate) mod reload;
 
-pub use certificates::CertificateStore;
+pub use certificates::{CertificateStore, ManagedCertificate};
 pub use reload::{ReloadTriggers, follow as follow_reloads};
 use rustls::{ServerConfig, crypto::CryptoProvider, version};
 use std::{io, sync::Arc};
@@ -40,6 +40,8 @@ pub fn provider() -> Arc<CryptoProvider> {
 
 #[cfg(test)]
 mod listener_tests;
+#[cfg(test)]
+mod managed_tests;
 #[cfg(test)]
 pub(crate) mod testing;
 #[cfg(test)]

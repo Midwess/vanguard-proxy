@@ -18,7 +18,7 @@ async fn upstream(ca: &TestCa, dir: &TempDir, speaks: Speaks, names: &[&str]) ->
     let (files, _) = ca.issue(dir.path(), "upstream", names);
     let store = CertificateStore::load(&TlsListenerConfig {
         addr: ([127, 0, 0, 1], 0).into(),
-        default_certificate: files,
+        default_certificate: Some(files),
         certificates: Vec::new(),
     })
     .unwrap();

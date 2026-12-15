@@ -1,10 +1,10 @@
 //! Read-only router configuration from a single PostgreSQL snapshot.
 
 use crate::{
-    connect,
+    connect, managed_tls,
     models::{
         caller_group_networks, caller_groups, middleware_bindings, plugins,
-        replica_group_memberships, replica_groups, replicas, routes, services,
+        replica_group_memberships, replica_groups, replicas, routes, services, tls_certificates,
     },
     revision,
 };
@@ -30,6 +30,8 @@ pub struct SnapshotRows {
     pub memberships: Vec<replica_group_memberships::Model>,
     pub replicas: Vec<replicas::Model>,
     pub middleware: Vec<middleware_bindings::Model>,
+    /// Unexpired managed certificates, for the HTTPS listener.
+    pub certificates: Vec<tls_certificates::Model>,
 }
 
 impl Reader {
@@ -65,6 +67,7 @@ impl Reader {
             memberships: replica_group_memberships::Entity::find().all(&tx).await?,
             replicas: replicas::Entity::find().all(&tx).await?,
             middleware: middleware_bindings::Entity::find().all(&tx).await?,
+            certificates: managed_tls::current_certificates(&tx).await?,
         };
         tx.commit().await?;
         Ok(Some(rows))

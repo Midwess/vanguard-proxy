@@ -6,6 +6,7 @@ mod replica_groups;
 mod replicas;
 mod routes;
 mod services;
+pub(crate) mod tls;
 
 use actix_web::{
     HttpRequest, HttpResponse, ResponseError, error::JsonPayloadError, http::StatusCode, web,
@@ -23,7 +24,7 @@ use ulid::Ulid;
 use url::Url;
 
 pub(crate) struct AdminState {
-    db: DatabaseConnection,
+    pub(crate) db: DatabaseConnection,
 }
 
 impl AdminState {

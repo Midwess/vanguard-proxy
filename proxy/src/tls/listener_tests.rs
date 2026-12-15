@@ -134,7 +134,7 @@ async fn serves_http1_and_h2_over_tls_through_the_same_pipeline() -> TestResult 
         tls: TlsSettings {
             listener: Some(TlsListenerConfig {
                 addr: ([127, 0, 0, 1], 0).into(),
-                default_certificate: default,
+                default_certificate: Some(default),
                 certificates: Vec::new(),
             }),
             upstream_ca_bundle: None,
@@ -186,7 +186,7 @@ async fn reloads_valid_certificates_and_keeps_serving_after_a_failed_reload() ->
         tls: TlsSettings {
             listener: Some(TlsListenerConfig {
                 addr: ([127, 0, 0, 1], 0).into(),
-                default_certificate: default.clone(),
+                default_certificate: Some(default.clone()),
                 certificates: Vec::new(),
             }),
             upstream_ca_bundle: None,
@@ -252,7 +252,7 @@ async fn the_listener_selects_certificates_by_sni() -> TestResult {
         tls: TlsSettings {
             listener: Some(TlsListenerConfig {
                 addr: ([127, 0, 0, 1], 0).into(),
-                default_certificate: default,
+                default_certificate: Some(default),
                 certificates: vec![wildcard, exact],
             }),
             upstream_ca_bundle: None,
@@ -310,7 +310,7 @@ async fn grpc_status_trailers_cross_the_tls_listener_unchanged() -> TestResult {
                 tls: TlsSettings {
                     listener: Some(TlsListenerConfig {
                         addr: ([127, 0, 0, 1], 0).into(),
-                        default_certificate: default,
+                        default_certificate: Some(default),
                         certificates: Vec::new(),
                     }),
                     upstream_ca_bundle: None,

@@ -19,8 +19,10 @@ pub struct CertificateFiles {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TlsListenerConfig {
     pub addr: SocketAddr,
-    /// Served when no other certificate matches the client's SNI, or without SNI.
-    pub default_certificate: CertificateFiles,
+    /// Served when no other certificate matches the client's SNI, or without SNI. Optional:
+    /// without it, such clients fail the handshake, and the listener may serve only
+    /// managed certificates from PostgreSQL.
+    pub default_certificate: Option<CertificateFiles>,
     /// Selected by the DNS names in their subject alternative names.
     pub certificates: Vec<CertificateFiles>,
 }
@@ -66,14 +68,18 @@ impl TlsSettings {
                 upstream_ca_bundle,
             });
         }
-        let required = |value: Option<String>, name: &str| {
-            value.map(PathBuf::from).ok_or_else(|| {
-                invalid(format!("{name} is required when VANGUARD_TLS_ENABLED=true"))
-            })
-        };
-        let default_certificate = CertificateFiles {
-            chain: required(chain, "VANGUARD_TLS_CERT")?,
-            key: required(key, "VANGUARD_TLS_KEY")?,
+        let default_certificate = match (chain, key) {
+            (Some(chain), Some(key)) => Some(CertificateFiles {
+                chain: chain.into(),
+                key: key.into(),
+            }),
+            (None, None) => None,
+            (Some(_), None) => {
+                return Err(invalid("VANGUARD_TLS_CERT is set without VANGUARD_TLS_KEY"));
+            }
+            (None, Some(_)) => {
+                return Err(invalid("VANGUARD_TLS_KEY is set without VANGUARD_TLS_CERT"));
+            }
         };
         let addr = match optional("VANGUARD_TLS_ADDR")? {
             Some(value) => value
@@ -148,9 +154,10 @@ mod tests {
     }
 
     #[test]
-    fn an_enabled_listener_needs_the_default_certificate() {
-        let error = read(&[("VANGUARD_TLS_ENABLED", "true")]).unwrap_err();
-        assert!(error.to_string().contains("VANGUARD_TLS_CERT"), "{error}");
+    fn the_default_certificate_is_optional_but_complete() {
+        // Managed certificates from PostgreSQL may be the only certificates.
+        let settings = read(&[("VANGUARD_TLS_ENABLED", "true")]).unwrap();
+        assert_eq!(settings.listener.unwrap().default_certificate, None);
         let error = read(&[
             ("VANGUARD_TLS_ENABLED", "true"),
             ("VANGUARD_TLS_CERT", "/certs/default/tls.crt"),
@@ -176,7 +183,7 @@ mod tests {
         assert_eq!(listener.addr, SocketAddr::from(([127, 0, 0, 1], 8443)));
         assert_eq!(
             listener.default_certificate,
-            files("/certs/default/tls.crt", "/certs/default/tls.key")
+            Some(files("/certs/default/tls.crt", "/certs/default/tls.key"))
         );
         assert_eq!(
             listener.certificates,

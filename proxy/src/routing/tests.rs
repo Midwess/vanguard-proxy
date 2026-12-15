@@ -334,6 +334,7 @@ mod tiers {
             ],
             replicas,
             middleware: Vec::new(),
+            certificates: Vec::new(),
         }
     }
 

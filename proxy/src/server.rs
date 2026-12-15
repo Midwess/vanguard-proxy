@@ -194,6 +194,16 @@ impl Gateway {
                 settings,
                 reloads,
             }) => {
+                // Managed certificates come with the routing snapshot; serve them from
+                // the first connection.
+                let config = if snapshot.certificates().is_empty() {
+                    config
+                } else {
+                    tls::server_config(Arc::new(tls::CertificateStore::build(
+                        &settings,
+                        snapshot.certificates(),
+                    )?))?
+                };
                 let (configs, receiver) = watch::channel(config);
                 let https = worker::HttpsListener {
                     socket,
@@ -216,6 +226,7 @@ impl Gateway {
                 let (snapshots, updates) = watch::channel(Arc::new(snapshot));
                 let (address_book, address_updates) = watch::channel(Arc::new(addresses));
                 let resolving = snapshots.subscribe();
+                let certificate_snapshots = snapshots.subscribe();
                 let mut workers = worker::Workers::default();
                 if let Err(error) = workers.start(
                     self.proxy,
@@ -257,8 +268,14 @@ impl Gateway {
                         async {
                             match certificate_reloads {
                                 Some((settings, configs, reloads)) => {
-                                    tls::follow_reloads(settings, configs, reloads, stop.clone())
-                                        .await;
+                                    tls::follow_reloads(
+                                        settings,
+                                        configs,
+                                        reloads,
+                                        certificate_snapshots,
+                                        stop.clone(),
+                                    )
+                                    .await;
                                 }
                                 None => stop.cancelled().await,
                             }
