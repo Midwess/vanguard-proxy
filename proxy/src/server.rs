@@ -7,6 +7,8 @@ mod fixtures;
 mod http;
 mod logging;
 mod middleware;
+#[cfg(test)]
+mod persistence_tests;
 mod pipeline;
 mod plugins;
 mod repeats;
