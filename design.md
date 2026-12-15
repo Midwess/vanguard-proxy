@@ -62,6 +62,17 @@ The admin issues and renews certificates for the domains in `VANGUARD_TLS_DOMAIN
   - The results above were measured with glibc as the global allocator; re-measure them with jemalloc before relying on them. The idle `malloc_trim` task now reaches only memory that C code allocates with glibc.
 - **Measurement:** Measure the Vanguard release process, including its runtime, allocator, routing state, and PostgreSQL and middleware client pools. Exclude the separate PostgreSQL and middleware processes. Use process RSS and the OS-reported peak RSS where available. Dropping Rust allocations does not prove RSS fell; verify reclamation on the deployment target.
 
+## Container Image
+
+[`Dockerfile`](Dockerfile) builds `midwesshub/vanguard`; [`.github/workflows/release.yml`](.github/workflows/release.yml) publishes it on every push to `master` as `latest` and as the 7-character commit, for `linux/amd64` and `linux/arm64`.
+
+- **Contents:** `vanguard-proxy` (proxy and admin) and `migrate` in `/usr/local/bin`, on distroless `cc-debian13` (glibc, no shell), running as uid 65532. Listeners default to `[::]:8000` (proxy), `[::]:8001` (admin), and `[::]:8443` (HTTPS). Railway runs the start and pre-deploy commands in exec form, so `/usr/local/bin/migrate up` works as a pre-deploy command without a shell.
+- **Build:** the workspace release profile (fat LTO, one codegen unit), with the symbol table stripped. The image defaults to `opt-level` 3 for throughput, overriding the profile's `"s"`; build argument `OPT_LEVEL=s`, or the workflow's manual `opt_level` input, restores the measured memory profile.
+- **CPU:** each architecture builds on a native runner, Rust and C code tuned alike. `linux/amd64` targets `x86-64-v3` (AVX2, BMI2, FMA, MOVBE) and `linux/arm64` targets `neoverse-n1` (Armv8.2 with LSE atomics). A host without those features stops the gateway with SIGILL; build with `AMD64_CPU=x86-64-v2` or `ARM64_CPU=generic` for older hosts. Railway does not publish its CPU models.
+- **Publishing:** each architecture is pushed by digest, started against PostgreSQL (migrations, health, a 404 with no routes, exit 0 on SIGTERM), and only then tagged. Docker Hub credentials come from the organization secrets `DOCKER_HUB_USERNAME` and `DOCKER_HUB_ACCESS_TOKEN`.
+- **SDK:** the same workflow, in parallel with both image builds, publishes `vanguard-sdk` to crates.io when the version in `sdk/Cargo.toml` is not there yet, using the organization secret `CARGO_REGISTRY_TOKEN`. To release the SDK, raise that version. The package holds only `src/` and `HERO.md`; the tests and example need the workspace's admin crate.
+- **Not measured:** neither the CPU tuning nor `opt-level` 3 has been measured in this image, and the memory results above predate both jemalloc and this image.
+
 ## Service Registration and Storage
 
 - Provide a standalone Vanguard Rust SDK for service and middleware registration. The SDK owns the HTTP/JSON admin protocol and structured route types; callers do not need Hero or hand-written admin requests.
@@ -269,6 +280,7 @@ Use an allowlist of log fields. Prefer route names or patterns over raw URLs, an
 - Middleware callbacks: JSON over HTTP/1.1, signed with a per-binding secret (see Service Middleware). mTLS remains an option.
 - gRPC-Web: not in the initial release; requests pass through unchanged.
 - Release profile: `opt-level = "s"` for the memory targets, at 7–10% single-worker throughput; revisit if throughput per core becomes the constraint.
+- Published image: `opt-level` 3 (decided 2026-12-16). In the memory measurement, that build missed the one-second post-burst target by about 0.3 MB.
 
 ## Open Decisions
 

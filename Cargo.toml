@@ -16,6 +16,7 @@ resolver = "3"
 # Measured on Linux in research/measurements/2026-12-15-memory.md: whole-program LTO with
 # one codegen unit shrinks the binary from 14.1 MB to 6.9 MB, and opt-level "s" keeps
 # idle and post-burst RSS under 8 MB at a cost of 7-10% single-worker throughput.
+# The published container image overrides opt-level to 3 (Dockerfile, OPT_LEVEL).
 [profile.release]
 codegen-units = 1
 lto = "fat"

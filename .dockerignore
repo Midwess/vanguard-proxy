@@ -1,0 +1,13 @@
+# Only the Cargo workspace goes into the build context. No crate embeds Markdown.
+.git
+.github
+.dev
+.idea
+**/.DS_Store
+target
+docs
+research
+**/*.md
+compose.yaml
+Dockerfile
+.dockerignore
