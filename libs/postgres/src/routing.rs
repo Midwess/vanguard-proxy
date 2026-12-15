@@ -2,7 +2,10 @@
 
 use crate::{
     connect,
-    models::{caller_group_networks, plugins, routes, services},
+    models::{
+        caller_group_networks, plugins, replica_group_memberships, replica_groups, replicas,
+        routes, services,
+    },
     revision,
 };
 use sea_orm::{
@@ -13,6 +16,7 @@ use vanguard_config::DatabaseConfig;
 
 pub struct Reader(DatabaseConnection);
 
+#[derive(Default)]
 pub struct SnapshotRows {
     pub revision: i64,
     pub services: Vec<services::Model>,
@@ -20,6 +24,9 @@ pub struct SnapshotRows {
     /// Enabled plugins only.
     pub plugins: Vec<plugins::Model>,
     pub networks: Vec<caller_group_networks::Model>,
+    pub replica_groups: Vec<replica_groups::Model>,
+    pub memberships: Vec<replica_group_memberships::Model>,
+    pub replicas: Vec<replicas::Model>,
 }
 
 impl Reader {
@@ -50,6 +57,9 @@ impl Reader {
                 .all(&tx)
                 .await?,
             networks: caller_group_networks::Entity::find().all(&tx).await?,
+            replica_groups: replica_groups::Entity::find().all(&tx).await?,
+            memberships: replica_group_memberships::Entity::find().all(&tx).await?,
+            replicas: replicas::Entity::find().all(&tx).await?,
         };
         tx.commit().await?;
         Ok(Some(rows))

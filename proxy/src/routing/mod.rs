@@ -1,4 +1,5 @@
 mod refresh;
+mod replicas;
 mod snapshot;
 #[cfg(test)]
 mod tests;
@@ -8,6 +9,8 @@ use std::{cell::RefCell, rc::Rc, sync::Arc, thread};
 use tokio::sync::watch;
 
 pub use refresh::Reload;
+#[allow(unused_imports, reason = "used as forwarding lands")]
+pub use replicas::{Destination, Dial, Replica, ReplicaIndex, Scheme, Tier};
 pub use snapshot::{SelectedRoute, Snapshot};
 
 #[derive(Clone)]

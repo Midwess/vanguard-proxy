@@ -1,3 +1,4 @@
+use super::replicas::{Destination, Replica, ReplicaIndex, Tier};
 use crate::plugins::{self, CompiledPlugin, RoutePlugins};
 use hyper::{
     Method,
@@ -5,9 +6,15 @@ use hyper::{
     http::{request, uri::Authority},
 };
 use ipnetwork::IpNetwork;
-use std::{collections::HashMap, io, net::IpAddr, sync::Arc};
+use std::{
+    cmp::Reverse,
+    collections::{BTreeMap, HashMap},
+    io,
+    net::IpAddr,
+    sync::Arc,
+};
 use vanguard_postgres::{
-    models::{routes, services},
+    models::{replica_group_memberships, replica_groups, replicas, routes, services},
     routing::SnapshotRows,
 };
 
@@ -17,6 +24,7 @@ pub struct Snapshot {
     services: Box<[services::Model]>,
     routes: Box<[Route]>,
     networks: Box<[(IpNetwork, usize)]>,
+    replicas: Box<[Replica]>,
 }
 
 struct Route {
@@ -29,6 +37,8 @@ struct Route {
     headers: Box<[(HeaderName, Box<[HeaderValue]>)]>,
     caller_group: Option<usize>,
     plugins: RoutePlugins,
+    /// Replica tiers, highest priority first; empty tiers are omitted.
+    tiers: Box<[Tier]>,
 }
 
 pub struct Matched<'a> {
@@ -47,6 +57,16 @@ pub struct SelectedRoute {
 impl SelectedRoute {
     pub fn matched(&self) -> Matched<'_> {
         self.snapshot.matched(self.index)
+    }
+
+    /// The route's replica tiers, highest priority first.
+    pub fn tiers(&self) -> &[Tier] {
+        &self.snapshot.routes[self.index].tiers
+    }
+
+    /// A replica named by one of this route's tiers.
+    pub fn replica(&self, index: ReplicaIndex) -> &Replica {
+        &self.snapshot.replicas[index.get()]
     }
 }
 
@@ -86,6 +106,9 @@ impl Snapshot {
             }
         }
 
+        let (replicas, mut tiers) =
+            compile_tiers(&mut rows.replicas, &rows.replica_groups, &rows.memberships)?;
+
         rows.routes
             .sort_unstable_by(|a, b| b.priority.cmp(&a.priority).then_with(|| a.id.cmp(&b.id)));
         let routes = rows
@@ -107,7 +130,8 @@ impl Snapshot {
                     }
                     plugins.set(plugin);
                 }
-                Route::compile(route, service, caller_group, plugins)
+                let tiers = tiers.remove(&route.id).unwrap_or_default();
+                Route::compile(route, service, caller_group, plugins, tiers)
             })
             .collect::<io::Result<Box<[_]>>>()?;
         if !route_plugins.is_empty() {
@@ -119,6 +143,7 @@ impl Snapshot {
             services: rows.services.into_boxed_slice(),
             routes,
             networks: networks.into_boxed_slice(),
+            replicas,
         })
     }
 
@@ -174,6 +199,7 @@ impl Route {
         service: usize,
         caller_group: Option<usize>,
         plugins: RoutePlugins,
+        tiers: Box<[Tier]>,
     ) -> io::Result<Self> {
         let host = route
             .host
@@ -238,6 +264,7 @@ impl Route {
             headers,
             caller_group,
             plugins,
+            tiers,
         })
     }
 
@@ -278,6 +305,64 @@ fn matches_host(expected: &Authority, actual: &str) -> bool {
         actual.split_once(':').map_or(actual, |(host, _)| host)
     };
     expected.host().eq_ignore_ascii_case(hostname)
+}
+
+/// Parses every replica and groups each route's replicas into priority tiers.
+fn compile_tiers(
+    rows: &mut [replicas::Model],
+    groups: &[replica_groups::Model],
+    memberships: &[replica_group_memberships::Model],
+) -> io::Result<(Box<[Replica]>, HashMap<String, Box<[Tier]>>)> {
+    // Sorted so a tier lists its replicas in a stable order.
+    rows.sort_unstable_by(|a, b| (&a.service_id, &a.id).cmp(&(&b.service_id, &b.id)));
+    let mut indices = HashMap::with_capacity(rows.len());
+    let mut replicas = Vec::with_capacity(rows.len());
+    for (position, row) in rows.iter().enumerate() {
+        let weight = u32::try_from(row.weight)
+            .ok()
+            .filter(|weight| *weight > 0)
+            .ok_or_else(|| invalid("replica weight must be positive"))?;
+        replicas.push(Replica {
+            id: row.id.as_str().into(),
+            weight,
+            destination: Destination::parse(&row.url, row.ip)?,
+        });
+        indices.insert(
+            (row.service_id.as_str(), row.id.as_str()),
+            ReplicaIndex::new(position)?,
+        );
+    }
+
+    let groups: HashMap<&str, (&str, i32)> = groups
+        .iter()
+        .map(|group| (group.id.as_str(), (group.route_id.as_str(), group.priority)))
+        .collect();
+    let mut by_route: HashMap<&str, BTreeMap<Reverse<i32>, Vec<ReplicaIndex>>> = HashMap::new();
+    for member in memberships {
+        let &(route, priority) = groups
+            .get(member.replica_group_id.as_str())
+            .ok_or_else(|| invalid("membership references a missing replica group"))?;
+        let replica = *indices
+            .get(&(member.service_id.as_str(), member.replica_id.as_str()))
+            .ok_or_else(|| invalid("membership references a missing replica"))?;
+        by_route
+            .entry(route)
+            .or_default()
+            .entry(Reverse(priority))
+            .or_default()
+            .push(replica);
+    }
+    let tiers = by_route
+        .into_iter()
+        .map(|(route, tiers)| {
+            let tiers = tiers
+                .into_iter()
+                .map(|(Reverse(priority), replicas)| Tier::new(priority, replicas))
+                .collect();
+            (route.to_owned(), tiers)
+        })
+        .collect();
+    Ok((replicas.into_boxed_slice(), tiers))
 }
 
 fn invalid(message: &'static str) -> io::Error {

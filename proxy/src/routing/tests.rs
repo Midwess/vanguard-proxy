@@ -54,6 +54,7 @@ fn matches_priority_and_longest_cidr_without_leaking_a_group_rule() -> Result<()
                 caller_group_id: "partner".into(),
             },
         ],
+        ..Default::default()
     })?);
     let query = Request::builder()
         .method("POST")
@@ -98,6 +99,7 @@ fn rejects_an_invalid_candidate() {
         routes: vec![bad],
         plugins: Vec::new(),
         networks: Vec::new(),
+        ..Default::default()
     });
     assert!(result.is_err());
 }
@@ -146,6 +148,7 @@ mod plugins_per_route {
             ],
             plugins,
             networks: Vec::new(),
+            ..Default::default()
         })
         .map(Arc::new)
     }
@@ -252,6 +255,162 @@ mod plugins_per_route {
             ),
         ] {
             assert!(compile(vec![bad.clone()]).is_err(), "{bad:?} compiled");
+        }
+    }
+}
+
+mod tiers {
+    use super::*;
+    use crate::routing::{Dial, Scheme};
+    use vanguard_postgres::models::{replica_group_memberships, replica_groups, replicas};
+
+    fn group(id: &str, priority: i32) -> replica_groups::Model {
+        replica_groups::Model {
+            id: id.into(),
+            service_id: "service".into(),
+            route_id: "checkout".into(),
+            name: id.into(),
+            priority,
+        }
+    }
+
+    fn replica(id: &str, ip: Option<&str>, url: &str, weight: i32) -> replicas::Model {
+        replicas::Model {
+            service_id: "service".into(),
+            id: id.into(),
+            ip: ip.map(|ip| ip.parse().unwrap()),
+            url: url.into(),
+            weight,
+        }
+    }
+
+    fn member(replica: &str, group: &str) -> replica_group_memberships::Model {
+        replica_group_memberships::Model {
+            service_id: "service".into(),
+            replica_id: replica.into(),
+            replica_group_id: group.into(),
+        }
+    }
+
+    fn rows(replicas: Vec<replicas::Model>) -> SnapshotRows {
+        let mut checkout = route("checkout", "checkout", 0);
+        checkout.path_prefix = Some("/checkout".into());
+        let mut refunds = route("refunds", "refunds", 0);
+        refunds.path_prefix = Some("/refunds".into());
+        SnapshotRows {
+            revision: 4,
+            services: vec![service()],
+            routes: vec![checkout, refunds],
+            plugins: Vec::new(),
+            networks: Vec::new(),
+            replica_groups: vec![
+                group("primary", 10),
+                group("secondary", 10),
+                group("backup", 0),
+                group("empty", 20),
+            ],
+            memberships: vec![
+                member("r1", "primary"),
+                member("r1", "secondary"),
+                member("r2", "secondary"),
+                member("r3", "backup"),
+            ],
+            replicas,
+        }
+    }
+
+    fn standard_replicas() -> Vec<replicas::Model> {
+        vec![
+            replica("r1", Some("10.0.0.1/32"), "http://10.0.0.1:8080/", 1),
+            replica("r2", None, "https://replica.internal/api/", 3),
+            replica("r3", Some("10.0.0.3/32"), "grpc://10.0.0.3:50051/", 2),
+        ]
+    }
+
+    fn select(snapshot: &Arc<Snapshot>, path: &str) -> crate::routing::SelectedRoute {
+        let (request, ()) = Request::builder().uri(path).body(()).unwrap().into_parts();
+        snapshot
+            .select(&request, "192.0.2.1".parse().unwrap())
+            .unwrap()
+    }
+
+    #[test]
+    fn groups_at_one_priority_form_a_tier_counting_each_replica_once() {
+        let snapshot = Arc::new(Snapshot::compile(rows(standard_replicas())).unwrap());
+        let route = select(&snapshot, "/checkout");
+        let tiers: Vec<(i32, Vec<&str>)> = route
+            .tiers()
+            .iter()
+            .map(|tier| {
+                let ids = tier
+                    .replicas()
+                    .iter()
+                    .map(|&index| &*route.replica(index).id)
+                    .collect();
+                (tier.priority(), ids)
+            })
+            .collect();
+        assert_eq!(tiers, [(10, vec!["r1", "r2"]), (0, vec!["r3"])]);
+        assert!(select(&snapshot, "/refunds").tiers().is_empty());
+    }
+
+    #[test]
+    fn destinations_keep_the_url_authority_and_dial_the_stored_address() {
+        let snapshot = Arc::new(Snapshot::compile(rows(standard_replicas())).unwrap());
+        let route = select(&snapshot, "/checkout");
+        let find = |id: &str| {
+            route
+                .tiers()
+                .iter()
+                .flat_map(|tier| tier.replicas())
+                .map(|&index| route.replica(index))
+                .find(|replica| &*replica.id == id)
+                .unwrap()
+        };
+
+        let r1 = find("r1");
+        assert_eq!(r1.weight, 1);
+        assert_eq!(r1.destination.scheme, Scheme::Http);
+        assert_eq!(r1.destination.authority.as_str(), "10.0.0.1:8080");
+        assert_eq!(&*r1.destination.base_path, "");
+        assert_eq!(
+            r1.destination.dial,
+            Dial::Address("10.0.0.1:8080".parse().unwrap())
+        );
+
+        let r2 = find("r2");
+        assert_eq!(r2.destination.scheme, Scheme::Https);
+        assert_eq!(r2.destination.authority.as_str(), "replica.internal");
+        assert_eq!(&*r2.destination.base_path, "/api");
+        assert_eq!(
+            r2.destination.dial,
+            Dial::Name {
+                host: "replica.internal".into(),
+                port: 443
+            }
+        );
+
+        let r3 = find("r3");
+        assert_eq!(r3.destination.scheme, Scheme::Grpc);
+        assert_eq!(
+            r3.destination.dial,
+            Dial::Address("10.0.0.3:50051".parse().unwrap())
+        );
+    }
+
+    #[test]
+    fn rejects_replicas_that_cannot_be_dialed() {
+        for bad in [
+            replica("r1", None, "ftp://10.0.0.1/", 1),
+            replica("r1", None, "not a url", 1),
+            replica("r1", None, "http://10.0.0.1:8080/", 0),
+        ] {
+            let mut replicas = standard_replicas();
+            replicas[0] = bad.clone();
+            assert!(
+                Snapshot::compile(rows(replicas)).is_err(),
+                "{bad:?} compiled"
+            );
         }
     }
 }

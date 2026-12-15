@@ -57,6 +57,7 @@ fn pipeline() -> Rc<RequestPipeline> {
         }],
         plugins: Vec::new(),
         networks: Vec::new(),
+        ..Default::default()
     })
     .unwrap();
     let schedule = Orchestrator::new(orchestrator! {

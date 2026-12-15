@@ -85,6 +85,7 @@ pub(super) fn gateway(rows: Vec<PluginRow<'_>>) -> Rc<RequestPipeline> {
         routes: vec![route("a"), route("b")],
         plugins,
         networks: Vec::new(),
+        ..Default::default()
     })
     .expect("test snapshot compiles");
     let schedule =
