@@ -3423,6 +3423,9 @@ dependencies = [
  "actix-service",
  "actix-web",
  "base64 0.22.1",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
  "log",
  "sea-orm",
  "serde",
@@ -3434,6 +3437,7 @@ dependencies = [
  "url",
  "vanguard-config",
  "vanguard-connection",
+ "vanguard-plugins",
  "vanguard-postgres",
 ]
 

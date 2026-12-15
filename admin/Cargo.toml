@@ -23,4 +23,11 @@ ulid = "3"
 url = "2"
 vanguard-config = { path = "../libs/config" }
 vanguard-connection = { path = "../libs/connection", features = ["listener"] }
+vanguard-plugins = { path = "../libs/plugins" }
 vanguard-postgres = { path = "../libs/postgres" }
+
+[dev-dependencies]
+http-body-util = "0.1"
+hyper = { version = "1", default-features = false, features = ["client", "http1"] }
+hyper-util = { version = "0.1", default-features = false, features = ["tokio"] }
+tokio = { version = "1", default-features = false, features = ["macros", "net", "rt", "sync"] }
