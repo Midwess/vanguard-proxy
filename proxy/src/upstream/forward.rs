@@ -5,7 +5,7 @@
 
 use super::{
     headers::remove_hop_by_hop,
-    pool::{self, Origin, Pool, Protocol},
+    pool::{self, Origin, Pool, Protocol, Sender},
     timeouts::{ReadTimeout, timed_out},
 };
 use crate::{
@@ -63,38 +63,62 @@ impl std::fmt::Display for ForwardError {
     }
 }
 
-/// Forwards `parts` and `body` to `address`, a resolved address of `replica`.
-pub async fn forward(
+/// A connection ready to take one request; nothing has been sent on it for this request.
+pub struct Connection {
+    origin: Origin,
+    sender: Sender,
+}
+
+/// Takes a pooled connection to `address` or opens one. Failing here sends no request
+/// bytes, so the caller may try another address.
+pub async fn connect(
     pool: &RefCell<Pool>,
     route: &SelectedRoute,
     replica: &Replica,
     address: SocketAddr,
-    parts: request::Parts,
-    body: RequestBody,
-) -> Result<Response<ReadTimeout>, ForwardError> {
+) -> Result<Connection, ForwardError> {
     let protocol = match replica.destination.scheme {
         Scheme::Http => Protocol::Http1,
         Scheme::Grpc => Protocol::H2c,
         scheme @ (Scheme::Https | Scheme::Grpcs) => return Err(ForwardError::Unsupported(scheme)),
     };
-    let request = upstream_request(route, replica, protocol, parts, body)?;
     let service = route.matched().service;
-    let connect_timeout = millis(service.connect_timeout_ms);
-    let write_timeout = millis(service.write_timeout_ms);
-    let read_timeout = millis(service.read_timeout_ms);
-
     let origin = Origin { address, protocol };
     let checked_out = pool.borrow_mut().checkout(origin, Instant::now());
     let mut sender = match checked_out {
         Some(sender) => sender,
-        None => pool::connect(origin, connect_timeout, write_timeout)
-            .await
-            .map_err(|error| match error.kind() {
-                io::ErrorKind::TimedOut => ForwardError::Timeout,
-                _ => ForwardError::Connect(error),
-            })?,
+        None => pool::connect(
+            origin,
+            millis(service.connect_timeout_ms),
+            millis(service.write_timeout_ms),
+        )
+        .await
+        .map_err(|error| match error.kind() {
+            io::ErrorKind::TimedOut => ForwardError::Timeout,
+            _ => ForwardError::Connect(error),
+        })?,
     };
-    sender.ready().await.map_err(upstream_error)?;
+    // A pooled connection the upstream closed fails here, still before any bytes.
+    sender
+        .ready()
+        .await
+        .map_err(|error| ForwardError::Connect(io::Error::other(error)))?;
+    Ok(Connection { origin, sender })
+}
+
+/// Sends the request on `connection` and waits for the response head. Never retried:
+/// from here on the upstream may have received request bytes.
+pub async fn send(
+    pool: &RefCell<Pool>,
+    connection: Connection,
+    route: &SelectedRoute,
+    replica: &Replica,
+    parts: request::Parts,
+    body: RequestBody,
+) -> Result<Response<ReadTimeout>, ForwardError> {
+    let Connection { origin, mut sender } = connection;
+    let request = upstream_request(route, replica, origin.protocol, parts, body)?;
+    let read_timeout = millis(route.matched().service.read_timeout_ms);
     let response = sender.send(request);
     // HTTP/1.1 connections become ready again when this response's body ends.
     pool.borrow_mut().checkin(origin, sender, Instant::now());
@@ -108,6 +132,13 @@ pub async fn forward(
         head,
         ReadTimeout::new(body, read_timeout),
     ))
+}
+
+impl ForwardError {
+    /// Whether the failure happened before any request byte reached the upstream.
+    pub fn before_sending(&self) -> bool {
+        matches!(self, ForwardError::Connect(_) | ForwardError::Timeout)
+    }
 }
 
 /// A blocked write (the write timeout) is a timeout, like nginx's; anything else is a

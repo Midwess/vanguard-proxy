@@ -8,7 +8,7 @@ use crate::{
 };
 use hyper::StatusCode;
 use sec::{Flow, Mut, Read, Res};
-use std::{cell::RefCell, sync::Arc};
+use std::{cell::RefCell, net::SocketAddr, sync::Arc};
 
 /// Chooses a replica by tier and weight, then one of its addresses.
 pub async fn select(
@@ -24,13 +24,14 @@ pub async fn select(
         return Ok(Flow::Stop);
     };
     let book = Arc::clone(&addresses.borrow());
-    let picked = balancer
-        .borrow_mut()
-        .pick(route, |index| reachable(route.replica(index), &book));
+    let untried = |address: SocketAddr| !target.tried(address);
+    let picked = balancer.borrow_mut().pick(route, |index| {
+        reachable(route.replica(index), &book, untried)
+    });
     let chosen = picked.and_then(|index| {
         cursors
             .borrow_mut()
-            .next(route.replica(index), &book, |_| true)
+            .next(route.replica(index), &book, untried)
             .map(|address| (index, address))
     });
     let Some((index, address)) = chosen else {
@@ -43,10 +44,13 @@ pub async fn select(
     Ok(Flow::Continue)
 }
 
-/// Whether the replica has an address to dial at all.
-fn reachable(replica: &Replica, book: &AddressBook) -> bool {
+/// Whether the replica has an address this request may still dial.
+fn reachable(replica: &Replica, book: &AddressBook, eligible: impl Fn(SocketAddr) -> bool) -> bool {
     match &replica.destination.dial {
-        Dial::Address(_) => true,
-        Dial::Name { host, .. } => !book.addresses(host).is_empty(),
+        Dial::Address(address) => eligible(*address),
+        Dial::Name { host, port } => book
+            .addresses(host)
+            .iter()
+            .any(|ip| eligible(SocketAddr::new(*ip, *port))),
     }
 }

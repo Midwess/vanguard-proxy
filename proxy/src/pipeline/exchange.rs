@@ -168,17 +168,33 @@ impl Termination {
     }
 }
 
-/// The replica and address chosen in the `Balance` phase.
+/// The replica and address chosen in the `Balance` phase, and the addresses this request
+/// already failed to connect to.
 #[derive(Default)]
-pub struct UpstreamTarget(Option<(ReplicaIndex, SocketAddr)>);
+pub struct UpstreamTarget {
+    chosen: Option<(ReplicaIndex, SocketAddr)>,
+    /// Allocated only when a connection attempt fails.
+    tried: Vec<SocketAddr>,
+}
 
 impl UpstreamTarget {
     pub fn set(&mut self, replica: ReplicaIndex, address: SocketAddr) {
-        self.0 = Some((replica, address));
+        self.chosen = Some((replica, address));
     }
 
     pub fn get(&self) -> Option<(ReplicaIndex, SocketAddr)> {
-        self.0
+        self.chosen
+    }
+
+    /// Forgets the current choice and excludes its address from the next `Balance`.
+    pub fn reject_current(&mut self) {
+        if let Some((_, address)) = self.chosen.take() {
+            self.tried.push(address);
+        }
+    }
+
+    pub fn tried(&self, address: SocketAddr) -> bool {
+        self.tried.contains(&address)
     }
 }
 

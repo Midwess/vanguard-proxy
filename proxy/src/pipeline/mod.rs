@@ -17,7 +17,7 @@ use crate::{
     body::{Completion, OpenExchange, RequestBody, ResponseBody},
     routing::Router,
     upstream::{
-        forward::{ForwardError, forward},
+        forward::{self, ForwardError},
         headers::remove_hop_by_hop,
         pool::Pool,
     },
@@ -172,20 +172,67 @@ impl RequestPipeline {
                 _ => (None, None),
             }
         };
-        let (Some(route), Some((replica, address))) = (route, target) else {
+        let (Some(route), Some(mut target)) = (route, target) else {
             ::log::error!(event = "proxy.pipeline_failed", error = "no phase produced a response"; "request pipeline failed");
             return Err(ForwardError::InvalidTarget);
+        };
+        let world = self.router.world();
+        let pool = world
+            .resource::<RefCell<Pool>>()
+            .map_err(|_| ForwardError::InvalidTarget)?;
+        let retries = u16::try_from(route.matched().service.retries).unwrap_or(0);
+        let mut attempt = 0;
+        let connection = loop {
+            let (replica, address) = target;
+            let failure =
+                match forward::connect(&pool, &route, route.replica(replica), address).await {
+                    Ok(connection) => break connection,
+                    Err(failure) => failure,
+                };
+            let matched = route.matched();
+            ::log::warn!(event = "proxy.upstream_connect_failed", service = matched.service.name.as_str(), route = matched.route, address:% = address, attempt = attempt, error:% = failure; "could not connect to upstream replica");
+            if !failure.before_sending() || attempt >= retries {
+                return Err(failure);
+            }
+            attempt += 1;
+            // Nothing was sent: let Balance choose again without this address.
+            if let Ok(mut current) = exchange.write::<UpstreamTarget>() {
+                current.reject_current();
+            }
+            if self
+                .schedule
+                .dispatch(&Phase::Balance, exchange, world)
+                .await
+                .is_err()
+            {
+                return Err(failure);
+            }
+            let next = exchange.read::<UpstreamTarget>().ok().and_then(|t| t.get());
+            match next {
+                Some(next) => target = next,
+                None => {
+                    // No candidate is left; the last connect failure decides the status.
+                    if let Ok(mut local) = exchange.write::<LocalResponse>() {
+                        local.take();
+                    }
+                    return Err(failure);
+                }
+            }
         };
         let parts = match exchange.write::<RequestHead>() {
             Ok(mut head) => head.take_parts(),
             Err(_) => return Err(ForwardError::InvalidTarget),
         };
-        let pool = self
-            .router
-            .world()
-            .resource::<RefCell<Pool>>()
-            .map_err(|_| ForwardError::InvalidTarget)?;
-        forward(&pool, &route, route.replica(replica), address, parts, body).await
+        let (replica, _) = target;
+        forward::send(
+            &pool,
+            connection,
+            &route,
+            route.replica(replica),
+            parts,
+            body,
+        )
+        .await
     }
 
     /// Stores the response head in the exchange, lets `Response` handlers edit it for a

@@ -391,3 +391,166 @@ mod timeouts {
             .await;
     }
 }
+
+mod retries {
+    use super::*;
+
+    fn closed_port() -> SocketAddr {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.local_addr().unwrap()
+    }
+
+    /// Route `/r` with replicas `(url, group priority)`, each in a group per priority.
+    fn gateway(replicas_by_priority: &[(String, i32)], retries: i16) -> Rc<RequestPipeline> {
+        let mut rows = SnapshotRows {
+            revision: 1,
+            services: vec![vanguard_postgres::models::services::Model {
+                retries,
+                connect_timeout_ms: 500,
+                ..crate::fixtures::service()
+            }],
+            routes: vec![routes::Model {
+                id: "r".into(),
+                path_prefix: Some("/r".into()),
+                ..crate::fixtures::route()
+            }],
+            ..Default::default()
+        };
+        for (index, (url, priority)) in replicas_by_priority.iter().enumerate() {
+            let group = format!("g{priority}");
+            if !rows.replica_groups.iter().any(|g| g.id == group) {
+                rows.replica_groups.push(replica_groups::Model {
+                    id: group.clone(),
+                    service_id: "service".into(),
+                    route_id: "r".into(),
+                    name: group.clone(),
+                    priority: *priority,
+                });
+            }
+            let id = format!("replica-{index}");
+            rows.replicas.push(replicas::Model {
+                service_id: "service".into(),
+                id: id.clone(),
+                ip: None,
+                url: url.clone(),
+                weight: 1,
+            });
+            rows.memberships.push(replica_group_memberships::Model {
+                service_id: "service".into(),
+                replica_id: id,
+                replica_group_id: group,
+            });
+        }
+        let router = Router::new(Arc::new(Snapshot::compile(rows).unwrap()));
+        Rc::new(RequestPipeline::new(router).unwrap())
+    }
+
+    #[tokio::test]
+    async fn a_refused_replica_falls_over_to_another_in_the_same_tier() {
+        LocalSet::new()
+            .run_until(async {
+                let upstream = TestUpstream::start(Speaks::Http1, Duration::ZERO).await;
+                // The refusing replica sorts first, so the first pick dials it.
+                let gateway = gateway(
+                    &[
+                        (format!("http://{}/", closed_port()), 0),
+                        (format!("http://{}/", upstream.addr), 0),
+                    ],
+                    5,
+                );
+                for _ in 0..4 {
+                    assert_eq!(send(&gateway, get("/r")).await.status, StatusCode::OK);
+                }
+                assert_eq!(upstream.observed.requests.get(), 4);
+            })
+            .await;
+    }
+
+    #[tokio::test]
+    async fn a_refused_tier_falls_over_to_a_lower_tier() {
+        LocalSet::new()
+            .run_until(async {
+                let backup = TestUpstream::start(Speaks::Http1, Duration::ZERO).await;
+                let gateway = gateway(
+                    &[
+                        (format!("http://{}/", closed_port()), 10),
+                        (format!("http://{}/", backup.addr), 0),
+                    ],
+                    5,
+                );
+                assert_eq!(send(&gateway, get("/r")).await.status, StatusCode::OK);
+                assert_eq!(backup.observed.requests.get(), 1);
+            })
+            .await;
+    }
+
+    #[tokio::test]
+    async fn zero_retries_or_no_candidates_left_answers_502() {
+        LocalSet::new()
+            .run_until(async {
+                let upstream = TestUpstream::start(Speaks::Http1, Duration::ZERO).await;
+                let no_retries = gateway(
+                    &[
+                        (format!("http://{}/", closed_port()), 0),
+                        (format!("http://{}/", upstream.addr), 0),
+                    ],
+                    0,
+                );
+                assert_eq!(
+                    send(&no_retries, get("/r")).await.status,
+                    StatusCode::BAD_GATEWAY
+                );
+
+                let all_refuse = gateway(
+                    &[
+                        (format!("http://{}/", closed_port()), 0),
+                        (format!("http://{}/", closed_port()), 0),
+                    ],
+                    5,
+                );
+                assert_eq!(
+                    send(&all_refuse, get("/r")).await.status,
+                    StatusCode::BAD_GATEWAY
+                );
+            })
+            .await;
+    }
+
+    #[tokio::test]
+    async fn a_failure_after_the_request_was_sent_is_not_retried() {
+        LocalSet::new()
+            .run_until(async {
+                // Reads the request, then drops the connection without answering.
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let addr = listener.local_addr().unwrap();
+                let accepted = Rc::new(std::cell::Cell::new(0));
+                let counted = Rc::clone(&accepted);
+                tokio::task::spawn_local(async move {
+                    while let Ok((mut stream, _)) = listener.accept().await {
+                        counted.set(counted.get() + 1);
+                        let mut buffer = [0; 1024];
+                        let _ = tokio::io::AsyncReadExt::read(&mut stream, &mut buffer).await;
+                    }
+                });
+                let backup = TestUpstream::start(Speaks::Http1, Duration::ZERO).await;
+                let gateway = gateway(
+                    &[
+                        (format!("http://{addr}/"), 10),
+                        (format!("http://{}/", backup.addr), 0),
+                    ],
+                    5,
+                );
+                assert_eq!(
+                    send(&gateway, get("/r")).await.status,
+                    StatusCode::BAD_GATEWAY
+                );
+                assert_eq!(accepted.get(), 1);
+                assert_eq!(
+                    backup.observed.requests.get(),
+                    0,
+                    "the request was replayed"
+                );
+            })
+            .await;
+    }
+}
