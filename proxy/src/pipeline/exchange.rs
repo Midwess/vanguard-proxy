@@ -5,26 +5,72 @@ use crate::{
     routing::{Listener, ReplicaIndex, SelectedRoute},
 };
 use hyper::{
-    HeaderMap, Method, StatusCode,
+    HeaderMap, Method, StatusCode, Version,
     body::Bytes,
     header::{CONTENT_TYPE, HeaderValue},
     http::request,
 };
 use std::{
+    cell::Cell,
+    fmt,
     net::{IpAddr, SocketAddr},
     time::Instant,
 };
 
 /// The client's request head, moved out of Hyper's request without copying headers.
 /// The body never enters the exchange; it stays with the forwarder. When the request is
-/// forwarded, `parts` moves into the upstream request; `method` stays for logging.
+/// forwarded, `parts` moves into the upstream request; `method` and `version` stay for
+/// logging.
 pub struct RequestHead {
     pub parts: request::Parts,
     pub peer: IpAddr,
     pub listener: Listener,
     /// Changes plugins made to the upstream request beyond its method and headers.
     pub rewrite: UpstreamRewrite,
+    /// The gateway's own ID for this request, for logs.
+    pub id: RequestId,
     method: Method,
+    version: Version,
+}
+
+/// The gateway's ID for one request: 32 lowercase hex digits, like Kong's `request_id`.
+/// Request headers carry it only through the `correlation-id` plugin.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RequestId {
+    worker: u64,
+    sequence: u64,
+}
+
+impl fmt::Display for RequestId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{:016x}{:016x}", self.worker, self.sequence)
+    }
+}
+
+/// Issues request IDs on one worker: a random prefix chosen at start and a counter, so
+/// IDs stay unique across workers and restarts without drawing randomness per request.
+pub struct RequestIds {
+    worker: u64,
+    next: Cell<u64>,
+}
+
+impl RequestIds {
+    pub fn new() -> Self {
+        let (worker, _) = uuid::Uuid::new_v4().as_u64_pair();
+        Self {
+            worker,
+            next: Cell::new(0),
+        }
+    }
+
+    pub fn next(&self) -> RequestId {
+        let sequence = self.next.get();
+        self.next.set(sequence.wrapping_add(1));
+        RequestId {
+            worker: self.worker,
+            sequence,
+        }
+    }
 }
 
 /// Upstream path and host set by a plugin, applied when the forwarder builds the request.
@@ -54,19 +100,27 @@ impl From<IpAddr> for Client {
 }
 
 impl RequestHead {
-    pub fn new(parts: request::Parts, client: Client) -> Self {
+    pub fn new(parts: request::Parts, client: Client, id: RequestId) -> Self {
         let method = parts.method.clone();
+        let version = parts.version;
         Self {
             parts,
             peer: client.peer,
             listener: client.listener,
             rewrite: UpstreamRewrite::default(),
+            id,
             method,
+            version,
         }
     }
 
     pub fn method(&self) -> &Method {
         &self.method
+    }
+
+    /// The client's HTTP version, kept after the head is forwarded.
+    pub fn version(&self) -> Version {
+        self.version
     }
 
     /// Moves the head out for the upstream request, leaving an empty one behind.
@@ -192,28 +246,61 @@ pub enum Outcome {
     UpstreamError,
 }
 
-impl Outcome {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Outcome::Finished => "finished",
-            Outcome::ClientGone => "client_gone",
-            Outcome::UpstreamError => "upstream_error",
-        }
-    }
+/// What produced the response the client received.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Answer {
+    /// The upstream's response.
+    Upstream,
+    /// Vanguard answered: no route, a plugin, or no available replica.
+    #[default]
+    Gateway,
+    /// The upstream sent no response head within the read timeout (`504`).
+    Timeout,
+    /// No upstream response: the connection or exchange failed (`502`).
+    UpstreamFailed,
 }
 
-/// Set once by the response body observer before the `Log` phase runs.
+/// How the exchange ended: what answered, the downstream outcome, and the final gRPC
+/// status. The pipeline records the answer; the response body observer records the rest
+/// before the `Log` phase runs.
 #[derive(Default)]
-pub struct Termination(Option<Outcome>);
+pub struct Termination {
+    outcome: Option<Outcome>,
+    answer: Answer,
+    grpc_status: Option<u32>,
+}
 
 impl Termination {
     pub fn set(&mut self, outcome: Outcome) {
-        self.0 = Some(outcome);
+        self.outcome = Some(outcome);
     }
 
     /// The recorded outcome; `Log` handlers only run after it is set.
     pub fn outcome(&self) -> Outcome {
-        self.0.unwrap_or(Outcome::Finished)
+        self.outcome.unwrap_or(Outcome::Finished)
+    }
+
+    pub fn answered(&mut self, answer: Answer) {
+        self.answer = answer;
+    }
+
+    pub fn answer(&self) -> Answer {
+        self.answer
+    }
+
+    /// Keeps a `grpc-status` value, from a trailers-only head or the trailers. Values
+    /// that are not a decimal number are ignored.
+    pub fn grpc_status_from(&mut self, value: &HeaderValue) {
+        let digits = value.as_bytes();
+        if (1..=10).contains(&digits.len()) && digits.iter().all(u8::is_ascii_digit) {
+            self.grpc_status = std::str::from_utf8(digits)
+                .ok()
+                .and_then(|text| text.parse().ok());
+        }
+    }
+
+    pub fn grpc_status(&self) -> Option<u32> {
+        self.grpc_status
     }
 }
 

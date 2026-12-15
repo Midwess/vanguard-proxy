@@ -6,6 +6,8 @@
 pub(crate) mod balance;
 pub(crate) mod exchange;
 pub(crate) mod log;
+#[cfg(test)]
+mod log_tests;
 mod phase;
 pub(crate) mod route;
 #[cfg(test)]
@@ -24,8 +26,8 @@ use crate::{
     },
 };
 use exchange::{
-    LocalReply, LocalResponse, MatchedRoute, Outcome, PluginState, RequestHead, RequestTimings,
-    ResponseHead, Termination, UpstreamTarget,
+    Answer, LocalReply, LocalResponse, MatchedRoute, Outcome, PluginState, RequestHead, RequestIds,
+    RequestTimings, ResponseHead, Termination, UpstreamTarget,
 };
 use futures_util::FutureExt;
 use http_body_util::Full;
@@ -71,6 +73,8 @@ macro_rules! schedule {
 pub(crate) use schedule;
 
 /// Phases that run before a response exists, in order, until one answers locally.
+const GRPC_STATUS: &str = "grpc-status";
+
 const REQUEST_PHASES: [Phase; 3] = [Phase::Route, Phase::Access, Phase::Balance];
 
 pub type Body = Completion<ResponseBody>;
@@ -78,6 +82,7 @@ pub type Body = Completion<ResponseBody>;
 pub struct RequestPipeline {
     schedule: Orchestrator,
     router: Router,
+    ids: RequestIds,
 }
 
 impl RequestPipeline {
@@ -88,7 +93,11 @@ impl RequestPipeline {
     }
 
     pub(crate) fn with_schedule(router: Router, schedule: Orchestrator) -> Self {
-        Self { schedule, router }
+        Self {
+            schedule,
+            router,
+            ids: RequestIds::new(),
+        }
     }
 
     #[cfg(test)]
@@ -110,7 +119,7 @@ impl RequestPipeline {
         let head_only = parts.method == Method::HEAD;
         let mut components = Components::default();
         components.insert_bundle((
-            RequestHead::new(parts, client),
+            RequestHead::new(parts, client, self.ids.next()),
             MatchedRoute::default(),
             LocalResponse::default(),
             ResponseHead::default(),
@@ -148,8 +157,8 @@ impl RequestPipeline {
                 break;
             }
         }
-        let (head, body) = match reply {
-            Some(reply) => local(reply),
+        let (answer, (head, body)) = match reply {
+            Some(reply) => (Answer::Gateway, local(reply)),
             None => match self.forward(exchange, body).await {
                 Ok(response) => {
                     let (parts, body) = response.into_parts();
@@ -157,11 +166,20 @@ impl RequestPipeline {
                         status: parts.status,
                         headers: parts.headers,
                     };
-                    (head, ResponseBody::Upstream(body))
+                    (Answer::Upstream, (head, ResponseBody::Upstream(body)))
                 }
-                Err(error) => local(forward_error(error)),
+                Err(error) => (answer_for(&error), local(forward_error(error))),
             },
         };
+        if let Ok(mut termination) = exchange.write::<Termination>() {
+            termination.answered(answer);
+            // A trailers-only gRPC response carries its status in the head.
+            if answer == Answer::Upstream
+                && let Some(status) = head.headers.get(GRPC_STATUS)
+            {
+                termination.grpc_status_from(status);
+            }
+        }
 
         let (status, headers) = self.respond(exchange, head).await;
         let mut response = Response::new(Completion::new(body, open));
@@ -325,6 +343,16 @@ fn local(reply: LocalReply) -> (ResponseHead, ResponseBody) {
         headers: reply.headers,
     };
     (head, ResponseBody::Local(Full::new(reply.body)))
+}
+
+fn answer_for(error: &ForwardError) -> Answer {
+    match error {
+        ForwardError::Timeout => Answer::Timeout,
+        ForwardError::Connect(_)
+        | ForwardError::Upstream(_)
+        | ForwardError::Unsupported(_)
+        | ForwardError::InvalidTarget => Answer::UpstreamFailed,
+    }
 }
 
 /// Kong's local responses for upstream failures.

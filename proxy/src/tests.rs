@@ -45,7 +45,8 @@ impl log::Log for RequestThreads {
                 .key_values()
                 .get(log::kv::Key::from("route"))
                 .map(|route| route.to_string());
-            if matches!(route.as_deref(), Some("orders" | "")) {
+            // Unmatched requests have no `route` field.
+            if matches!(route.as_deref(), Some("orders") | None) {
                 self.completions.fetch_add(1, Ordering::Relaxed);
             }
             return;

@@ -318,6 +318,7 @@ mod tiers {
             services: vec![service()],
             routes: vec![checkout, refunds],
             plugins: Vec::new(),
+            caller_groups: Vec::new(),
             networks: Vec::new(),
             replica_groups: vec![
                 group("primary", 10),

@@ -3,8 +3,8 @@
 use crate::{
     connect,
     models::{
-        caller_group_networks, plugins, replica_group_memberships, replica_groups, replicas,
-        routes, services,
+        caller_group_networks, caller_groups, plugins, replica_group_memberships, replica_groups,
+        replicas, routes, services,
     },
     revision,
 };
@@ -23,6 +23,8 @@ pub struct SnapshotRows {
     pub routes: Vec<routes::Model>,
     /// Enabled plugins only.
     pub plugins: Vec<plugins::Model>,
+    /// Names for logs; classification uses `networks`.
+    pub caller_groups: Vec<caller_groups::Model>,
     pub networks: Vec<caller_group_networks::Model>,
     pub replica_groups: Vec<replica_groups::Model>,
     pub memberships: Vec<replica_group_memberships::Model>,
@@ -56,6 +58,7 @@ impl Reader {
                 .filter(plugins::Column::Enabled.eq(true))
                 .all(&tx)
                 .await?,
+            caller_groups: caller_groups::Entity::find().all(&tx).await?,
             networks: caller_group_networks::Entity::find().all(&tx).await?,
             replica_groups: replica_groups::Entity::find().all(&tx).await?,
             memberships: replica_group_memberships::Entity::find().all(&tx).await?,

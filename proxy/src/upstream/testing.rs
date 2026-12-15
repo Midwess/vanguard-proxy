@@ -82,12 +82,17 @@ pub type DescribedBody = StreamBody<
 >;
 
 /// Answers with a JSON description; a request with `x-want-trailers` also gets
-/// `grpc-status: 0` trailers, the way a gRPC server ends a call. With `x-stall-ms`, the
+/// `grpc-status: 0` trailers, the way a gRPC server ends a call, and one with
+/// `x-want-grpc-status` gets trailers with that status. With `x-stall-ms`, the
 /// body's first frame is followed by a pause that long before the final frame. With
 /// `x-want-status`, the response has that status.
 async fn describe(request: Request<hyper::body::Incoming>) -> Response<DescribedBody> {
     let (head, body) = request.into_parts();
-    let want_trailers = head.headers.contains_key("x-want-trailers");
+    let grpc_status = head.headers.get("x-want-grpc-status").cloned().or_else(|| {
+        head.headers
+            .contains_key("x-want-trailers")
+            .then(|| HeaderValue::from_static("0"))
+    });
     let status = head
         .headers
         .get("x-want-status")
@@ -125,9 +130,9 @@ async fn describe(request: Request<hyper::body::Incoming>) -> Response<Described
     if stall.is_some() {
         frames.push(Ok(Frame::data(Bytes::from_static(b" "))));
     }
-    if want_trailers {
+    if let Some(status) = grpc_status {
         let mut trailers = HeaderMap::new();
-        trailers.insert("grpc-status", HeaderValue::from_static("0"));
+        trailers.insert("grpc-status", status);
         trailers.insert("grpc-message", HeaderValue::from_static("done"));
         frames.push(Ok(Frame::trailers(trailers)));
     }

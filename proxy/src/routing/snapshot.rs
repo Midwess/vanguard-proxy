@@ -24,6 +24,8 @@ pub struct Snapshot {
     services: Box<[services::Model]>,
     routes: Box<[Route]>,
     networks: Box<[(IpNetwork, usize)]>,
+    /// Caller-group names by the index `networks` maps to, for logs.
+    caller_groups: Box<[Box<str>]>,
     replicas: Box<[Replica]>,
 }
 
@@ -61,6 +63,8 @@ pub struct Matched<'a> {
 pub struct SelectedRoute {
     snapshot: Arc<Snapshot>,
     index: usize,
+    /// The client's caller group, whether or not the route requires one.
+    caller_group: Option<usize>,
 }
 
 impl SelectedRoute {
@@ -75,6 +79,12 @@ impl SelectedRoute {
 
     pub fn snapshot(&self) -> &Snapshot {
         &self.snapshot
+    }
+
+    /// The name of the client's caller group, if its address is in one.
+    pub fn caller_group(&self) -> Option<&str> {
+        let index = self.caller_group?;
+        self.snapshot.caller_groups.get(index).map(AsRef::as_ref)
     }
 
     /// The route's replica tiers, highest priority first.
@@ -96,11 +106,21 @@ impl Snapshot {
             .enumerate()
             .map(|(index, service)| (service.id.as_str(), index))
             .collect();
+        let names: HashMap<_, _> = rows
+            .caller_groups
+            .iter()
+            .map(|group| (group.id.as_str(), group.name.as_str()))
+            .collect();
         let mut groups = HashMap::new();
+        let mut caller_groups = Vec::new();
         let mut networks = Vec::with_capacity(rows.networks.len());
         for row in rows.networks {
             let next = groups.len();
-            let group = *groups.entry(row.caller_group_id).or_insert(next);
+            let group = *groups.entry(row.caller_group_id).or_insert_with_key(|id| {
+                let name = names.get(id.as_str()).copied().unwrap_or(id.as_str());
+                caller_groups.push(Box::from(name));
+                next
+            });
             networks.push((row.network, group));
         }
         // Lookup stops at the first matching network; more specific CIDRs must come first.
@@ -161,6 +181,7 @@ impl Snapshot {
             services: rows.services.into_boxed_slice(),
             routes,
             networks: networks.into_boxed_slice(),
+            caller_groups: caller_groups.into_boxed_slice(),
             replicas,
         })
     }
@@ -227,6 +248,7 @@ impl Snapshot {
         Some(SelectedRoute {
             snapshot: Arc::clone(self),
             index,
+            caller_group,
         })
     }
 

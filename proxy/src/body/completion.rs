@@ -1,6 +1,6 @@
 use crate::pipeline::{
     RequestPipeline,
-    exchange::{Outcome, ResponseHead},
+    exchange::{Outcome, ResponseHead, Termination},
 };
 use hyper::{
     StatusCode,
@@ -41,6 +41,16 @@ impl OpenExchange {
         self.components
             .as_mut()
             .expect("an open exchange owns its components until it ends")
+    }
+
+    /// Keeps the final gRPC status from the response trailers.
+    fn trailers(&mut self, trailers: &hyper::HeaderMap) {
+        if let Some(status) = trailers.get("grpc-status")
+            && let Some(components) = &self.components
+            && let Ok(mut termination) = components.write::<Termination>()
+        {
+            termination.grpc_status_from(status);
+        }
     }
 
     fn finish(&mut self, outcome: Outcome) {
@@ -90,7 +100,12 @@ impl<B: Body + Unpin> Body for Completion<B> {
         match &frame {
             Poll::Ready(None) => this.exchange.finish(Outcome::Finished),
             Poll::Ready(Some(Err(_))) => this.exchange.finish(Outcome::UpstreamError),
-            Poll::Ready(Some(Ok(_))) | Poll::Pending => {}
+            Poll::Ready(Some(Ok(frame))) => {
+                if let Some(trailers) = frame.trailers_ref() {
+                    this.exchange.trailers(trailers);
+                }
+            }
+            Poll::Pending => {}
         }
         frame
     }
