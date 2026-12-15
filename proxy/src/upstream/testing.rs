@@ -97,16 +97,17 @@ async fn describe(request: Request<hyper::body::Incoming>) -> Response<Described
         .await
         .map(|b| b.to_bytes())
         .unwrap_or_default();
-    let headers: serde_json::Map<String, serde_json::Value> = head
-        .headers
-        .iter()
-        .map(|(name, value)| {
-            (
-                name.as_str().to_owned(),
-                value.to_str().unwrap_or("<binary>").into(),
-            )
-        })
-        .collect();
+    // Repeated headers are reported joined with ", ".
+    let mut headers = serde_json::Map::new();
+    for name in head.headers.keys() {
+        let values: Vec<&str> = head
+            .headers
+            .get_all(name)
+            .iter()
+            .map(|value| value.to_str().unwrap_or("<binary>"))
+            .collect();
+        headers.insert(name.as_str().to_owned(), values.join(", ").into());
+    }
     let description = serde_json::json!({
         "method": head.method.as_str(),
         "uri": head.uri.to_string(),

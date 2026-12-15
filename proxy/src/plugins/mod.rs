@@ -8,6 +8,7 @@ pub(crate) mod cors;
 pub(crate) mod ip_restriction;
 pub(crate) mod rate_limiting;
 pub(crate) mod request_size;
+pub(crate) mod request_transformer;
 #[cfg(test)]
 mod tests;
 
@@ -25,6 +26,7 @@ pub struct RoutePlugins {
     ip_restriction: Option<Arc<ip_restriction::Compiled>>,
     request_size: Option<Arc<request_size::Compiled>>,
     rate_limiting: Option<Arc<rate_limiting::Compiled>>,
+    request_transformer: Option<Arc<request_transformer::Compiled>>,
 }
 
 impl RoutePlugins {
@@ -35,6 +37,7 @@ impl RoutePlugins {
         ip_restriction: None,
         request_size: None,
         rate_limiting: None,
+        request_transformer: None,
     };
 
     pub fn correlation_id(&self) -> Option<&correlation_id::Compiled> {
@@ -57,6 +60,10 @@ impl RoutePlugins {
         self.rate_limiting.as_deref()
     }
 
+    pub fn request_transformer(&self) -> Option<&request_transformer::Compiled> {
+        self.request_transformer.as_deref()
+    }
+
     /// Installs a plugin, replacing any plugin of the same name.
     pub fn set(&mut self, plugin: CompiledPlugin) {
         match plugin {
@@ -65,6 +72,7 @@ impl RoutePlugins {
             CompiledPlugin::IpRestriction(config) => self.ip_restriction = Some(config),
             CompiledPlugin::RequestSize(config) => self.request_size = Some(config),
             CompiledPlugin::RateLimiting(config) => self.rate_limiting = Some(config),
+            CompiledPlugin::RequestTransformer(config) => self.request_transformer = Some(config),
         }
     }
 }
@@ -77,6 +85,7 @@ pub enum CompiledPlugin {
     IpRestriction(Arc<ip_restriction::Compiled>),
     RequestSize(Arc<request_size::Compiled>),
     RateLimiting(Arc<rate_limiting::Compiled>),
+    RequestTransformer(Arc<request_transformer::Compiled>),
 }
 
 /// Registers per-worker plugin state (counters, generators) in the worker's SEC world.
@@ -106,5 +115,8 @@ pub fn compile(id: &str, name: &str, config: &Value) -> io::Result<CompiledPlugi
         PluginConfig::RateLimiting(config) => {
             CompiledPlugin::RateLimiting(Arc::new(rate_limiting::Compiled::new(id, &config)?))
         }
+        PluginConfig::RequestTransformer(config) => CompiledPlugin::RequestTransformer(Arc::new(
+            request_transformer::Compiled::new(&config)?,
+        )),
     })
 }

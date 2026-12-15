@@ -22,7 +22,18 @@ pub struct RequestHead {
     pub parts: request::Parts,
     pub peer: IpAddr,
     pub listener: Listener,
+    /// Changes plugins made to the upstream request beyond its method and headers.
+    pub rewrite: UpstreamRewrite,
     method: Method,
+}
+
+/// Upstream path and host set by a plugin, applied when the forwarder builds the request.
+#[derive(Default)]
+pub struct UpstreamRewrite {
+    /// Replaces the whole upstream path, service path and stripping included.
+    pub path: Option<Box<str>>,
+    /// Replaces the upstream `Host` (HTTP/1.1) or `:authority` (HTTP/2).
+    pub host: Option<HeaderValue>,
 }
 
 /// Where a request came from: the client's address and the listener that accepted it.
@@ -49,6 +60,7 @@ impl RequestHead {
             parts,
             peer: client.peer,
             listener: client.listener,
+            rewrite: UpstreamRewrite::default(),
             method,
         }
     }

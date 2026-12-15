@@ -15,18 +15,18 @@ use vanguard_postgres::{
     routing::SnapshotRows,
 };
 
-struct Setup {
-    url: String,
-    strip_path: bool,
-    preserve_host: bool,
-    plugins: Vec<plugins::Model>,
-    with_replica: bool,
+pub(crate) struct Setup {
+    pub url: String,
+    pub strip_path: bool,
+    pub preserve_host: bool,
+    pub plugins: Vec<plugins::Model>,
+    pub with_replica: bool,
     /// Connect, write, and read timeouts in milliseconds.
-    timeouts: (i32, i32, i32),
+    pub timeouts: (i32, i32, i32),
 }
 
 impl Setup {
-    fn to(url: impl Into<String>) -> Self {
+    pub fn to(url: impl Into<String>) -> Self {
         Self {
             url: url.into(),
             strip_path: false,
@@ -37,7 +37,7 @@ impl Setup {
         }
     }
 
-    fn gateway(self) -> Rc<RequestPipeline> {
+    pub fn gateway(self) -> Rc<RequestPipeline> {
         let mut rows = SnapshotRows {
             revision: 1,
             services: vec![vanguard_postgres::models::services::Model {
@@ -82,13 +82,13 @@ impl Setup {
     }
 }
 
-struct Reply {
-    status: StatusCode,
-    headers: HeaderMap,
-    body: Value,
+pub(crate) struct Reply {
+    pub status: StatusCode,
+    pub headers: HeaderMap,
+    pub body: Value,
 }
 
-async fn send(gateway: &Rc<RequestPipeline>, request: Request<Bytes>) -> Reply {
+pub(crate) async fn send(gateway: &Rc<RequestPipeline>, request: Request<Bytes>) -> Reply {
     let response = gateway.handle(request, crate::fixtures::client()).await;
     let status = response.status();
     let headers = response.headers().clone();
@@ -100,7 +100,7 @@ async fn send(gateway: &Rc<RequestPipeline>, request: Request<Bytes>) -> Reply {
     }
 }
 
-fn get(path: &str) -> Request<Bytes> {
+pub(crate) fn get(path: &str) -> Request<Bytes> {
     Request::builder()
         .uri(path)
         .header("host", "client.example")
@@ -108,7 +108,7 @@ fn get(path: &str) -> Request<Bytes> {
         .unwrap()
 }
 
-fn base(upstream: &TestUpstream, scheme: &str) -> String {
+pub(crate) fn base(upstream: &TestUpstream, scheme: &str) -> String {
     format!("{scheme}://{}/base", upstream.addr)
 }
 

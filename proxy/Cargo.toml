@@ -15,6 +15,7 @@ hyper = { version = "1", default-features = false, features = ["client", "http1"
 hyper-util = { version = "0.1", default-features = false, features = ["server-auto", "tokio"] }
 ipnetwork = "0.21"
 log = { version = "0.4", features = ["kv"] }
+percent-encoding = "2.3"
 regex = { version = "1", default-features = false, features = ["std", "perf", "unicode-perl"] }
 sec = { path = "../libs/sec" }
 serde_json = "1"

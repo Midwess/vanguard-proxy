@@ -47,6 +47,7 @@ macro_rules! schedule {
                 async $crate::plugins::ip_restriction::access;
                 async $crate::plugins::request_size::access;
                 async $crate::plugins::rate_limiting::access;
+                async $crate::plugins::request_transformer::access;
             }
             on $crate::pipeline::Phase::Balance {
                 async $balance;
@@ -233,8 +234,8 @@ impl RequestPipeline {
                 }
             }
         };
-        let parts = match exchange.write::<RequestHead>() {
-            Ok(mut head) => head.take_parts(),
+        let (parts, rewrite) = match exchange.write::<RequestHead>() {
+            Ok(mut head) => (head.take_parts(), std::mem::take(&mut head.rewrite)),
             Err(_) => return Err(ForwardError::InvalidTarget),
         };
         let (replica, address) = target;
@@ -244,6 +245,7 @@ impl RequestPipeline {
             &route,
             route.replica(replica),
             parts,
+            &rewrite,
             body,
         )
         .await;

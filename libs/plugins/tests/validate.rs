@@ -321,3 +321,47 @@ mod rate_limiting {
         );
     }
 }
+
+mod request_transformer {
+    use super::*;
+
+    #[test]
+    fn fills_kong_defaults() {
+        let config = validate("request-transformer", &json!({})).unwrap();
+        let empty = json!({"body": [], "headers": [], "querystring": []});
+        assert_eq!(
+            config.to_json(),
+            json!({
+                "http_method": null, "remove": empty, "rename": empty,
+                "replace": {"body": [], "headers": [], "querystring": [], "uri": null},
+                "add": empty, "append": empty
+            })
+        );
+    }
+
+    #[test]
+    fn rejects_body_operations_templates_and_malformed_entries() {
+        for config in [
+            json!({"add": {"body": ["a:b"]}}),
+            json!({"remove": {"body": ["a"]}}),
+            json!({"add": {"headers": ["x-a:$(headers.host)"]}}),
+            json!({"add": {"headers": ["x-a"]}}),
+            json!({"add": {"headers": ["x-a:"]}}),
+            json!({"rename": {"headers": ["x-a"]}}),
+            json!({"add": {"querystring": ["q"]}}),
+            json!({"replace": {"uri": "no-slash"}}),
+            json!({"http_method": "get"}),
+            json!({"replace": {"headers": ["host:not a host"]}}),
+        ] {
+            assert!(
+                validate("request-transformer", &config).is_err(),
+                "{config} was accepted"
+            );
+        }
+        assert!(validate(
+            "request-transformer",
+            &json!({"add": {"headers": ["x-a:1"], "querystring": ["q:2"]}, "rename": {"headers": ["x-old:x-new"]}})
+        )
+        .is_ok());
+    }
+}

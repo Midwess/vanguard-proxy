@@ -10,6 +10,7 @@ use super::{
 };
 use crate::{
     body::RequestBody,
+    pipeline::exchange::UpstreamRewrite,
     routing::{Replica, Scheme, SelectedRoute},
 };
 use hyper::{
@@ -114,10 +115,11 @@ pub async fn send(
     route: &SelectedRoute,
     replica: &Replica,
     parts: request::Parts,
+    rewrite: &UpstreamRewrite,
     body: RequestBody,
 ) -> Result<Response<ReadTimeout>, ForwardError> {
     let Connection { origin, mut sender } = connection;
-    let request = upstream_request(route, replica, origin.protocol, parts, body)?;
+    let request = upstream_request(route, replica, origin.protocol, parts, rewrite, body)?;
     let read_timeout = millis(route.matched().service.read_timeout_ms);
     let response = sender.send(request);
     // HTTP/1.1 connections become ready again when this response's body ends.
@@ -156,38 +158,51 @@ fn millis(value: i32) -> Duration {
 }
 
 /// Rewrites the client's head for the replica: path, authority, and protocol version.
+/// A plugin's `rewrite` replaces the computed path or authority.
 fn upstream_request(
     route: &SelectedRoute,
     replica: &Replica,
     protocol: Protocol,
     mut parts: request::Parts,
+    rewrite: &UpstreamRewrite,
     body: RequestBody,
 ) -> Result<Request<RequestBody>, ForwardError> {
     let matched = route.matched();
-    let path = parts.uri.path();
-    let remaining = match matched.strip {
-        Some(prefix) => path.strip_prefix(prefix).unwrap_or(path),
-        None => path,
-    };
-    let base = &*replica.destination.base_path;
     let query = parts.uri.query();
-    let mut target =
-        String::with_capacity(base.len() + remaining.len() + query.map_or(0, str::len) + 2);
-    target.push_str(base);
-    if !remaining.starts_with('/') {
-        target.push('/');
-    }
-    target.push_str(remaining);
+    let mut target = match &rewrite.path {
+        Some(path) => String::with_capacity(path.len() + query.map_or(0, str::len) + 1) + path,
+        None => {
+            let path = parts.uri.path();
+            let remaining = match matched.strip {
+                Some(prefix) => path.strip_prefix(prefix).unwrap_or(path),
+                None => path,
+            };
+            let base = &*replica.destination.base_path;
+            let mut target =
+                String::with_capacity(base.len() + remaining.len() + query.map_or(0, str::len) + 2);
+            target.push_str(base);
+            if !remaining.starts_with('/') {
+                target.push('/');
+            }
+            target.push_str(remaining);
+            target
+        }
+    };
     if let Some(query) = query {
         target.push('?');
         target.push_str(query);
     }
 
-    let authority = matched
-        .preserve_host
-        .then(|| client_authority(&parts))
-        .flatten()
-        .unwrap_or_else(|| replica.destination.authority.clone());
+    let authority = match &rewrite.host {
+        Some(host) => {
+            Authority::try_from(host.as_bytes()).map_err(|_| ForwardError::InvalidTarget)?
+        }
+        None => matched
+            .preserve_host
+            .then(|| client_authority(&parts))
+            .flatten()
+            .unwrap_or_else(|| replica.destination.authority.clone()),
+    };
 
     match protocol {
         Protocol::Http1 => {
