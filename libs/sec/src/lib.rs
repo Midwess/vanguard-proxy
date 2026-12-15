@@ -10,7 +10,7 @@ pub mod tasks;
 pub use error::{Error, Result};
 pub use orchestrator::{
     AsyncComponent, Bundle, ComponentDeclaration, ComponentSet, Components, EventDeclarations,
-    EventHandlers, Mut, Orchestrator, OrderedEvents, Parallel, Read, Res, ReturnValue, Returned,
+    EventHandlers, Flow, Mut, Orchestrator, OrderedEvents, Parallel, Read, Res, ReturnValue, Returned,
     World,
 };
 /// Enables `yield_event!(event)` in an async handler registered with `orchestrator!`.

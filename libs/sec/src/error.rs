@@ -26,4 +26,9 @@ pub enum Error {
     PoolClosed,
     #[error("local worker exited during startup")]
     WorkerStartupFailed,
+    /// A handler returned `Flow::Stop`. Dispatch turns this into success before returning,
+    /// so callers never observe it; it travels as an error only to unwind the executor.
+    #[doc(hidden)]
+    #[error("dispatch stopped by a handler")]
+    Stopped,
 }

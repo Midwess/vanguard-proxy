@@ -58,10 +58,11 @@ pub(super) fn run(
             for &block in &blocks {
                 for step in &schedule.events[block].steps {
                     storage.reset();
-                    if step.len() == 1 {
+                    let result = if step.len() == 1 {
                         schedule.systems[step.start]
                             .run(components, world, events, storage)
-                            .await?;
+                            .await
+                            .map(drop)
                     } else {
                         super::single_event::run_group(
                             schedule,
@@ -73,7 +74,10 @@ pub(super) fn run(
                             &pools.wake_sets,
                             polling,
                         )
-                        .await?;
+                        .await
+                    };
+                    if let Err(error) = result {
+                        return finish(Err(error));
                     }
                 }
             }
@@ -81,10 +85,20 @@ pub(super) fn run(
         }
 
         let mut lease = pools.scratch.lease();
-        run_emitting(
-            schedule, blocks, components, world, storage, &mut lease, events, polling,
+        finish(
+            run_emitting(
+                schedule, blocks, components, world, storage, &mut lease, events, polling,
+            )
+            .await,
         )
-        .await
+    }
+}
+
+/// A handler's `Flow::Stop` unwinds the executor like an error; the dispatch itself succeeded.
+fn finish(result: Result<()>) -> Result<()> {
+    match result {
+        Err(Error::Stopped) => Ok(()),
+        other => other,
     }
 }
 

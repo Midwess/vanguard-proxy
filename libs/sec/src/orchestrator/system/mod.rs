@@ -10,7 +10,7 @@ use super::{
 };
 
 pub(super) use function_system::Handler;
-pub use function_system::{AsyncComponent, ReturnValue, Returned};
+pub use function_system::{AsyncComponent, Flow, ReturnValue, Returned};
 pub(super) use observer::Observer;
 pub(super) use param::Access;
 

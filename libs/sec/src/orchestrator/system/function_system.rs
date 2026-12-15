@@ -131,6 +131,31 @@ impl HandlerOutput for () {
     }
 }
 
+/// Whether the current dispatch continues after a handler returns.
+///
+/// `Stop` ends the dispatch successfully: no later handler or event block for this
+/// dispatch starts, handlers still running beside it are dropped as they are after an
+/// error, and pending follow-up events are discarded. Use it when a handler has fully
+/// answered the work, not to report a failure.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Flow {
+    Continue,
+    Stop,
+}
+
+impl HandlerOutput for Flow {
+    const CAN_EMIT: bool = false;
+    type Error = Error;
+    type Receiver = ();
+
+    fn complete(result: Result<Self>, _: (), _: EventMatcher<'_>) -> HandlerResult {
+        match result? {
+            Flow::Continue => Ok(None),
+            Flow::Stop => Err(Error::Stopped),
+        }
+    }
+}
+
 impl<E: Any> HandlerOutput for Option<E> {
     const CAN_EMIT: bool = true;
     type Error = Error;

@@ -107,7 +107,7 @@ Per-worker state lives in the SEC `World`: the routing snapshot cell and plugin 
 
 ## SEC `Flow`
 
-`HandlerResult` currently is `Result<Option<EventBlocks>>`. It gains a stop outcome, and `impl HandlerOutput for Flow` maps `Flow::Stop` to it. The executor ends the dispatch without an error. Inside a `parallel { }` group, handlers already running complete and nothing after the group starts. No follow-up events are emitted after a stop. The `orchestrator!` syntax does not change. This change diverges from Cosin's copy of SEC.
+`impl HandlerOutput for Flow` maps `Flow::Stop` to a hidden `sec::Error::Stopped` signal that unwinds the executor through its existing error paths; `executor::run` converts it back to `Ok(())`, so `dispatch` never returns it. No later handler or event block of that dispatch starts, and pending follow-up events are discarded. Inside a `parallel { }` group, siblings still running are dropped, exactly as they are after an error. (The design review assumed they would finish; the implementation keeps SEC's single cancellation rule instead. Vanguard's schedule has no parallel groups.) The `orchestrator!` syntax does not change. This change diverges from Cosin's copy of SEC.
 
 `sec::Error` keeps meaning a failure.
 

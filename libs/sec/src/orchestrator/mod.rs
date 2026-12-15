@@ -9,4 +9,4 @@ pub use event::{ComponentDeclaration, ComponentSet, EventDeclarations, EventHand
 pub use schedule::StreamEmitter;
 pub use schedule::{HandlerPolling, Orchestrator, OrderedEvents};
 pub use state::{Bundle, Components, Mut, Read, Res, World};
-pub use system::{AsyncComponent, ReturnValue, Returned};
+pub use system::{AsyncComponent, Flow, ReturnValue, Returned};
