@@ -129,3 +129,46 @@ async fn a_failing_handler_answers_500_and_still_runs_the_response_phase() {
     assert_eq!(answer.body, r#"{"message":"An unexpected error occurred"}"#);
     assert!(answer.response_phase);
 }
+
+async fn reject_hop_by_hop(
+    head: Read<'_, RequestHead>,
+    mut local: Mut<'_, LocalResponse>,
+) -> sec::Result<Flow> {
+    let clean = ["connection", "keep-alive", "x-hop", "proxy-authorization"]
+        .iter()
+        .all(|name| !head.headers().contains_key(*name));
+    if clean && head.headers().contains_key("x-end-to-end") {
+        local.message(StatusCode::OK, "clean");
+    } else {
+        local.message(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "hop-by-hop header reached balance",
+        );
+    }
+    Ok(Flow::Stop)
+}
+
+#[tokio::test]
+async fn hop_by_hop_headers_are_gone_before_balance() {
+    let base = pipeline();
+    let schedule = Orchestrator::new(orchestrator! {
+        on Phase::Route { async super::route::select; }
+        on Phase::Balance { async reject_hop_by_hop; }
+    })
+    .unwrap();
+    let pipeline = RequestPipeline::with_schedule(base.router.clone(), schedule);
+    let request = Request::builder()
+        .uri("/orders")
+        .header("host", "gateway")
+        .header("connection", "keep-alive, x-hop")
+        .header("keep-alive", "timeout=5")
+        .header("x-hop", "1")
+        .header("proxy-authorization", "Basic abc")
+        .header("x-end-to-end", "1")
+        .body(())
+        .unwrap();
+    let response = pipeline
+        .handle(request, "192.0.2.10".parse().unwrap())
+        .await;
+    assert_eq!(response.status(), StatusCode::OK);
+}

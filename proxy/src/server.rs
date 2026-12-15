@@ -6,6 +6,7 @@ mod plugins;
 mod routing;
 #[cfg(test)]
 mod tests;
+mod upstream;
 mod worker;
 
 use routing::{Reload, Snapshot};

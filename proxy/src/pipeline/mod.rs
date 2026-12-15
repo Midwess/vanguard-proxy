@@ -12,7 +12,7 @@ mod tests;
 
 pub use phase::Phase;
 
-use crate::routing::Router;
+use crate::{routing::Router, upstream::headers::remove_hop_by_hop};
 use exchange::{LocalReply, LocalResponse, MatchedRoute, RequestHead, ResponseHead};
 use http_body_util::Full;
 use hyper::{Request, Response, StatusCode, body::Bytes};
@@ -54,6 +54,12 @@ impl RequestPipeline {
 
         let mut reply = None;
         for phase in REQUEST_PHASES {
+            if phase == Phase::Balance
+                && let Ok(mut head) = exchange.write::<RequestHead>()
+            {
+                // From here on the head describes the upstream request.
+                remove_hop_by_hop(head.headers_mut());
+            }
             if let Err(error) = self.schedule.dispatch(&phase, &mut exchange, world).await {
                 log::error!(event = "proxy.pipeline_failed", phase:? = phase, error:% = error; "request pipeline failed");
                 reply = Some(unexpected_error());

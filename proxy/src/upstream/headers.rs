@@ -1,0 +1,129 @@
+//! Header rules every forwarded message follows, whatever plugins are enabled.
+
+use hyper::{
+    HeaderMap,
+    header::{
+        CONNECTION, HeaderName, PROXY_AUTHENTICATE, PROXY_AUTHORIZATION, TE, TRANSFER_ENCODING,
+        UPGRADE,
+    },
+};
+
+/// Headers that describe one connection, not the message (RFC 9110 §7.6.1). Hyper writes
+/// its own framing, and proxy credentials are meant for this hop.
+const HOP_BY_HOP: [HeaderName; 7] = [
+    CONNECTION,
+    HeaderName::from_static("keep-alive"),
+    HeaderName::from_static("proxy-connection"),
+    PROXY_AUTHENTICATE,
+    PROXY_AUTHORIZATION,
+    TRANSFER_ENCODING,
+    UPGRADE,
+];
+
+/// Removes connection-specific headers before a message crosses Vanguard.
+///
+/// Also removes every header named in `Connection`. `TE` survives only as `trailers`,
+/// the one value HTTP/2 permits and gRPC requires.
+pub fn remove_hop_by_hop(headers: &mut HeaderMap) {
+    if headers.contains_key(CONNECTION) {
+        let listed: Vec<HeaderName> = headers
+            .get_all(CONNECTION)
+            .iter()
+            .filter_map(|value| value.to_str().ok())
+            .flat_map(|value| value.split(','))
+            .filter_map(|token| HeaderName::from_bytes(token.trim().as_bytes()).ok())
+            .collect();
+        for name in listed {
+            headers.remove(name);
+        }
+    }
+    for name in HOP_BY_HOP {
+        headers.remove(name);
+    }
+    let trailers_only = headers
+        .get_all(TE)
+        .iter()
+        .all(|value| value.as_bytes().eq_ignore_ascii_case(b"trailers"));
+    if !trailers_only {
+        headers.remove(TE);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hyper::header::HeaderValue;
+
+    fn headers(pairs: &[(&str, &str)]) -> HeaderMap {
+        let mut map = HeaderMap::new();
+        for (name, value) in pairs {
+            map.append(
+                hyper::header::HeaderName::from_bytes(name.as_bytes()).unwrap(),
+                HeaderValue::from_str(value).unwrap(),
+            );
+        }
+        map
+    }
+
+    fn names(map: &HeaderMap) -> Vec<&str> {
+        let mut names: Vec<_> = map.keys().map(|name| name.as_str()).collect();
+        names.sort_unstable();
+        names
+    }
+
+    #[test]
+    fn removes_fixed_hop_by_hop_headers() {
+        let mut map = headers(&[
+            ("connection", "keep-alive"),
+            ("keep-alive", "timeout=5"),
+            ("proxy-connection", "keep-alive"),
+            ("proxy-authenticate", "Basic"),
+            ("proxy-authorization", "Basic abc"),
+            ("upgrade", "websocket"),
+            ("transfer-encoding", "chunked"),
+            ("authorization", "Bearer end-to-end"),
+            ("trailer", "grpc-status"),
+            ("content-type", "application/grpc"),
+        ]);
+        remove_hop_by_hop(&mut map);
+        assert_eq!(names(&map), ["authorization", "content-type", "trailer"]);
+    }
+
+    #[test]
+    fn removes_headers_named_by_connection_in_any_case_and_list_form() {
+        let mut map = headers(&[
+            ("connection", "X-Hop, close"),
+            ("connection", " x-other "),
+            ("x-hop", "1"),
+            ("x-other", "2"),
+            ("x-end-to-end", "3"),
+        ]);
+        remove_hop_by_hop(&mut map);
+        assert_eq!(names(&map), ["x-end-to-end"]);
+    }
+
+    #[test]
+    fn keeps_te_only_as_trailers() {
+        let mut map = headers(&[("te", "trailers")]);
+        remove_hop_by_hop(&mut map);
+        assert_eq!(map["te"], "trailers");
+
+        for value in ["gzip", "trailers, deflate"] {
+            let mut map = headers(&[("te", value)]);
+            remove_hop_by_hop(&mut map);
+            assert!(map.get("te").is_none(), "kept te: {value}");
+        }
+    }
+
+    #[test]
+    fn leaves_ordinary_headers_untouched() {
+        let mut map = headers(&[
+            ("x-request-id", "a"),
+            ("x-request-id", "b"),
+            ("cookie", "c=1"),
+        ]);
+        let before = map.clone();
+        remove_hop_by_hop(&mut map);
+        assert_eq!(map, before);
+    }
+}
