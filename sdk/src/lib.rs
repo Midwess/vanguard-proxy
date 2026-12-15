@@ -6,6 +6,10 @@
 //! to a Vanguard registration.
 
 pub mod admin;
+pub mod directory;
+pub mod gateway;
+#[cfg(feature = "tonic")]
+pub mod grpc;
 pub mod middleware;
 
 pub use admin::{
@@ -13,3 +17,7 @@ pub use admin::{
     Protocol, ReplicaDefinition, ReplicaDestination, ReplicaGroupDefinition, RouteDefinition,
     Service, ServiceDefinition, SigningSecret,
 };
+pub use directory::{DirectoryOptions, DiscoveryError, ProxyDirectory, ProxyTarget};
+pub use gateway::GatewayHttp;
+#[cfg(feature = "tonic")]
+pub use grpc::GatewayChannel;

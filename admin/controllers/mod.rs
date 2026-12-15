@@ -1,6 +1,7 @@
 mod caller_groups;
 mod middleware;
 mod plugins;
+mod proxy_instances;
 mod replica_groups;
 mod replicas;
 mod routes;
@@ -65,6 +66,7 @@ pub(crate) fn configure(config: &mut web::ServiceConfig) {
     caller_groups::configure(config);
     middleware::configure(config);
     plugins::configure(config);
+    proxy_instances::configure(config);
     config.service(web::resource("/config/revision").route(web::get().to(revision)));
 }
 

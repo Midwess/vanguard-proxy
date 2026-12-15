@@ -5,8 +5,15 @@ edition = "2024"
 license = "MIT"
 description = "Registers services, routes, replicas, plugins, and middleware with Vanguard, and serves middleware callbacks."
 
+[features]
+# A tonic channel balanced over the proxy directory's instances.
+tonic = ["dep:tonic"]
+
 [dependencies]
 axum = { version = "0.8", default-features = false }
+fastrand = "2"
+tokio = { version = "1", default-features = false, features = ["sync", "time"] }
+tonic = { version = "0.13", default-features = false, features = ["channel"], optional = true }
 http-body-util = "0.1"
 hyper = { version = "1", default-features = false, features = ["client", "http1"] }
 hyper-util = { version = "0.1", default-features = false, features = ["client-legacy", "http1", "tokio"] }
@@ -17,8 +24,9 @@ thiserror = "2"
 tower = { version = "0.5", default-features = false, features = ["util"] }
 
 [dev-dependencies]
-axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }
-tokio = { version = "1", default-features = false, features = ["macros", "net", "rt", "rt-multi-thread"] }
+axum = { version = "0.8", default-features = false, features = ["http1", "http2", "tokio"] }
+http = "1"
+tokio = { version = "1", default-features = false, features = ["io-util", "macros", "net", "rt", "rt-multi-thread", "time"] }
 tokio-util = { version = "0.7", default-features = false, features = ["rt"] }
 ulid = "3"
 vanguard-admin = { path = "../admin" }

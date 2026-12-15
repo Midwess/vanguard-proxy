@@ -76,6 +76,29 @@ DATABASE_URL="${DATABASE_URL:-postgres://admin:shh@127.0.0.1:5432/vanguard_proxy
 cargo fmt --all
 ```
 
+## Proxy Instance Discovery
+
+On Railway the admin service runs one replica and the proxy service runs many, across regions. Railway's private network does not route by locality and has no per-replica address, so clients choose proxy instances themselves.
+
+- **Registry.** A proxy that knows its region (`VANGUARD_REGION`, else Railway's `RAILWAY_REPLICA_REGION`) keeps a row in `proxy_instances` with its region, private address, and ports ([registry](proxy/src/registry.rs), [queries](libs/postgres/src/instances.rs)).
+  - The supervisor upserts the row every 5 s. An instance is live while `heartbeat_at` is under 15 s old by the database clock.
+  - On a shutdown signal, the row is deleted before the listeners drain. Rows expired for over 10 minutes are purged when an instance starts.
+  - A lease, not a held lock: a lock needs a transaction or session held open for the instance's life. An open transaction stops VACUUM, and a lock held by a frozen peer lasts until TCP keepalive notices.
+- **Address.** The advertised address is chosen in this order:
+  1. `VANGUARD_ADVERTISE_ADDR`;
+  2. the listener's own address, when it is bound to one;
+  3. the local address on the route to PostgreSQL, which is the private address on Railway.
+
+  A loopback listener or an unusable address skips registration and logs why. On Railway, set `VANGUARD_PROXY_ADDR=[::]:8000`: environments created before 16 Oct 2025 are IPv6-only on the private network.
+- **Database role.** The proxy's read-only role also needs `SELECT, INSERT, UPDATE, DELETE` on `proxy_instances`. Registration failures are logged and never stop serving.
+- **Listing.** `GET /proxy-instances[?region=]` on the admin API returns live instances. Its `ETag` ignores heartbeats, so a client polling with `If-None-Match` usually gets `304`.
+- **Client.** The SDK's [proxy directory](sdk/src/directory.rs):
+  - Refreshes the list during a pick once it is 30 s (±10%) old. One caller refreshes at a time; a failed refresh keeps the cached list and backs off.
+  - Prefers the caller's region, then `VANGUARD_REGION_ORDER`, then the other regions, choosing at random within a tier.
+  - Skips an instance that refused a connection for 30 s and refreshes early, at most every 2 s.
+  - [`GatewayHttp`](sdk/src/gateway.rs) retries only refused connections, on up to 3 instances. The `tonic` feature balances a gRPC channel over the best tier.
+  - With no list and no admin, it uses `VANGUARD_PROXY_FALLBACK`, such as Railway's DNS name for the proxy service.
+
 ## Caller Groups and Load Balancing
 
 1. Resolve the client IP from the socket peer. Read a forwarded client IP only from a configured trusted proxy using its expected forwarding format. Classify the IP into a configured caller group by the longest matching IPv4 or IPv6 CIDR. One CIDR belongs to one group. An unmatched IP can use a route without a caller-group predicate. There is no geographic lookup.
