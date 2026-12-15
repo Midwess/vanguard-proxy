@@ -1,8 +1,9 @@
-use super::schedule::{EventBlocks, poll_stream_item};
+// Adapted from Compallm SEC (9b9c92f8). Copyright 2026 The Compallm Contributors.
+// Modified for Osant: yielded events removed. SPDX-License-Identifier: Elastic-2.0.
+
+use super::schedule::EventBlocks;
 use crate::Result;
 use bumpalo::{Bump, boxed::Box as ArenaBox};
-use futures_lite::Stream;
-use pin_project_lite::pin_project;
 use smallvec::SmallVec;
 use std::{
     alloc::{self, Layout},
@@ -120,8 +121,8 @@ struct Slot {
     layout: Layout,
 }
 
-pub(super) struct StoredFuture<'a> {
-    future: Option<Pin<ArenaBox<'a, dyn HandlerTask + 'a>>>,
+pub(super) struct StoredFuture<'a, R = HandlerResult> {
+    future: Option<Pin<ArenaBox<'a, dyn Future<Output = R> + 'a>>>,
     storage: Option<&'a FutureStorage>,
 }
 
@@ -179,25 +180,11 @@ impl FutureStorage {
         Slots(unsafe { slice::from_raw_parts_mut(slots.as_ptr(), len) })
     }
 
-    pub(super) fn store<'a, F: Future<Output = HandlerResult> + 'a>(
-        &'a self,
-        work: F,
-    ) -> StoredFuture<'a> {
-        self.store_task(FutureTask { work })
-    }
-
-    pub(super) fn store_stream<'a, F: Future<Output = HandlerResult> + 'a>(
-        &'a self,
-        work: F,
-    ) -> StoredFuture<'a> {
-        self.store_task(StreamTask { work: Some(work) })
-    }
-
-    fn store_task<'a, F: HandlerTask + 'a>(&'a self, work: F) -> StoredFuture<'a> {
+    pub(super) fn store<'a, F: Future + 'a>(&'a self, work: F) -> StoredFuture<'a, F::Output> {
         let pointer = self.allocate(Layout::new::<F>()).cast::<F>().as_ptr();
         // SAFETY: The slot is vacant and has F's exact layout, alignment, and provenance.
         unsafe { pointer.write(work) };
-        let pointer: *mut dyn HandlerTask = pointer;
+        let pointer: *mut dyn Future<Output = F::Output> = pointer;
         // SAFETY: The storage keeps this memory until a reset, which needs exclusive
         // access, and the pinned box owns the initialized future. The box drops the
         // future in place without freeing memory. StoredFuture drops that box before
@@ -250,102 +237,21 @@ impl Drop for Slots<'_> {
     }
 }
 
-impl StoredFuture<'_> {
-    pub(super) fn poll_handler(&mut self, cx: &mut Context<'_>) -> Poll<HandlerUpdate> {
-        self.future
-            .as_mut()
-            .expect("stored handler")
-            .as_mut()
-            .poll_handler(cx)
-    }
-}
-
-impl Future for StoredFuture<'_> {
-    type Output = HandlerResult;
+impl<R> Future for StoredFuture<'_, R> {
+    type Output = R;
 
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         self.future
             .as_mut()
             .expect("stored handler")
             .as_mut()
-            .poll_future(cx)
+            .poll(cx)
     }
 }
 
 pub(super) type HandlerResult = Result<Option<EventBlocks>>;
 
-pub(super) enum HandlerUpdate {
-    Yielded(EventBlocks),
-    Complete {
-        result: HandlerResult,
-        yielded: Option<EventBlocks>,
-    },
-}
-
-trait HandlerTask {
-    fn poll_future(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<HandlerResult> {
-        unreachable!("stream handlers use the event executor")
-    }
-
-    fn poll_handler(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<HandlerUpdate>;
-}
-
-pin_project! {
-    struct FutureTask<F> {
-        #[pin]
-        work: F,
-    }
-}
-
-impl<F: Future<Output = HandlerResult>> HandlerTask for FutureTask<F> {
-    fn poll_future(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<HandlerResult> {
-        self.project().work.poll(cx)
-    }
-
-    fn poll_handler(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<HandlerUpdate> {
-        self.poll_future(cx).map(|result| HandlerUpdate::Complete {
-            result,
-            yielded: None,
-        })
-    }
-}
-
-pin_project! {
-    struct StreamTask<F> {
-        #[pin]
-        work: Option<F>,
-    }
-}
-
-impl<F: Future<Output = HandlerResult>> Stream for StreamTask<F> {
-    type Item = HandlerUpdate;
-
-    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<HandlerUpdate>> {
-        let stream = std::ptr::from_ref(self.as_ref().get_ref()).cast();
-        let mut task = self.project();
-        let Some(work) = task.work.as_mut().as_pin_mut() else {
-            return Poll::Ready(None);
-        };
-        let (result, yielded) = poll_stream_item(stream, || work.poll(cx));
-        match (result, yielded) {
-            (Poll::Ready(result), yielded) => {
-                task.work.set(None);
-                Poll::Ready(Some(HandlerUpdate::Complete { result, yielded }))
-            }
-            (Poll::Pending, Some(item)) => Poll::Ready(Some(HandlerUpdate::Yielded(item))),
-            (Poll::Pending, None) => Poll::Pending,
-        }
-    }
-}
-
-impl<F: Future<Output = HandlerResult>> HandlerTask for StreamTask<F> {
-    fn poll_handler(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<HandlerUpdate> {
-        self.poll_next(cx)
-            .map(|item| item.expect("completed stream is no longer scheduled"))
-    }
-}
-
-impl Drop for StoredFuture<'_> {
+impl<R> Drop for StoredFuture<'_, R> {
     fn drop(&mut self) {
         let future = self.future.take().expect("stored future");
         if let Some(storage) = self.storage {

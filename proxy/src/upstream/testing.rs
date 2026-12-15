@@ -1,0 +1,192 @@
+//! A local upstream for tests: answers every request with JSON describing what it received.
+
+use futures_util::StreamExt;
+use http_body_util::{BodyExt, StreamBody};
+use hyper::{
+    HeaderMap, Request, Response,
+    body::{Bytes, Frame},
+    header::HeaderValue,
+    server::conn,
+    service::service_fn,
+};
+use hyper_util::rt::TokioIo;
+use std::{cell::Cell, convert::Infallible, net::SocketAddr, rc::Rc, time::Duration};
+use tokio::net::TcpListener;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Speaks {
+    Http1,
+    H2c,
+}
+
+/// Counts what the upstream saw; shared with the test through `Rc`.
+#[derive(Default)]
+pub struct Observed {
+    pub accepted: Cell<usize>,
+    pub open: Cell<usize>,
+    pub requests: Cell<usize>,
+}
+
+pub struct TestUpstream {
+    pub addr: SocketAddr,
+    pub observed: Rc<Observed>,
+}
+
+impl TestUpstream {
+    /// Serves on the current `LocalSet` until the test's runtime ends. `delay` holds each
+    /// response head back to keep requests in flight.
+    pub async fn start(speaks: Speaks, delay: Duration) -> Self {
+        Self::serve(speaks, delay, None).await
+    }
+
+    /// Like [`TestUpstream::start`], behind TLS with `config`.
+    pub async fn start_tls(
+        speaks: Speaks,
+        delay: Duration,
+        config: std::sync::Arc<rustls::ServerConfig>,
+    ) -> Self {
+        Self::serve(speaks, delay, Some(tokio_rustls::TlsAcceptor::from(config))).await
+    }
+
+    async fn serve(
+        speaks: Speaks,
+        delay: Duration,
+        tls: Option<tokio_rustls::TlsAcceptor>,
+    ) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let observed = Rc::new(Observed::default());
+        let counts = Rc::clone(&observed);
+        tokio::task::spawn_local(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    return;
+                };
+                counts.accepted.set(counts.accepted.get() + 1);
+                counts.open.set(counts.open.get() + 1);
+                let counts = Rc::clone(&counts);
+                let tls = tls.clone();
+                tokio::task::spawn_local(async move {
+                    let stream: Box<dyn Stream> = match tls {
+                        Some(acceptor) => match acceptor.accept(stream).await {
+                            Ok(stream) => Box::new(stream),
+                            Err(_) => {
+                                counts.open.set(counts.open.get() - 1);
+                                return;
+                            }
+                        },
+                        None => Box::new(stream),
+                    };
+                    let requests = Rc::clone(&counts);
+                    let service = service_fn(move |request: Request<hyper::body::Incoming>| {
+                        let requests = Rc::clone(&requests);
+                        async move {
+                            requests.requests.set(requests.requests.get() + 1);
+                            tokio::time::sleep(delay).await;
+                            Ok::<_, Infallible>(describe(request).await)
+                        }
+                    });
+                    let io = TokioIo::new(stream);
+                    let _ = match speaks {
+                        Speaks::Http1 => conn::http1::Builder::new()
+                            .serve_connection(io, service)
+                            .await
+                            .map_err(|_| ()),
+                        Speaks::H2c => conn::http2::Builder::new(LocalExec)
+                            .serve_connection(io, service)
+                            .await
+                            .map_err(|_| ()),
+                    };
+                    counts.open.set(counts.open.get() - 1);
+                });
+            }
+        });
+        Self { addr, observed }
+    }
+}
+
+/// A plain or TLS connection to the test upstream.
+trait Stream: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin {}
+impl<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin> Stream for T {}
+
+pub type DescribedBody = StreamBody<
+    std::pin::Pin<Box<dyn futures_util::Stream<Item = Result<Frame<Bytes>, Infallible>>>>,
+>;
+
+/// Answers with a JSON description; a request with `x-want-trailers` also gets
+/// `grpc-status: 0` trailers, the way a gRPC server ends a call, and one with
+/// `x-want-grpc-status` gets trailers with that status. With `x-stall-ms`, the
+/// body's first frame is followed by a pause that long before the final frame. With
+/// `x-want-status`, the response has that status.
+async fn describe(request: Request<hyper::body::Incoming>) -> Response<DescribedBody> {
+    let (head, body) = request.into_parts();
+    let grpc_status = head.headers.get("x-want-grpc-status").cloned().or_else(|| {
+        head.headers
+            .contains_key("x-want-trailers")
+            .then(|| HeaderValue::from_static("0"))
+    });
+    let status = head
+        .headers
+        .get("x-want-status")
+        .and_then(|value| hyper::StatusCode::from_bytes(value.as_bytes()).ok())
+        .unwrap_or(hyper::StatusCode::OK);
+    let stall = head
+        .headers
+        .get("x-stall-ms")
+        .and_then(|value| value.to_str().ok()?.parse().ok())
+        .map(Duration::from_millis);
+    let body = body
+        .collect()
+        .await
+        .map(|b| b.to_bytes())
+        .unwrap_or_default();
+    // Repeated headers are reported joined with ", ".
+    let mut headers = serde_json::Map::new();
+    for name in head.headers.keys() {
+        let values: Vec<&str> = head
+            .headers
+            .get_all(name)
+            .iter()
+            .map(|value| value.to_str().unwrap_or("<binary>"))
+            .collect();
+        headers.insert(name.as_str().to_owned(), values.join(", ").into());
+    }
+    let description = serde_json::json!({
+        "method": head.method.as_str(),
+        "uri": head.uri.to_string(),
+        "version": format!("{:?}", head.version),
+        "headers": headers,
+        "body_bytes": body.len(),
+    });
+    let mut frames = vec![Ok(Frame::data(Bytes::from(description.to_string())))];
+    if stall.is_some() {
+        frames.push(Ok(Frame::data(Bytes::from_static(b" "))));
+    }
+    if let Some(status) = grpc_status {
+        let mut trailers = HeaderMap::new();
+        trailers.insert("grpc-status", status);
+        trailers.insert("grpc-message", HeaderValue::from_static("done"));
+        frames.push(Ok(Frame::trailers(trailers)));
+    }
+    let frames = futures_util::stream::iter(frames).then(move |frame| async move {
+        // Hold back every frame after the first one when asked to stall.
+        if let (Some(pause), Ok(frame)) = (stall, &frame)
+            && frame.data_ref().is_some_and(|data| data.as_ref() == b" ")
+        {
+            tokio::time::sleep(pause).await;
+        }
+        frame
+    });
+    let mut response: Response<DescribedBody> = Response::new(StreamBody::new(Box::pin(frames)));
+    *response.status_mut() = status;
+    response
+}
+
+#[derive(Clone, Copy)]
+struct LocalExec;
+
+impl<F: Future + 'static> hyper::rt::Executor<F> for LocalExec {
+    fn execute(&self, future: F) {
+        tokio::task::spawn_local(future);
+    }
+}

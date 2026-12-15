@@ -1,3 +1,6 @@
+// Adapted from Compallm SEC (9b9c92f8). Copyright 2026 The Compallm Contributors.
+// Modified for Osant: yielded events removed. SPDX-License-Identifier: Elastic-2.0.
+
 use super::super::system::{Access, System};
 use smallvec::{SmallVec, smallvec};
 use std::{any::Any, ops::Range};
@@ -13,7 +16,7 @@ pub struct SystemSchedule {
 
 type EventMatcher = Box<dyn Fn(&dyn Any) -> bool>;
 
-pub(super) struct EventSchedule {
+pub(in crate::orchestrator) struct EventSchedule {
     pub(super) matches: EventMatcher,
     pub(super) steps: Vec<Range<usize>>,
     pub(super) can_emit: bool,
@@ -27,7 +30,10 @@ impl SystemSchedule {
 
     pub(super) fn compile_conflicts(&mut self) {
         let access = std::mem::take(&mut self.access);
-        self.conflicts = conflict_sets(&access);
+        self.conflicts = conflict_sets(&access, |a, b| {
+            a.iter()
+                .any(|&left| b.iter().any(|&right| left.conflicts(right)))
+        });
         self.widest_step = self
             .events
             .iter()
@@ -38,23 +44,22 @@ impl SystemSchedule {
     }
 }
 
-fn conflict_sets(access: &[Vec<Access>]) -> Vec<SystemBits> {
-    let mut conflicts = vec![SystemBits::new(access.len()); access.len()];
-    for (index, current) in access.iter().enumerate() {
-        if current.iter().any(|access| access.is_mutable()) {
-            conflicts[index].insert(index);
-        }
-        for (earlier, other) in access[..index].iter().enumerate() {
-            if current
-                .iter()
-                .any(|&a| other.iter().any(|&b| a.conflicts(b)))
-            {
-                conflicts[index].insert(earlier);
-                conflicts[earlier].insert(index);
+/// Local and threaded schedules use the same symmetric conflict matrix.
+/// Include the diagonal so that follow-up events cannot reenter a writer.
+pub(super) fn conflict_sets<T>(
+    systems: &[T],
+    conflicts: impl Fn(&T, &T) -> bool,
+) -> Vec<SystemBits> {
+    let mut sets = vec![SystemBits::new(systems.len()); systems.len()];
+    for (index, current) in systems.iter().enumerate() {
+        for (earlier, other) in systems[..=index].iter().enumerate() {
+            if conflicts(current, other) {
+                sets[index].insert(earlier);
+                sets[earlier].insert(index);
             }
         }
     }
-    conflicts
+    sets
 }
 
 const WORD_BITS: usize = usize::BITS as usize;

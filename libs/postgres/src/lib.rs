@@ -10,6 +10,7 @@ pub mod migrations;
 pub mod models;
 pub mod replicas;
 pub mod revision;
+pub mod routing;
 
 /// Generates a canonical ULID for a new row with a surrogate primary key.
 pub fn new_id() -> String {

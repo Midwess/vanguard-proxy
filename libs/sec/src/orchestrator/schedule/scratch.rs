@@ -1,3 +1,6 @@
+// Adapted from Compallm SEC (9b9c92f8). Copyright 2026 The Compallm Contributors.
+// Modified for Osant: yielded events removed. SPDX-License-Identifier: Elastic-2.0.
+
 use super::{
     events::EventBlocks,
     executor::{Invocations, Running},

@@ -1,3 +1,6 @@
+// Adapted from Compallm SEC (9b9c92f8). Copyright 2026 The Compallm Contributors.
+// Modified for Osant: yielded events removed. SPDX-License-Identifier: Elastic-2.0.
+
 use super::super::{World, future_storage::FutureStorage, state::ComponentValues};
 use super::{
     EventMatcher, HandlerPolling,
@@ -18,10 +21,7 @@ use std::{
 ///
 /// The returned future owns the group's state directly. An `async fn` would also
 /// keep a second copy of its arguments and pointers from the poll closure to them.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "Dispatch borrows each runtime input independently."
-)]
+#[allow(clippy::too_many_arguments)] // Keep the borrowed dispatch inputs in the existing future layout.
 pub(super) fn run_group<'a>(
     schedule: &'a SystemSchedule,
     step: Range<usize>,

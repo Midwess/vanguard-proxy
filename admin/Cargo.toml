@@ -12,6 +12,7 @@ actix-http = { version = "3.23", default-features = false }
 actix-service = "2"
 actix-web = { version = "4.23", default-features = false }
 base64 = "0.22"
+getrandom = "0.3"
 log = { version = "0.4", features = ["kv"] }
 sea-orm = { version = "2.0", default-features = false }
 serde = { version = "1", features = ["derive"] }
@@ -23,4 +24,11 @@ ulid = "3"
 url = "2"
 vanguard-config = { path = "../libs/config" }
 vanguard-connection = { path = "../libs/connection", features = ["listener"] }
+vanguard-plugins = { path = "../libs/plugins" }
 vanguard-postgres = { path = "../libs/postgres" }
+
+[dev-dependencies]
+http-body-util = "0.1"
+hyper = { version = "1", default-features = false, features = ["client", "http1"] }
+hyper-util = { version = "0.1", default-features = false, features = ["tokio"] }
+tokio = { version = "1", default-features = false, features = ["macros", "net", "rt", "sync"] }

@@ -1,0 +1,277 @@
+//! Supervises thread-local Hyper workers, one router refresher, and the admin service.
+
+mod body;
+mod calendar;
+#[cfg(test)]
+mod fixtures;
+mod http;
+mod logging;
+mod memory;
+mod middleware;
+#[cfg(test)]
+mod persistence_tests;
+mod pipeline;
+mod plugins;
+mod repeats;
+mod routing;
+#[cfg(test)]
+mod streaming_tests;
+#[cfg(test)]
+mod tests;
+mod tls;
+mod upstream;
+mod worker;
+
+use routing::{Reload, Snapshot};
+use std::{
+    io,
+    net::{SocketAddr, TcpListener as StdListener},
+    pin::pin,
+    sync::Arc,
+};
+use tokio::{net::TcpListener, signal, sync::watch, task::LocalSet};
+use tokio_util::sync::CancellationToken;
+use upstream::dns::{self, AddressBook, SystemResolver};
+use vanguard_config::{DatabaseConfig, ProxyConfig};
+
+fn main() -> io::Result<()> {
+    logging::setup()?;
+    let served = serve_from_env();
+    if let Err(error) = &served {
+        log::error!(event = "gateway.failed", error:% = error; "gateway stopped with an error");
+    }
+    // Hand the last records, including the one above, to the log sink before exiting.
+    log::logger().flush();
+    served
+}
+
+fn serve_from_env() -> io::Result<()> {
+    let config = ProxyConfig::from_env()?;
+    let database = DatabaseConfig::for_proxy()
+        .map_err(|_| io::Error::other("invalid proxy database configuration"))?;
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?
+        .block_on(async {
+            let (snapshot, reload) = Reload::start(&database).await?;
+            // Resolve replica host names before serving so the first requests can use them.
+            let addresses =
+                AddressBook::refresh(&AddressBook::default(), &snapshot, &SystemResolver).await;
+            Gateway::bind(&config)
+                .await?
+                .serve(snapshot, addresses, Some(reload), shutdown_signal())
+                .await
+        })
+}
+
+/// Every listener is bound before any begins serving requests.
+struct Gateway {
+    proxy: StdListener,
+    admin: Option<TcpListener>,
+    https: Option<Https>,
+    /// Trust for `https` and `grpcs` replicas, shared by every worker.
+    upstream_tls: Arc<upstream::tls::UpstreamTls>,
+    workers: usize,
+}
+
+/// The bound HTTPS socket, the TLS configuration built from validated certificates, and
+/// what reloads them.
+struct Https {
+    socket: StdListener,
+    config: Arc<rustls::ServerConfig>,
+    settings: vanguard_config::TlsListenerConfig,
+    reloads: tls::ReloadTriggers,
+}
+
+impl Gateway {
+    async fn bind(config: &ProxyConfig) -> io::Result<Self> {
+        // HTTPS needs a valid certificate set, the default included, before anything binds.
+        let tls_config = match &config.tls.listener {
+            Some(https) => Some(tls::server_config(Arc::new(tls::CertificateStore::load(
+                https,
+            )?))?),
+            None => None,
+        };
+        let https = match (tls_config, &config.tls.listener) {
+            (Some(config), Some(https)) => Some(Https {
+                socket: bind("https", https.addr).await?.into_std()?,
+                config,
+                settings: https.clone(),
+                reloads: tls::ReloadTriggers::Hangup,
+            }),
+            _ => None,
+        };
+        let upstream_tls = Arc::new(upstream::tls::UpstreamTls::new(
+            config.tls.upstream_ca_bundle.as_deref(),
+        )?);
+        Ok(Self {
+            https,
+            upstream_tls,
+            proxy: bind("proxy", config.proxy_addr).await?.into_std()?,
+            admin: match config.admin_addr {
+                Some(addr) => Some(bind("admin", addr).await?),
+                None => None,
+            },
+            workers: config.proxy_workers.get(),
+        })
+    }
+
+    fn proxy_addr(&self) -> io::Result<SocketAddr> {
+        self.proxy.local_addr()
+    }
+
+    /// Reloads certificates on these requests instead of `SIGHUP`.
+    #[cfg(test)]
+    fn reload_certificates_on(
+        mut self,
+        requests: tokio::sync::mpsc::Receiver<tls::reload::ReloadRequest>,
+    ) -> Self {
+        if let Some(https) = &mut self.https {
+            https.reloads = tls::ReloadTriggers::Requests(requests);
+        }
+        self
+    }
+
+    fn https_addr(&self) -> io::Result<Option<SocketAddr>> {
+        self.https
+            .as_ref()
+            .map(|https| https.socket.local_addr())
+            .transpose()
+    }
+
+    fn admin_addr(&self) -> io::Result<Option<SocketAddr>> {
+        self.admin.as_ref().map(TcpListener::local_addr).transpose()
+    }
+
+    /// Keeps admin and database I/O on the supervisor while workers own proxy connections.
+    async fn serve(
+        self,
+        snapshot: Snapshot,
+        addresses: AddressBook,
+        reload: Option<Reload>,
+        shutdown: impl Future<Output = io::Result<()>>,
+    ) -> io::Result<()> {
+        let proxy = self.proxy_addr()?;
+        let admin = self.admin_addr()?;
+        if let Some(admin) = admin {
+            log::info!(event = "gateway.start", proxy_addr:% = proxy, admin_addr:% = admin, workers = self.workers; "gateway listeners bound");
+        } else {
+            log::info!(event = "gateway.start", proxy_addr:% = proxy, workers = self.workers; "proxy listener bound (admin disabled)");
+        }
+        if let Some(https) = self.https_addr()? {
+            log::info!(event = "gateway.https_start", https_addr:% = https; "HTTPS listener bound");
+        }
+        // Workers read the TLS configuration per connection; reloads replace it here.
+        let (certificate_reloads, https) = match self.https {
+            Some(Https {
+                socket,
+                config,
+                settings,
+                reloads,
+            }) => {
+                let (configs, receiver) = watch::channel(config);
+                let https = worker::HttpsListener {
+                    socket,
+                    configs: receiver,
+                };
+                (Some((settings, configs, reloads)), Some(https))
+            }
+            None => (None, None),
+        };
+
+        LocalSet::new()
+            .run_until(async move {
+                let stop = CancellationToken::new();
+                let _stop_on_exit = stop.clone().drop_guard();
+                let (snapshots, updates) = watch::channel(Arc::new(snapshot));
+                let (address_book, address_updates) = watch::channel(Arc::new(addresses));
+                let resolving = snapshots.subscribe();
+                let mut workers = worker::Workers::default();
+                if let Err(error) = workers.start(
+                    self.proxy,
+                    https,
+                    self.upstream_tls,
+                    self.workers,
+                    worker::Updates {
+                        snapshots: updates,
+                        addresses: address_updates,
+                    },
+                    &stop,
+                ) {
+                    stop.cancel();
+                    let _ = workers.wait(&stop).await;
+                    return Err(error);
+                }
+                let mut listeners = pin!(async {
+                    let (workers, admin, (), (), (), ()) = tokio::join!(
+                        workers.wait(&stop),
+                        async {
+                            let result = match self.admin {
+                                Some(admin) => vanguard_admin::serve(admin, stop.clone()).await,
+                                None => Ok(()),
+                            };
+                            if result.is_err() {
+                                stop.cancel();
+                            }
+                            result
+                        },
+                        async {
+                            if let Some(reload) = reload {
+                                reload.run(snapshots, stop.clone()).await;
+                            } else {
+                                stop.cancelled().await;
+                            }
+                        },
+                        dns::run(resolving, address_book, stop.clone()),
+                        memory::release_free_heap(stop.clone()),
+                        async {
+                            match certificate_reloads {
+                                Some((settings, configs, reloads)) => {
+                                    tls::follow_reloads(settings, configs, reloads, stop.clone())
+                                        .await;
+                                }
+                                None => stop.cancelled().await,
+                            }
+                        },
+                    );
+                    workers.and(admin)
+                });
+
+                tokio::select! {
+                    result = &mut listeners => result,
+                    result = shutdown => {
+                        stop.cancel();
+                        listeners.await?;
+                        result
+                    }
+                }
+            })
+            .await?;
+
+        log::info!(event = "gateway.stop"; "gateway listeners stopped");
+        Ok(())
+    }
+}
+
+async fn bind(name: &str, addr: SocketAddr) -> io::Result<TcpListener> {
+    TcpListener::bind(addr).await.map_err(|error| {
+        io::Error::new(
+            error.kind(),
+            format!("could not bind {name} listener at {addr}: {error}"),
+        )
+    })
+}
+
+async fn shutdown_signal() -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        let mut terminate = signal::unix::signal(signal::unix::SignalKind::terminate())?;
+        tokio::select! {
+            result = signal::ctrl_c() => result,
+            _ = terminate.recv() => Ok(()),
+        }
+    }
+
+    #[cfg(not(unix))]
+    signal::ctrl_c().await
+}

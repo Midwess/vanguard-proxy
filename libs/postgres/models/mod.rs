@@ -6,6 +6,7 @@ pub mod caller_group_networks;
 pub mod caller_groups;
 pub mod gateway_revision;
 pub mod middleware_bindings;
+pub mod plugins;
 pub mod replica_group_memberships;
 pub mod replica_groups;
 pub mod replicas;

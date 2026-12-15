@@ -1,5 +1,5 @@
 use sea_orm::{ColumnTrait, EntityTrait, PaginatorTrait, QueryFilter, Set, TransactionTrait};
-use std::{env, error::Error};
+use std::{env, error::Error, num::NonZeroU16};
 use ulid::Ulid;
 use vanguard_config::DatabaseConfig;
 use vanguard_postgres::{
@@ -16,12 +16,26 @@ use vanguard_postgres::{
 fn requires_explicit_opt_out_to_register_a_url() -> Result<(), Box<dyn Error>> {
     let ip = "192.0.2.10".parse()?;
     assert!(matches!(
-        ReplicaAddress::from_registration(ip, None, Some("http://orders.internal")),
+        ReplicaAddress::from_registration(ip, None, Some("http://orders.internal"), None, None),
         Err(ReplicaAddressError::UrlRequiresOptOut)
     ));
     assert!(matches!(
-        ReplicaAddress::from_registration(ip, Some(false), None),
+        ReplicaAddress::from_registration(ip, Some(false), None, None, None),
         Err(ReplicaAddressError::MissingUrl)
+    ));
+    assert!(matches!(
+        ReplicaAddress::from_registration(ip, None, None, None, None),
+        Err(ReplicaAddressError::MissingPort)
+    ));
+    assert!(matches!(
+        ReplicaAddress::from_registration(
+            ip,
+            Some(false),
+            Some("http://orders.internal"),
+            NonZeroU16::new(8080),
+            None
+        ),
+        Err(ReplicaAddressError::PortRequiresIp)
     ));
     Ok(())
 }
@@ -43,7 +57,6 @@ async fn replica_registration_replaces_the_address_and_memberships() -> Result<(
     services::Entity::insert(services::ActiveModel {
         id: Set(service_id.clone()),
         name: Set(service_id.clone()),
-        url: Set("http://orders.internal:3000".to_owned()),
         ..Default::default()
     })
     .exec(&tx)
@@ -85,16 +98,22 @@ async fn replica_registration_replaces_the_address_and_memberships() -> Result<(
     let id = Ulid::generate();
     let first = "192.0.2.10".parse()?;
     let second = "192.0.2.11".parse()?;
-    for (ip, group_ids) in [
-        (first, vec![preferred.clone(), backup.clone()]),
-        (second, vec![backup.clone()]),
+    for (ip, port, group_ids) in [
+        (first, 3000, vec![preferred.clone(), backup.clone()]),
+        (second, 3001, vec![backup.clone()]),
     ] {
         replicas::register(
             &tx,
             &service_id,
             ReplicaRegistration {
                 id,
-                address: ReplicaAddress::from_registration(ip, None, None)?,
+                address: ReplicaAddress::from_registration(
+                    ip,
+                    None,
+                    None,
+                    NonZeroU16::new(port),
+                    None,
+                )?,
                 weight: 1,
                 group_ids: &group_ids,
             },
@@ -108,6 +127,7 @@ async fn replica_registration_replaces_the_address_and_memberships() -> Result<(
         .await?
         .expect("registered replica");
     assert_eq!(replica.ip.map(|ip| ip.ip()), Some(second));
+    assert_eq!(replica.url, "http://192.0.2.11:3001/");
     assert_eq!(
         Entity::find()
             .filter(Column::ServiceId.eq(&service_id))
@@ -133,7 +153,7 @@ async fn replica_registration_replaces_the_address_and_memberships() -> Result<(
         &service_id,
         ReplicaRegistration {
             id,
-            address: ReplicaAddress::from_registration(second, Some(false), Some(url))?,
+            address: ReplicaAddress::from_registration(second, Some(false), Some(url), None, None)?,
             weight: 1,
             group_ids: std::slice::from_ref(&missing_group),
         },
@@ -150,7 +170,7 @@ async fn replica_registration_replaces_the_address_and_memberships() -> Result<(
         &service_id,
         ReplicaRegistration {
             id,
-            address: ReplicaAddress::from_registration(second, Some(false), Some(url))?,
+            address: ReplicaAddress::from_registration(second, Some(false), Some(url), None, None)?,
             weight: 1,
             group_ids: std::slice::from_ref(&backup),
         },
@@ -161,7 +181,7 @@ async fn replica_registration_replaces_the_address_and_memberships() -> Result<(
         .await?
         .expect("updated replica");
     assert!(replica.ip.is_none());
-    assert_eq!(replica.url.as_deref(), Some(url));
+    assert_eq!(replica.url, url);
 
     assert!(replicas::delete(&tx, &service_id, id).await?);
     assert!(!replicas::delete(&tx, &service_id, id).await?);

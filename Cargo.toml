@@ -3,10 +3,24 @@ members = [
     "admin",
     "libs/config",
     "libs/connection",
+    "libs/plugins",
     "libs/postgres",
     "libs/sec",
-    "libs/sec/stream-events",
     "proxy",
+    "sdk",
+    "tools/loadgen",
 ]
 default-members = ["proxy"]
 resolver = "3"
+
+# Measured on Linux in research/measurements/2026-12-15-memory.md: whole-program LTO with
+# one codegen unit shrinks the binary from 14.1 MB to 6.9 MB, and opt-level "s" keeps
+# idle and post-burst RSS under 8 MB at a cost of 7-10% single-worker throughput.
+[profile.release]
+codegen-units = 1
+lto = "fat"
+opt-level = "s"
+
+# The load generator measures the gateway; keep it as fast as possible.
+[profile.release.package.vanguard-loadgen]
+opt-level = 3

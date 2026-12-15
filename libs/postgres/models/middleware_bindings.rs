@@ -9,6 +9,11 @@ pub struct Model {
     pub service_id: String,
     #[sea_orm(column_type = "Text")]
     pub callback_url: String,
+    /// Never returned by the admin API after the response that created it.
+    #[sea_orm(column_type = "VarBinary(StringLen::None)", nullable)]
+    pub signing_secret: Option<Vec<u8>>,
+    pub timeout_ms: i32,
+    pub forward_headers: Vec<String>,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]

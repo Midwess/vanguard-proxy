@@ -1,10 +1,11 @@
+// Adapted from Compallm SEC (9b9c92f8). Copyright 2026 The Compallm Contributors.
+// Modified for Osant: yielded events removed. SPDX-License-Identifier: Elastic-2.0.
+
 use super::super::{
-    Mut, Read, Res, StreamEmitter, World,
-    schedule::EventMatcher,
+    Mut, Read, Res, World,
     state::{ComponentSlot, ComponentValues, ResourceSlot},
 };
 use crate::{Error, Result};
-
 #[doc(hidden)]
 #[derive(Clone, Copy)]
 pub struct Access {
@@ -16,21 +17,15 @@ impl Access {
     pub(in crate::orchestrator) fn conflicts(self, other: Self) -> bool {
         self.component == other.component && (self.mutable || other.mutable)
     }
-
-    pub(in crate::orchestrator) fn is_mutable(self) -> bool {
-        self.mutable
-    }
 }
 
 pub(in crate::orchestrator) trait Param {
-    const STREAMS: bool = false;
     type State: 'static;
     type Item<'a>;
     fn fetch<'a>(
         slot: &Self::State,
         components: &'a ComponentValues,
         world: &'a World,
-        events: Option<EventMatcher<'a>>,
     ) -> Result<Self::Item<'a>>;
     fn bind(output: &mut Vec<Access>) -> Self::State;
 }
@@ -39,12 +34,7 @@ impl Param for () {
     type State = ();
     type Item<'a> = ();
 
-    fn fetch<'a>(
-        _: &(),
-        _: &'a ComponentValues,
-        _: &'a World,
-        _: Option<EventMatcher<'a>>,
-    ) -> Result<()> {
+    fn fetch(_: &(), _: &ComponentValues, _: &World) -> Result<()> {
         Ok(())
     }
 
@@ -59,7 +49,6 @@ impl<T: 'static> Param for Read<'static, T> {
         slot: &Self::State,
         components: &'a ComponentValues,
         _: &'a World,
-        _: Option<EventMatcher<'a>>,
     ) -> Result<Self::Item<'a>> {
         components.read_at(slot)
     }
@@ -82,7 +71,6 @@ impl<T: 'static> Param for Mut<'static, T> {
         slot: &Self::State,
         components: &'a ComponentValues,
         _: &'a World,
-        _: Option<EventMatcher<'a>>,
     ) -> Result<Self::Item<'a>> {
         components.write_at(slot)
     }
@@ -105,7 +93,6 @@ impl<T: 'static> Param for Res<'static, T> {
         slot: &Self::State,
         _: &'a ComponentValues,
         world: &'a World,
-        _: Option<EventMatcher<'a>>,
     ) -> Result<Self::Item<'a>> {
         world.resource_at(slot)
     }
@@ -113,25 +100,6 @@ impl<T: 'static> Param for Res<'static, T> {
     fn bind(_: &mut Vec<Access>) -> Self::State {
         ResourceSlot::new()
     }
-}
-
-impl Param for StreamEmitter<'static> {
-    const STREAMS: bool = true;
-    type State = ();
-    type Item<'a> = StreamEmitter<'a>;
-
-    fn fetch<'a>(
-        _: &(),
-        _: &'a ComponentValues,
-        _: &'a World,
-        events: Option<EventMatcher<'a>>,
-    ) -> Result<Self::Item<'a>> {
-        Ok(StreamEmitter::new(
-            events.expect("event matcher is available to stream handlers"),
-        ))
-    }
-
-    fn bind(_: &mut Vec<Access>) {}
 }
 
 pub(super) trait ObserverParam: Param {}

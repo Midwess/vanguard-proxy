@@ -24,6 +24,11 @@ pub struct Model {
     #[sea_orm(column_type = "JsonBinary")]
     pub headers: Json,
     pub caller_group_id: Option<String>,
+    pub strip_path: bool,
+    pub preserve_host: bool,
+    pub listeners: Vec<String>,
+    #[sea_orm(column_type = "Text", nullable)]
+    pub strip_prefix: Option<String>,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
@@ -36,6 +41,8 @@ pub enum Relation {
         on_delete = "Restrict"
     )]
     CallerGroups,
+    #[sea_orm(has_many = "super::plugins::Entity")]
+    Plugins,
     #[sea_orm(has_many = "super::replica_groups::Entity")]
     ReplicaGroups,
     #[sea_orm(
@@ -51,6 +58,12 @@ pub enum Relation {
 impl Related<super::caller_groups::Entity> for Entity {
     fn to() -> RelationDef {
         Relation::CallerGroups.def()
+    }
+}
+
+impl Related<super::plugins::Entity> for Entity {
+    fn to() -> RelationDef {
+        Relation::Plugins.def()
     }
 }
 

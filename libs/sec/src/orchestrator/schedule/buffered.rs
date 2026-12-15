@@ -1,4 +1,7 @@
-use super::super::future_storage::{HandlerResult, HandlerUpdate, StoredFuture};
+// Adapted from Compallm SEC (9b9c92f8). Copyright 2026 The Compallm Contributors.
+// Modified for Osant: yielded events removed. SPDX-License-Identifier: Elastic-2.0.
+
+use super::super::future_storage::{HandlerResult, StoredFuture};
 use super::executor::Running as Active;
 use futures_buffered::{FuturesUnordered, FuturesUnorderedBounded};
 use futures_lite::Stream;
@@ -24,10 +27,7 @@ pub enum HandlerPolling {
 
 pub(super) const BUFFER_THRESHOLD: usize = 32;
 
-pub(super) struct EmittingSet<'a> {
-    running: BufferedSet<Emitting<'a>>,
-    deferred: smallvec::SmallVec<[Active<'a>; 2]>,
-}
+pub(super) struct EmittingSet<'a>(BufferedSet<Active<'a>>);
 
 enum BufferedSet<F> {
     Growable(FuturesUnordered<F>),
@@ -38,13 +38,6 @@ enum BufferedSet<F> {
 }
 
 impl<F: Future> BufferedSet<F> {
-    fn is_empty(&self) -> bool {
-        match self {
-            Self::Growable(futures) => futures.is_empty(),
-            Self::Bounded { primary, overflow } => primary.is_empty() && overflow.is_empty(),
-        }
-    }
-
     fn new(polling: HandlerPolling, capacity: usize) -> Self {
         match polling {
             HandlerPolling::Growable => Self::Growable(FuturesUnordered::with_capacity(capacity)),
@@ -83,81 +76,20 @@ impl<F: Future> BufferedSet<F> {
     }
 }
 
-pub(super) enum Outcome<'a> {
-    Complete {
-        invocation: usize,
-        system: usize,
-        yielded: Option<super::EventBlocks>,
-        result: HandlerResult,
-    },
-    Yielded(Active<'a>, super::EventBlocks),
-}
-
-struct Emitting<'a> {
-    active: Option<Active<'a>>,
-}
-
-impl<'a> Future for Emitting<'a> {
-    type Output = Outcome<'a>;
-
-    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        let job = self.active.as_mut().expect("buffered handler");
-        match job.future.poll_handler(cx) {
-            Poll::Ready(HandlerUpdate::Complete { result, yielded }) => {
-                let job = self.active.take().expect("finished handler");
-                Poll::Ready(Outcome::Complete {
-                    invocation: job.invocation,
-                    system: job.system,
-                    yielded,
-                    result,
-                })
-            }
-            Poll::Ready(HandlerUpdate::Yielded(event)) => Poll::Ready(Outcome::Yielded(
-                self.active.take().expect("yielding handler"),
-                event,
-            )),
-            Poll::Pending => Poll::Pending,
-        }
-    }
-}
-
 impl<'a> EmittingSet<'a> {
     pub(super) fn new(polling: HandlerPolling, capacity: usize) -> Self {
-        Self {
-            running: BufferedSet::new(polling, capacity),
-            deferred: smallvec::SmallVec::new(),
-        }
+        Self(BufferedSet::new(polling, capacity))
     }
 
-    fn push(&mut self, active: Active<'a>) {
-        self.running.push(Emitting {
-            active: Some(active),
-        });
+    pub(super) fn push(&mut self, active: Active<'a>) {
+        self.0.push(active);
     }
 
-    pub(super) fn poll_next(&mut self, cx: &mut Context<'_>) -> Poll<Option<Outcome<'a>>> {
-        self.running.poll_next(cx)
-    }
-
-    /// Whether a handler is running rather than waiting to resume after emitting.
-    pub(super) fn has_running(&self) -> bool {
-        !self.running.is_empty()
-    }
-
-    pub(super) fn defer(&mut self, active: Active<'a>) {
-        self.deferred.push(active);
-    }
-
-    /// Puts deferred handlers back into the set and reports whether there were any.
-    pub(super) fn resume(&mut self, cx: &Context<'_>) -> bool {
-        if self.deferred.is_empty() {
-            return false;
-        }
-        while let Some(active) = self.deferred.pop() {
-            self.push(active);
-        }
-        cx.waker().wake_by_ref();
-        true
+    pub(super) fn poll_next(
+        &mut self,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<(usize, usize, HandlerResult)>> {
+        self.0.poll_next(cx)
     }
 }
 

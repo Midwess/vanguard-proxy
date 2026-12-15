@@ -1,5 +1,6 @@
 mod caller_groups;
 mod middleware;
+mod plugins;
 mod replica_groups;
 mod replicas;
 mod routes;
@@ -63,6 +64,7 @@ pub(crate) fn configure(config: &mut web::ServiceConfig) {
     replicas::configure(config);
     caller_groups::configure(config);
     middleware::configure(config);
+    plugins::configure(config);
     config.service(web::resource("/config/revision").route(web::get().to(revision)));
 }
 
@@ -75,6 +77,9 @@ async fn revision(state: web::Data<AdminState>) -> Result<HttpResponse> {
 pub(super) enum Error {
     #[error("{0}")]
     BadRequest(&'static str),
+    /// A rejected value whose message names the offending field.
+    #[error("{0}")]
+    InvalidInput(String),
     #[error("{0} not found")]
     NotFound(&'static str),
     #[error("{0}")]
@@ -92,7 +97,7 @@ type Result<T> = std::result::Result<T, Error>;
 impl ResponseError for Error {
     fn status_code(&self) -> StatusCode {
         match self {
-            Self::BadRequest(_) => StatusCode::BAD_REQUEST,
+            Self::BadRequest(_) | Self::InvalidInput(_) => StatusCode::BAD_REQUEST,
             Self::NotFound(_) => StatusCode::NOT_FOUND,
             Self::Conflict(_) => StatusCode::CONFLICT,
             Self::TooLarge => StatusCode::PAYLOAD_TOO_LARGE,

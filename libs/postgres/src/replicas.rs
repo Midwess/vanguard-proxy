@@ -6,16 +6,17 @@ use sea_orm::{
     ColumnTrait, ConnectionTrait, DbErr, EntityTrait, QueryFilter, Set, TransactionSession,
     TransactionTrait,
 };
-use std::net::IpAddr;
+use std::{
+    net::{IpAddr, SocketAddr},
+    num::NonZeroU16,
+};
 use ulid::Ulid;
 use url::Url;
 
 /// The address to store after validating the replica registration request.
-pub struct ReplicaAddress(Address);
-
-enum Address {
-    DetectedIp(IpAddr),
-    Url(Url),
+pub struct ReplicaAddress {
+    ip: Option<IpAddr>,
+    url: Url,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -24,6 +25,12 @@ pub enum ReplicaAddressError {
     UrlRequiresOptOut,
     #[error("url is required when detect_ip is false")]
     MissingUrl,
+    #[error("port is required for an IP-detected replica")]
+    MissingPort,
+    #[error("set the port in the URL for URL-backed replicas")]
+    PortRequiresIp,
+    #[error("set the protocol in the URL for URL-backed replicas")]
+    ProtocolRequiresIp,
     #[error(
         "url must be an HTTP or gRPC endpoint with a host and without credentials or a fragment"
     )]
@@ -36,27 +43,72 @@ impl ReplicaAddress {
         observed_ip: IpAddr,
         detect_ip: Option<bool>,
         url: Option<&str>,
+        port: Option<NonZeroU16>,
+        protocol: Option<&str>,
     ) -> Result<Self, ReplicaAddressError> {
         if detect_ip.unwrap_or(true) {
-            return if url.is_none() {
-                Ok(Self(Address::DetectedIp(observed_ip)))
-            } else {
-                Err(ReplicaAddressError::UrlRequiresOptOut)
-            };
+            if url.is_some() {
+                return Err(ReplicaAddressError::UrlRequiresOptOut);
+            }
+            let port = port.ok_or(ReplicaAddressError::MissingPort)?;
+            let socket = SocketAddr::new(observed_ip, port.get());
+            let protocol = protocol.unwrap_or("http");
+            if !supported_protocol(protocol) {
+                return Err(ReplicaAddressError::InvalidUrl);
+            }
+            return Self::from_stored(Some(observed_ip), &format!("{protocol}://{socket}/"));
         }
+        if port.is_some() {
+            return Err(ReplicaAddressError::PortRequiresIp);
+        }
+        if protocol.is_some() {
+            return Err(ReplicaAddressError::ProtocolRequiresIp);
+        }
+        Self::from_stored(None, url.ok_or(ReplicaAddressError::MissingUrl)?)
+    }
 
-        let url = Url::parse(url.ok_or(ReplicaAddressError::MissingUrl)?)
-            .map_err(|_| ReplicaAddressError::InvalidUrl)?;
-        if !matches!(url.scheme(), "http" | "https" | "grpc" | "grpcs")
+    /// Keeps a replica's existing destination when updating unrelated fields.
+    pub fn from_stored(ip: Option<IpAddr>, url: &str) -> Result<Self, ReplicaAddressError> {
+        let url = Url::parse(url).map_err(|_| ReplicaAddressError::InvalidUrl)?;
+        if !supported_protocol(url.scheme())
             || url.host().is_none()
             || !url.username().is_empty()
             || url.password().is_some()
             || url.fragment().is_some()
+            || url.port() == Some(0)
         {
             return Err(ReplicaAddressError::InvalidUrl);
         }
-        Ok(Self(Address::Url(url)))
+        Ok(Self { ip, url })
     }
+
+    /// Returns the transport scheme of the destination.
+    pub fn protocol(&self) -> &str {
+        self.url.scheme()
+    }
+
+    /// Returns the explicit or standard dial port of the destination.
+    pub fn port(&self) -> u16 {
+        self.url.port().unwrap_or_else(|| match self.protocol() {
+            "https" | "grpcs" => 443,
+            _ => 80,
+        })
+    }
+
+    /// Changes the dial port without changing the existing protocol or authority.
+    pub fn with_port(mut self, port: NonZeroU16) -> Result<Self, ReplicaAddressError> {
+        if self.ip.is_none() {
+            return Err(ReplicaAddressError::PortRequiresIp);
+        }
+        self.url
+            .set_port(Some(port.get()))
+            .map_err(|_| ReplicaAddressError::InvalidUrl)?;
+        Ok(self)
+    }
+}
+
+fn supported_protocol(protocol: &str) -> bool {
+    matches!(protocol, "http" | "https" | "grpc" | "grpcs")
 }
 
 /// The complete desired state for one replica in a service.
@@ -92,16 +144,12 @@ async fn save(
     create: bool,
 ) -> Result<(), DbErr> {
     let id = registration.id.to_string();
-    let (ip, url) = match registration.address.0 {
-        Address::DetectedIp(ip) => (Some(ip.into()), None),
-        Address::Url(url) => (None, Some(url.into())),
-    };
     let tx = db.begin().await?;
     let mut insert = replicas::Entity::insert(replicas::ActiveModel {
         service_id: Set(service_id.to_owned()),
         id: Set(id.clone()),
-        ip: Set(ip),
-        url: Set(url),
+        ip: Set(registration.address.ip.map(Into::into)),
+        url: Set(registration.address.url.into()),
         weight: Set(registration.weight),
     });
     if !create {

@@ -3,7 +3,9 @@
 use std::env::{self, VarError};
 
 mod proxy;
+mod tls;
 pub use proxy::ProxyConfig;
+pub use tls::{CertificateFiles, TlsListenerConfig, TlsSettings};
 
 /// PostgreSQL connection settings. The default matches the local Compose service.
 pub struct DatabaseConfig {
@@ -13,9 +15,21 @@ pub struct DatabaseConfig {
 impl DatabaseConfig {
     /// Uses `DATABASE_URL` when set and the local Compose URL otherwise.
     pub fn from_env() -> Result<Self, VarError> {
-        match env::var("DATABASE_URL") {
+        Self::from_var("DATABASE_URL", || Ok(Self::default()))
+    }
+
+    /// Uses the proxy reader URL, falling back to `DATABASE_URL` for local development.
+    pub fn for_proxy() -> Result<Self, VarError> {
+        Self::from_var("VANGUARD_PROXY_DATABASE_URL", Self::from_env)
+    }
+
+    fn from_var(
+        name: &str,
+        fallback: impl FnOnce() -> Result<Self, VarError>,
+    ) -> Result<Self, VarError> {
+        match env::var(name) {
             Ok(url) => Ok(Self { url }),
-            Err(VarError::NotPresent) => Ok(Self::default()),
+            Err(VarError::NotPresent) => fallback(),
             Err(error) => Err(error),
         }
     }
