@@ -44,6 +44,10 @@ pub async fn serve(
         let shutdown = shutdown.clone();
         let pipeline = Rc::clone(&pipeline);
         async move {
+            // Small h2 frames and response heads must not wait for delayed ACKs.
+            if let Err(error) = stream.set_nodelay(true) {
+                log::debug!(event = "proxy.nodelay_failed", error:% = error; "could not disable Nagle's algorithm");
+            }
             let service = service_fn(|req| {
                 let pipeline = Rc::clone(&pipeline);
                 async move { Ok::<_, Infallible>(pipeline.handle(req, peer.ip()).await) }
