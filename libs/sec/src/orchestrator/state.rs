@@ -159,6 +159,10 @@ impl_bundle!(a: A: 0, b: B: 1, c: C: 2, d: D: 3, e: E: 4);
 impl_bundle!(a: A: 0, b: B: 1, c: C: 2, d: D: 3, e: E: 4, f: F: 5);
 impl_bundle!(a: A: 0, b: B: 1, c: C: 2, d: D: 3, e: E: 4, f: F: 5, g: G: 6);
 impl_bundle!(a: A: 0, b: B: 1, c: C: 2, d: D: 3, e: E: 4, f: F: 5, g: G: 6, h: H: 7);
+impl_bundle!(a: A: 0, b: B: 1, c: C: 2, d: D: 3, e: E: 4, f: F: 5, g: G: 6, h: H: 7, i: I: 8);
+impl_bundle!(a: A: 0, b: B: 1, c: C: 2, d: D: 3, e: E: 4, f: F: 5, g: G: 6, h: H: 7, i: I: 8, j: J: 9);
+impl_bundle!(a: A: 0, b: B: 1, c: C: 2, d: D: 3, e: E: 4, f: F: 5, g: G: 6, h: H: 7, i: I: 8, j: J: 9, k: K: 10);
+impl_bundle!(a: A: 0, b: B: 1, c: C: 2, d: D: 3, e: E: 4, f: F: 5, g: G: 6, h: H: 7, i: I: 8, j: J: 9, k: K: 10, l: L: 11);
 
 /// One component of a bundle. The bundle's vtable drops the component, so an
 /// entry is a cell pointer and the bundle pointer.
