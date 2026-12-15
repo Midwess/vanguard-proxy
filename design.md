@@ -22,10 +22,32 @@ The imported [connection crate](libs/connection/src/lib.rs) replays a bounded pr
 
 - Terminate TLS at Vanguard on `8443`, following [Kong's proxy listener layout](https://developer.konghq.com/gateway/configuration/#proxy-listen). Deployments can map external `443` to `8443` or override the bind address. Keep `8000` available for explicitly allowed cleartext traffic. Keep the admin listener private.
 - Use rustls with TLS 1.2 and 1.3 and ALPN for `h2` and `http/1.1`. Route the decrypted request with the same HTTP host, caller-group, and middleware rules as the cleartext listener. Keep request and response streaming, including gRPC trailers, unchanged by TLS termination.
-- Load certificate chains and keys from mounted PEM files. Select certificates by [SNI](https://developer.konghq.com/gateway/entities/sni/): an exact name wins over a configured `*.example.com` single-label wildcard, then the default certificate applies. Require a valid default certificate at startup when HTTPS is enabled. Keep private keys out of the database and logs. Validate a new certificate set before replacing the active one; a failed reload leaves it in service.
-- Enable the listener with `VANGUARD_TLS_ENABLED=true`, `VANGUARD_TLS_ADDR` (default `127.0.0.1:8443`), and the default certificate in `VANGUARD_TLS_CERT` and `VANGUARD_TLS_KEY`. `VANGUARD_TLS_SNI_CERTS` lists further `chain=key` pairs. Certificates are selected by the DNS names in their subject alternative names, the default's included; a name in two certificates is rejected. `SIGHUP` reloads the files.
+- Load certificate chains and keys from mounted PEM files and from the managed certificates in PostgreSQL (below). Select certificates by [SNI](https://developer.konghq.com/gateway/entities/sni/): an exact name wins over a `*.example.com` single-label wildcard, then the default certificate applies. The default file is optional; without it, a client whose SNI matches nothing, or that sends none, fails the handshake. An invalid configured file stops startup. Keep private keys out of logs. Validate a new certificate set before replacing the active one; a failed reload leaves it in service.
+- Enable the listener with `VANGUARD_TLS_ENABLED=true` and `VANGUARD_TLS_ADDR` (default `127.0.0.1:8443`), with an optional default certificate in `VANGUARD_TLS_CERT` and `VANGUARD_TLS_KEY` (both or neither). `VANGUARD_TLS_SNI_CERTS` lists further `chain=key` pairs. Certificates are selected by the DNS names in their subject alternative names, the default's included; a name in two certificates is rejected. `SIGHUP` reloads the files.
 - Use the `ring` provider (smaller than `aws-lc-rs`, without post-quantum key exchange) and offer only X25519 and P-256. rustls 0.23 servers rank P-384 above both, so a client listing P-384 with an X25519 key share would otherwise get a HelloRetryRequest and a slow `ring` P-384 exchange ([measurement](research/measurements/2026-12-15-tls.md)).
 - Treat TLS from Vanguard to a replica separately from client TLS. Verify the certificate against the replica URL's host, which can be a DNS name or an IP address with a matching IP subject alternative name. If a replica has a stored dial IP, connect to it without changing the URL's authority or TLS verification name. Internal certificate authorities can be configured without disabling verification (`VANGUARD_UPSTREAM_CA_BUNDLE`, added to the webpki roots).
+
+### Managed Certificates
+
+The admin issues and renews certificates for the domains in `VANGUARD_TLS_DOMAINS`, ported from midwess/gate-man's `cert generate` ([acme module](admin/acme/mod.rs)). Setting the variable turns the feature on; there is no API for adding domains.
+
+- **What is issued.** One Let's Encrypt certificate per domain, covering `domain` and `*.domain`.
+  - Control is proved with DNS-01 TXT records created through the Cloudflare API in the domain's existing zone (`zone` lookup, create, and delete by record ID). Every created record is deleted again.
+  - Libraries are those gate-man uses: `instant-acme` (with ring and rcgen) and `x509-parser`. Cloudflare is called directly instead of through `dns-update`, which would add reqwest, hickory, and aws-lc-rs or OpenSSL to the binary.
+  - HTTPS uses the bundled web PKI roots, not the OS trust store.
+- **What is stored.** All state is in PostgreSQL: `acme_accounts` (one account per directory, reused), `managed_domains` (listed or retired, status, last error, back-off, lease, renewal request), and `tls_certificates` (chain and key as plain PEM, like Kong's certificates table).
+- **When it renews.** A certificate renews at ⅔ of its actual lifetime: day 60 of today's 90-day certificates, day 43 of the 64-day ones Let's Encrypt issues from 10 Feb 2027, and day 30 of 45-day ones.
+  - The admin checks at start, then hourly with up to 5 minutes of jitter.
+  - A failure backs off from 1 h to 12 h and is recorded. `tls.certificate_expiring` is logged in the last 7 days.
+  - A lease taken by an atomic `UPDATE` lets only one admin issue a domain.
+  - A domain removed from the variable stops renewing; its certificate is served until it expires and is then deleted.
+- **How proxies get it.** Storing a certificate advances the configuration revision in the same transaction. Each proxy loads the unexpired certificates with its routing snapshot and swaps its TLS set without a restart. A file certificate keeps the names it covers, and an unusable row is skipped and logged.
+- **Emergency renewal.** `POST /tls/renew` (every listed domain) and `POST /tls/domains/{domain}/renew` renew at once, skipping the due time and back-off. They answer `202`, `409` while that domain is issuing, and `404` for an unlisted domain. `GET /tls/domains` reports status. These routes exist only when the feature is on.
+- **Configuration.**
+  - `CLOUDFLARE_API_TOKEN` (or gate-man's `CLOUD_FLARE_API_TOKEN`) needs `Zone:Read` and `DNS:Edit`. The admin refuses to start when domains are set without it.
+  - Optional: `VANGUARD_ACME_EMAIL`, `VANGUARD_ACME_DIRECTORY` (default Let's Encrypt production), and `VANGUARD_ACME_CA_BUNDLE`.
+- **Grants.** The proxy's read-only role needs `SELECT` on `tls_certificates`; the admin role needs read and write on all three tables. Database backups contain the private keys.
+- **Tests** run against Pebble and pebble-challtestsrv (`compose.yaml`) and a fake Cloudflare API; no test reaches Let's Encrypt or Cloudflare. Where containers cannot resolve service names, start challtestsrv first and set `PEBBLE_DNS_SERVER=<its IP>:8053` for Pebble.
 
 ## Memory Budget
 
