@@ -7,12 +7,17 @@ use hyper_util::{
     rt::{TokioIo, TokioTimer},
     server::conn::auto,
 };
-use std::{convert::Infallible, io, pin::pin, rc::Rc, time::Duration};
-use tokio::net::TcpListener;
+use rustls::ServerConfig;
+use std::{convert::Infallible, io, net::SocketAddr, pin::pin, rc::Rc, sync::Arc, time::Duration};
+use tokio::{net::TcpListener, sync::watch};
+use tokio_rustls::TlsAcceptor;
 use tokio_util::sync::CancellationToken;
 use vanguard_connection::listener;
 
 pub(super) const MAX_CONNECTIONS: usize = 128;
+/// A client that has not finished its TLS handshake by then is disconnected, like one that
+/// is slow to send its request head.
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Clone, Copy)]
 struct LocalExecutor;
@@ -23,12 +28,65 @@ impl<F: Future<Output = ()> + 'static> Executor<F> for LocalExecutor {
     }
 }
 
+/// How accepted connections reach Hyper.
+pub enum Transport {
+    /// HTTP/1.1 and h2c on the cleartext listener.
+    Cleartext,
+    /// TLS first, with the newest configuration for each new connection.
+    Tls(watch::Receiver<Arc<ServerConfig>>),
+}
+
 pub async fn serve(
     socket: TcpListener,
     stop: CancellationToken,
     pipeline: Rc<RequestPipeline>,
     limit: usize,
+    transport: Transport,
 ) -> io::Result<()> {
+    let builder = Rc::new(builder());
+    let shutdown = stop.clone();
+    let transport = Rc::new(transport);
+
+    listener::serve(socket, stop, limit, move |stream, peer| {
+        let builder = Rc::clone(&builder);
+        let shutdown = shutdown.clone();
+        let pipeline = Rc::clone(&pipeline);
+        let transport = Rc::clone(&transport);
+        async move {
+            // Small h2 frames and response heads must not wait for delayed ACKs.
+            if let Err(error) = stream.set_nodelay(true) {
+                log::debug!(event = "proxy.nodelay_failed", error:% = error; "could not disable Nagle's algorithm");
+            }
+            match &*transport {
+                Transport::Cleartext => {
+                    let io = TokioIo::new(stream);
+                    connection(&builder, io, &pipeline, peer, Listener::Proxy, shutdown).await;
+                }
+                Transport::Tls(configs) => {
+                    let acceptor = TlsAcceptor::from(Arc::clone(&configs.borrow()));
+                    let stream =
+                        match tokio::time::timeout(HANDSHAKE_TIMEOUT, acceptor.accept(stream)).await
+                        {
+                            Ok(Ok(stream)) => stream,
+                            Ok(Err(error)) => {
+                                log::debug!(event = "proxy.tls_handshake_failed", error:% = error; "TLS handshake failed");
+                                return;
+                            }
+                            Err(_) => {
+                                log::debug!(event = "proxy.tls_handshake_failed", error = "timed out"; "TLS handshake failed");
+                                return;
+                            }
+                        };
+                    let io = TokioIo::new(stream);
+                    connection(&builder, io, &pipeline, peer, Listener::ProxyTls, shutdown).await;
+                }
+            }
+        }
+    })
+    .await
+}
+
+fn builder() -> auto::Builder<LocalExecutor> {
     let mut builder = auto::Builder::new(LocalExecutor);
     builder
         .http1()
@@ -39,41 +97,41 @@ pub async fn serve(
         .http2()
         .max_concurrent_streams(32)
         .max_header_list_size(16 * 1024);
-    let builder = Rc::new(builder);
-    let shutdown = stop.clone();
+    builder
+}
 
-    listener::serve(socket, stop, limit, move |stream, peer| {
-        let builder = Rc::clone(&builder);
-        let shutdown = shutdown.clone();
-        let pipeline = Rc::clone(&pipeline);
-        async move {
-            // Small h2 frames and response heads must not wait for delayed ACKs.
-            if let Err(error) = stream.set_nodelay(true) {
-                log::debug!(event = "proxy.nodelay_failed", error:% = error; "could not disable Nagle's algorithm");
-            }
-            let service = service_fn(|req| {
-                // Open the exchange now, not on first poll, so a dropped request is recorded.
-                let handling = pipeline.handle(
-                    req,
-                    Client {
-                        peer: peer.ip(),
-                        listener: Listener::Proxy,
-                    },
-                );
-                async move { Ok::<_, Infallible>(handling.await) }
-            });
-            let mut connection = pin!(builder.serve_connection(TokioIo::new(stream), service));
-            let result = tokio::select! {
-                result = &mut connection => result,
-                _ = shutdown.cancelled() => {
-                    connection.as_mut().graceful_shutdown();
-                    connection.await
-                }
-            };
-            if let Err(error) = result {
-                log::debug!(event = "proxy.connection_failed", error:% = error; "proxy connection ended with an error");
-            }
+/// Serves one connection's requests through the pipeline until it closes or the gateway
+/// stops, which lets in-flight requests finish.
+async fn connection<I>(
+    builder: &auto::Builder<LocalExecutor>,
+    io: I,
+    pipeline: &Rc<RequestPipeline>,
+    peer: SocketAddr,
+    listener: Listener,
+    shutdown: CancellationToken,
+) where
+    I: hyper::rt::Read + hyper::rt::Write + Unpin + 'static,
+{
+    let service = service_fn(|req| {
+        // Open the exchange now, not on first poll, so a dropped request is recorded.
+        let handling = pipeline.handle(
+            req,
+            Client {
+                peer: peer.ip(),
+                listener,
+            },
+        );
+        async move { Ok::<_, Infallible>(handling.await) }
+    });
+    let mut connection = pin!(builder.serve_connection(io, service));
+    let result = tokio::select! {
+        result = &mut connection => result,
+        _ = shutdown.cancelled() => {
+            connection.as_mut().graceful_shutdown();
+            connection.await
         }
-    })
-    .await
+    };
+    if let Err(error) = result {
+        log::debug!(event = "proxy.connection_failed", error:% = error; "proxy connection ended with an error");
+    }
 }

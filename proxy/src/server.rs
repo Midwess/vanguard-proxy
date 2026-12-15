@@ -60,20 +60,38 @@ fn serve_from_env() -> io::Result<()> {
         })
 }
 
-/// Both listeners are bound before either begins serving requests.
+/// Every listener is bound before any begins serving requests.
 struct Gateway {
     proxy: StdListener,
     admin: Option<TcpListener>,
+    https: Option<Https>,
     workers: usize,
+}
+
+/// The bound HTTPS socket and the TLS configuration built from validated certificates.
+struct Https {
+    socket: StdListener,
+    config: Arc<rustls::ServerConfig>,
 }
 
 impl Gateway {
     async fn bind(config: &ProxyConfig) -> io::Result<Self> {
         // HTTPS needs a valid certificate set, the default included, before anything binds.
-        if let Some(https) = &config.tls.listener {
-            tls::CertificateStore::load(https)?;
-        }
+        let tls_config = match &config.tls.listener {
+            Some(https) => Some(tls::server_config(Arc::new(tls::CertificateStore::load(
+                https,
+            )?))?),
+            None => None,
+        };
+        let https = match (tls_config, &config.tls.listener) {
+            (Some(config), Some(https)) => Some(Https {
+                socket: bind("https", https.addr).await?.into_std()?,
+                config,
+            }),
+            _ => None,
+        };
         Ok(Self {
+            https,
             proxy: bind("proxy", config.proxy_addr).await?.into_std()?,
             admin: match config.admin_addr {
                 Some(addr) => Some(bind("admin", addr).await?),
@@ -85,6 +103,13 @@ impl Gateway {
 
     fn proxy_addr(&self) -> io::Result<SocketAddr> {
         self.proxy.local_addr()
+    }
+
+    fn https_addr(&self) -> io::Result<Option<SocketAddr>> {
+        self.https
+            .as_ref()
+            .map(|https| https.socket.local_addr())
+            .transpose()
     }
 
     fn admin_addr(&self) -> io::Result<Option<SocketAddr>> {
@@ -106,6 +131,21 @@ impl Gateway {
         } else {
             log::info!(event = "gateway.start", proxy_addr:% = proxy, workers = self.workers; "proxy listener bound (admin disabled)");
         }
+        if let Some(https) = self.https_addr()? {
+            log::info!(event = "gateway.https_start", https_addr:% = https; "HTTPS listener bound");
+        }
+        // Workers read the TLS configuration per connection; reloads replace it here.
+        let (tls_configs, https) = match self.https {
+            Some(Https { socket, config }) => {
+                let (configs, receiver) = watch::channel(config);
+                let https = worker::HttpsListener {
+                    socket,
+                    configs: receiver,
+                };
+                (Some(configs), Some(https))
+            }
+            None => (None, None),
+        };
 
         LocalSet::new()
             .run_until(async move {
@@ -115,8 +155,10 @@ impl Gateway {
                 let (address_book, address_updates) = watch::channel(Arc::new(addresses));
                 let resolving = snapshots.subscribe();
                 let mut workers = worker::Workers::default();
+                let _tls_configs = tls_configs;
                 if let Err(error) = workers.start(
                     self.proxy,
+                    https,
                     self.workers,
                     worker::Updates {
                         snapshots: updates,
