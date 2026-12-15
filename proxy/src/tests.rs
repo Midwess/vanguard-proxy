@@ -268,7 +268,7 @@ async fn serves_admin_on_supervisor_and_hyper_on_proxy_worker() -> Result<(), Bo
 }
 
 /// Writes one raw HTTP/1.1 request and reads the reply until the server closes or 2 s pass.
-async fn exchange_raw(
+pub(crate) async fn exchange_raw(
     proxy: std::net::SocketAddr,
     request: &str,
 ) -> Result<String, Box<dyn Error>> {

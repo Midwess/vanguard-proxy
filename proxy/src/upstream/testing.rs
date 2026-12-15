@@ -83,10 +83,16 @@ pub type DescribedBody = StreamBody<
 
 /// Answers with a JSON description; a request with `x-want-trailers` also gets
 /// `grpc-status: 0` trailers, the way a gRPC server ends a call. With `x-stall-ms`, the
-/// body's first frame is followed by a pause that long before the final frame.
+/// body's first frame is followed by a pause that long before the final frame. With
+/// `x-want-status`, the response has that status.
 async fn describe(request: Request<hyper::body::Incoming>) -> Response<DescribedBody> {
     let (head, body) = request.into_parts();
     let want_trailers = head.headers.contains_key("x-want-trailers");
+    let status = head
+        .headers
+        .get("x-want-status")
+        .and_then(|value| hyper::StatusCode::from_bytes(value.as_bytes()).ok())
+        .unwrap_or(hyper::StatusCode::OK);
     let stall = head
         .headers
         .get("x-stall-ms")
@@ -134,7 +140,9 @@ async fn describe(request: Request<hyper::body::Incoming>) -> Response<Described
         }
         frame
     });
-    Response::new(StreamBody::new(Box::pin(frames)))
+    let mut response: Response<DescribedBody> = Response::new(StreamBody::new(Box::pin(frames)));
+    *response.status_mut() = status;
+    response
 }
 
 #[derive(Clone, Copy)]
