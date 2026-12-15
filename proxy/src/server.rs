@@ -41,6 +41,9 @@ use tokio_util::sync::CancellationToken;
 use upstream::dns::{self, AddressBook, SystemResolver};
 use vanguard_config::{DatabaseConfig, InstanceConfig, ProxyConfig};
 
+/// One arena shared by every worker thread, small per-thread caches, and freed pages
+/// returned to the system after a second (Hero's `lean` profile); see `design.md`.
+#[hero::main(memory = "lean")]
 fn main() -> io::Result<()> {
     logging::setup()?;
     let served = serve_from_env();

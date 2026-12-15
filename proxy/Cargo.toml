@@ -16,6 +16,9 @@ hyper = { version = "1", default-features = false, features = ["client", "http1"
 hyper-util = { version = "0.1", default-features = false, features = ["server-auto", "tokio"] }
 ipnetwork = "0.21"
 log = { version = "0.4", features = ["kv"] }
+# `#[hero::main(memory = "lean")]`: jemalloc with Hero's lean profile, and transparent
+# huge pages off. The admin is served by this binary, so it shares the allocator.
+midwess-hero = { version = "1.7", default-features = false, features = ["allocator"] }
 percent-encoding = "2.3"
 ring = "0.17"
 regex = { version = "1", default-features = false, features = ["std", "perf", "unicode-perl"] }

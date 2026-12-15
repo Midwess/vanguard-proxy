@@ -1,10 +1,13 @@
 //! Returns freed heap memory to the operating system once the gateway goes idle.
 //!
-//! glibc keeps memory freed after a burst inside its heaps, so without help the process
-//! stays at its peak RSS (`research/measurements/2026-12-15-memory.md`). While no client
-//! connection is open, the supervisor asks the allocator to release free pages every
-//! 250 ms. Under load it never does: trimming every 250 ms during a burst cut throughput
-//! by half or more. Other platforms have nothing to do.
+//! The global allocator is jemalloc with Hero's `lean` profile (`#[hero::main]` in
+//! `server.rs`): its background thread returns pages freed by Rust code after a second,
+//! under load and at rest. glibc's heap now holds only what C code allocates with
+//! `malloc`. This task still trims that heap every 250 ms while no client connection is
+//! open. It was measured against glibc as the global allocator, before jemalloc
+//! (`research/measurements/2026-12-15-memory.md`); with jemalloc it is expected to matter
+//! little, and it stays until a new measurement decides. Under load it never runs:
+//! trimming every 250 ms during a burst cut throughput by half or more.
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use tokio_util::sync::CancellationToken;
@@ -74,6 +77,15 @@ fn trim() {
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    #[test]
+    fn the_gateway_allocates_through_jemalloc() {
+        let block = std::hint::black_box(vec![1u8; 8 << 20]);
+        let stats = hero::allocator::stats().expect("jemalloc reports its counters");
+        // Without jemalloc as the global allocator, it would hold only its own metadata.
+        assert!(stats.allocated >= block.len(), "{stats:?}");
+        assert!(stats.resident >= stats.active && stats.active >= stats.allocated);
+    }
 
     #[tokio::test]
     async fn stops_when_the_gateway_stops() {
