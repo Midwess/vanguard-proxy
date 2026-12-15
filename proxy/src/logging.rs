@@ -28,6 +28,8 @@ const QUEUE_LIMIT: usize = 1024 * 1024;
 const BATCH_BYTES: usize = 64 * 1024;
 /// How long `flush` waits for queued records at shutdown.
 const FLUSH_WAIT: Duration = Duration::from_secs(2);
+/// An idle writer wakes this often to report drops that no later record followed.
+const REPORT_INTERVAL: Duration = Duration::from_millis(500);
 
 /// Installs the process logger, writing to standard error.
 pub fn setup() -> io::Result<()> {
@@ -127,10 +129,12 @@ impl Log for ProcessLog {
         }
     }
 
-    /// Waits, for a bounded time, until queued records reach the sink.
+    /// Waits, for a bounded time, until queued records and drop reports reach the sink.
     fn flush(&self) {
         let deadline = Instant::now() + FLUSH_WAIT;
-        while self.queued_bytes() > 0 && Instant::now() < deadline {
+        let pending =
+            || self.queued_bytes() > 0 || self.counters.unreported.load(Ordering::Relaxed) > 0;
+        while pending() && Instant::now() < deadline {
             thread::sleep(Duration::from_millis(1));
         }
     }
@@ -143,22 +147,33 @@ fn write_records(
     counters: &Counters,
 ) {
     let mut output = BufWriter::with_capacity(BATCH_BYTES, sink);
-    while let Ok(first) = records.recv() {
-        let mut batch = first.len();
-        // Write errors have nowhere to be reported; the lines are lost either way.
-        let _ = output.write_all(&first);
-        while batch < BATCH_BYTES {
-            let Ok(line) = records.try_recv() else {
-                break;
-            };
-            batch += line.len();
-            let _ = output.write_all(&line);
+    loop {
+        let mut batch = 0;
+        match records.recv_timeout(REPORT_INTERVAL) {
+            Ok(first) => {
+                batch += first.len();
+                // Write errors have nowhere to be reported; the lines are lost either way.
+                let _ = output.write_all(&first);
+                while batch < BATCH_BYTES {
+                    let Ok(line) = records.try_recv() else {
+                        break;
+                    };
+                    batch += line.len();
+                    let _ = output.write_all(&line);
+                }
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
         }
-        let dropped = counters.unreported.swap(0, Ordering::Relaxed);
+        let dropped = counters.unreported.load(Ordering::Relaxed);
         if dropped > 0 {
             let _ = write_dropped(&mut output, dropped);
         }
-        let _ = output.flush();
+        if batch > 0 || dropped > 0 {
+            let _ = output.flush();
+        }
+        // Released only once written, so `flush` waits for these lines and the report.
+        counters.unreported.fetch_sub(dropped, Ordering::Relaxed);
         counters.queued.fetch_sub(batch, Ordering::Relaxed);
     }
 }
