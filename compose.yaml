@@ -20,7 +20,8 @@ services:
   pebble:
     image: ghcr.io/letsencrypt/pebble:latest
     profiles: [acme]
-    command: -config test/config/pebble-config.json -strict -dnsserver challtestsrv:8053
+    # Runtimes without service-name DNS: set PEBBLE_DNS_SERVER to challtestsrv's IP:8053.
+    command: -config test/config/pebble-config.json -strict -dnsserver ${PEBBLE_DNS_SERVER:-challtestsrv:8053}
     environment:
       PEBBLE_VA_NOSLEEP: "1"
       PEBBLE_WFE_NONCEREJECT: "0"

@@ -1,6 +1,8 @@
 //! The admin API on an ephemeral port, shared by the admin integration tests.
 #![allow(dead_code)]
 
+pub mod cloudflare;
+
 use http_body_util::{BodyExt, Full};
 use hyper::{HeaderMap, Method, Request, StatusCode, body::Bytes, client::conn::http1};
 use hyper_util::rt::TokioIo;

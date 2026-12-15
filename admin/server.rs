@@ -1,5 +1,6 @@
 //! Actix Web admin service driven by the gateway's local runtime.
 
+pub mod acme;
 mod controllers;
 
 use actix_http::HttpService;
