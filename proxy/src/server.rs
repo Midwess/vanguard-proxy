@@ -14,6 +14,7 @@ mod routing;
 mod streaming_tests;
 #[cfg(test)]
 mod tests;
+mod tls;
 mod upstream;
 mod worker;
 
@@ -68,6 +69,10 @@ struct Gateway {
 
 impl Gateway {
     async fn bind(config: &ProxyConfig) -> io::Result<Self> {
+        // HTTPS needs a valid certificate set, the default included, before anything binds.
+        if let Some(https) = &config.tls.listener {
+            tls::CertificateStore::load(https)?;
+        }
         Ok(Self {
             proxy: bind("proxy", config.proxy_addr).await?.into_std()?,
             admin: match config.admin_addr {
