@@ -184,6 +184,7 @@ async fn serve_admin_and_proxy() -> Result<(), Box<dyn Error>> {
             },
         ],
         networks: Vec::new(),
+        signing_key: Some(crate::fixtures::signing_key_row()),
         ..Default::default()
     };
     for (name, upstream, read_timeout_ms) in [("live", &live, 60_000), ("slow", &slow, 100)] {

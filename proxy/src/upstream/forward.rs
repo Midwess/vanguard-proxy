@@ -4,7 +4,10 @@
 //! bytes stream with Hyper's backpressure in both directions.
 
 use super::{
-    headers::{is_websocket_upgrade, join_cookies, remove_hop_by_hop, set_websocket_upgrade},
+    headers::{
+        is_websocket_upgrade, join_cookies, remove_connection_options, remove_hop_by_hop,
+        set_websocket_upgrade,
+    },
     pool::{self, Origin, Pool, Protocol, Sender},
     reserved_path::is_reserved,
     timeouts::{ReadTimeout, timed_out},
@@ -14,6 +17,7 @@ use crate::{
     body::RequestBody,
     pipeline::exchange::UpstreamRewrite,
     routing::{Destination, Replica, Scheme, SelectedRoute},
+    signing::PendingSignature,
     tunnel::UpstreamUpgrade,
 };
 use hyper::{
@@ -46,6 +50,8 @@ pub enum ForwardError {
     /// The final upstream path is under `/_vanguard/`, which only Vanguard's own middleware
     /// callbacks use. Nothing was sent; answered like an unmatched route.
     ReservedPath,
+    /// The snapshot has no usable signing key. Nothing was dialed.
+    NoSigningKey,
 }
 
 impl std::fmt::Display for ForwardError {
@@ -67,6 +73,7 @@ impl std::fmt::Display for ForwardError {
             ForwardError::ReservedPath => {
                 formatter.write_str("the upstream path is under the reserved /_vanguard/")
             }
+            ForwardError::NoSigningKey => formatter.write_str("the gateway has no signing key"),
         }
     }
 }
@@ -176,7 +183,9 @@ pub async fn connect(
 }
 
 /// Sends the request on `connection` and waits for the response head. Never retried:
-/// from here on the upstream may have received request bytes.
+/// from here on the upstream may have received request bytes. The request is signed for
+/// `replica` as the last change to its head.
+#[allow(clippy::too_many_arguments)]
 pub async fn send(
     pool: &RefCell<Pool>,
     connection: Connection,
@@ -185,9 +194,18 @@ pub async fn send(
     parts: request::Parts,
     rewrite: &UpstreamRewrite,
     body: RequestBody,
+    signature: PendingSignature<'_>,
 ) -> Result<Response<ReadTimeout>, ForwardError> {
     let Connection { origin, mut sender } = connection;
-    let request = match upstream_request(route, replica, origin.protocol, parts, rewrite, body) {
+    let request = match upstream_request(
+        route,
+        replica,
+        origin.protocol,
+        parts,
+        rewrite,
+        body,
+        signature,
+    ) {
         Ok(request) => request,
         Err(error) => {
             // Nothing was sent, so the connection stays usable.
@@ -222,6 +240,8 @@ pub async fn send(
         idle_timeout: read_timeout,
     });
     let (mut head, body) = response.into_parts();
+    // The upstream's `Connection` names apply to this hop only, as do the fixed fields.
+    remove_connection_options(&mut head.headers);
     remove_hop_by_hop(&mut head.headers);
     if let Some(upgrade) = upgrade {
         set_websocket_upgrade(&mut head.headers);
@@ -261,6 +281,7 @@ impl ForwardError {
             ForwardError::UnexpectedUpgrade => "upstream_protocol",
             ForwardError::InvalidTarget => "invalid_target",
             ForwardError::ReservedPath => "reserved_path",
+            ForwardError::NoSigningKey => "no_signing_key",
         }
     }
 }
@@ -280,7 +301,7 @@ fn millis(value: i32) -> Duration {
 }
 
 /// Rewrites the client's head for the replica: path, authority, and protocol version.
-/// A plugin's `rewrite` replaces the computed path or authority.
+/// A plugin's `rewrite` replaces the computed path or authority. Signs the result last.
 fn upstream_request(
     route: &SelectedRoute,
     replica: &Replica,
@@ -288,6 +309,7 @@ fn upstream_request(
     mut parts: request::Parts,
     rewrite: &UpstreamRewrite,
     body: RequestBody,
+    signature: PendingSignature<'_>,
 ) -> Result<Request<RequestBody>, ForwardError> {
     let matched = route.matched();
     let query = parts.uri.query();
@@ -352,6 +374,11 @@ fn upstream_request(
             parts.headers.remove(UPGRADE);
         }
     }
+    // The last change to the head: nothing can override the gateway's result. Hyper adds
+    // only framing after this.
+    signature
+        .apply(&mut parts, None)
+        .map_err(|_| ForwardError::InvalidTarget)?;
     Ok(Request::from_parts(parts, body))
 }
 

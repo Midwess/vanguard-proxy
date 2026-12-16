@@ -74,6 +74,7 @@ fn office_gateway(list: &str) -> Rc<RequestPipeline> {
             caller_group_id: "01JOFFICE".into(),
             network: "203.0.113.0/24".parse().unwrap(),
         }],
+        signing_key: Some(crate::fixtures::signing_key_row()),
         ..Default::default()
     })
     .unwrap();

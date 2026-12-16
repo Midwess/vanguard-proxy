@@ -40,6 +40,22 @@ fn closed_port() -> SocketAddr {
 }
 
 #[tokio::test]
+async fn the_signed_request_id_is_the_logged_request_id() {
+    LocalSet::new()
+        .run_until(async {
+            let upstream = TestUpstream::start(Speaks::Http1, Duration::ZERO).await;
+            let gateway = Setup::to(base(&upstream, "http")).gateway();
+            take_records();
+            let reply = send(&gateway, get("/r")).await;
+            assert_eq!(reply.status, StatusCode::OK);
+            let signature = crate::signing::testing::verify_described(&reply.body);
+            let record = only_record();
+            assert_eq!(signature.get("i"), Some(record["request_id"].as_str()));
+        })
+        .await;
+}
+
+#[tokio::test]
 async fn a_forwarded_request_records_its_route_replica_and_upstream_outcome() {
     LocalSet::new()
         .run_until(async {
@@ -233,6 +249,7 @@ async fn the_clients_caller_group_is_recorded_by_name() {
             caller_group_id: "01JOFFICE".into(),
             network: "192.0.2.0/24".parse().unwrap(),
         }],
+        signing_key: Some(crate::fixtures::signing_key_row()),
         ..Default::default()
     })
     .unwrap();

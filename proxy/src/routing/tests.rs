@@ -54,6 +54,7 @@ fn matches_priority_and_longest_cidr_without_leaking_a_group_rule() -> Result<()
                 caller_group_id: "partner".into(),
             },
         ],
+        signing_key: Some(crate::fixtures::signing_key_row()),
         ..Default::default()
     })?);
     let query = Request::builder()
@@ -107,6 +108,7 @@ fn rejects_an_invalid_candidate() {
         routes: vec![bad],
         plugins: Vec::new(),
         networks: Vec::new(),
+        signing_key: Some(crate::fixtures::signing_key_row()),
         ..Default::default()
     });
     assert!(result.is_err());
@@ -156,6 +158,7 @@ mod plugins_per_route {
             ],
             plugins,
             networks: Vec::new(),
+            signing_key: Some(crate::fixtures::signing_key_row()),
             ..Default::default()
         })
         .map(Arc::new)
@@ -336,7 +339,7 @@ mod tiers {
             replicas,
             current_versions: Vec::new(),
             certificates: Vec::new(),
-            signing_key: None,
+            signing_key: Some(crate::fixtures::signing_key_row()),
         }
     }
 
@@ -540,6 +543,7 @@ mod listeners {
             revision: 1,
             services: vec![service()],
             routes: vec![only],
+            signing_key: Some(crate::fixtures::signing_key_row()),
             ..Default::default()
         })
         .map(Arc::new)
@@ -601,6 +605,7 @@ mod middleware {
             services: vec![crate::fixtures::service()],
             routes: vec![route("orders"), route("health")],
             current_versions: vec![version("service", rules)],
+            signing_key: Some(crate::fixtures::signing_key_row()),
             ..Default::default()
         };
         for provider in providers {
@@ -673,6 +678,7 @@ mod middleware {
                 path_prefix: Some("/orders".into()),
                 ..crate::fixtures::route()
             }],
+            signing_key: Some(crate::fixtures::signing_key_row()),
             ..Default::default()
         };
         providers()[0].add_to(&mut rows);
@@ -730,6 +736,7 @@ mod middleware {
             revision: 1,
             services: vec![crate::fixtures::service()],
             current_versions: vec![version("service", json!({}))],
+            signing_key: Some(crate::fixtures::signing_key_row()),
             ..Default::default()
         };
         identity.add_to(&mut rows);
@@ -815,5 +822,74 @@ mod middleware {
         let identity = Provider::new("identity", "auth", ["http://auth.internal:8080/".into()]);
         let snapshot = compile(json!({"middleware": ["auth"]}), &[identity]).unwrap();
         assert_eq!(snapshot.dial_names().collect::<Vec<_>>(), ["auth.internal"]);
+    }
+}
+
+mod signing {
+    use super::*;
+    use crate::fixtures::signing_key_row;
+    use vanguard_postgres::models::signing_keys;
+
+    fn snapshot(signing_key: Option<signing_keys::Model>) -> Arc<Snapshot> {
+        let unversioned = services::Model {
+            id: "draft".into(),
+            name: "draft".into(),
+            current_version: None,
+            ..crate::fixtures::service()
+        };
+        Arc::new(
+            Snapshot::compile(SnapshotRows {
+                revision: 3,
+                services: vec![service(), unversioned],
+                routes: vec![route("checkout", "checkout", 0)],
+                signing_key,
+                ..Default::default()
+            })
+            .expect("a snapshot compiles with or without a usable key"),
+        )
+    }
+
+    #[test]
+    fn a_usable_key_is_compiled_with_the_snapshot() {
+        let snapshot = snapshot(Some(signing_key_row()));
+        assert_eq!(snapshot.signing_key().map(|key| key.generation()), Some(1));
+    }
+
+    #[test]
+    fn a_missing_or_rejected_key_leaves_the_snapshot_without_one() {
+        assert!(snapshot(None).signing_key().is_none());
+        let mismatched = signing_keys::Model {
+            public_key: vec![7; 32],
+            ..signing_key_row()
+        };
+        let rejected = snapshot(Some(mismatched));
+        assert!(rejected.signing_key().is_none());
+        // Routing still works; only hops fail closed.
+        assert_eq!(rejected.route_count(), 1);
+        let unknown = signing_keys::Model {
+            algorithm: "rsa".into(),
+            ..signing_key_row()
+        };
+        assert!(snapshot(Some(unknown)).signing_key().is_none());
+    }
+
+    #[test]
+    fn each_service_signs_as_its_current_version() {
+        let snapshot = snapshot(Some(signing_key_row()));
+        assert_eq!(snapshot.signed_service(0), "orders@1.0.0");
+        assert_eq!(
+            snapshot.signed_service(1),
+            "",
+            "no current version, nothing routed"
+        );
+        let request = Request::get("/").body(()).unwrap().into_parts().0;
+        let selected = snapshot
+            .select(
+                &request,
+                "192.0.2.10".parse().unwrap(),
+                crate::routing::Listener::Proxy,
+            )
+            .expect("the route matches");
+        assert_eq!(selected.matched().signed_service, "orders@1.0.0");
     }
 }

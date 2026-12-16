@@ -22,6 +22,7 @@ mod plugins;
 mod registry;
 mod repeats;
 mod routing;
+mod signing;
 #[cfg(test)]
 mod streaming_tests;
 #[cfg(test)]

@@ -23,10 +23,14 @@ use crate::{
     body::{Completion, OpenExchange, RequestBody, ResponseBody},
     client_ip,
     routing::Router,
+    signing::{self, HopOrigin, HopTarget, PendingSignature},
     tunnel::UpstreamUpgrade,
     upstream::{
         forward::{self, ForwardError},
-        headers::{is_websocket_upgrade, remove_hop_by_hop, set_websocket_upgrade},
+        headers::{
+            is_websocket_upgrade, remove_connection_options, remove_hop_by_hop,
+            set_websocket_upgrade,
+        },
         health::Health,
         pool::Pool,
         tls::UpstreamTls,
@@ -138,13 +142,20 @@ impl RequestPipeline {
         client: exchange::Client,
     ) -> impl Future<Output = Response<Body>> + use<B> {
         let received = Instant::now();
-        let (parts, body) = request.into_parts();
+        let (mut parts, body) = request.into_parts();
         // Ingress order: the client IP comes first, from the headers exactly as received.
         // Hop-by-hop headers are addressed to Vanguard, so an `X-Forwarded-For` the client
         // lists in `Connection` still counts here. Anything that removes or changes request
-        // headers at ingress (gateway-signing's `Connection` and signature strip) must run
-        // after this line; `pipeline::client_ip_tests` pins the order.
+        // headers at ingress must run after this line; `pipeline::client_ip_tests` pins the
+        // order.
         let client_ip = client_ip::resolve(client.peer, &parts.headers, &self.trusted_proxies);
+        // A client never presents a gateway signature, to a plugin, a callback or an
+        // upstream; every value goes, in any letter case.
+        parts.headers.remove(signing::SIGNATURE_HEADER);
+        // Nor removes a header a plugin or middleware sets: the names it lists in
+        // `Connection` go now, before any phase. The fixed hop-by-hop names stay until
+        // `Balance`, where the WebSocket check still reads `Upgrade`.
+        remove_connection_options(&mut parts.headers);
         let head_only = parts.method == Method::HEAD;
         let mut components = Components::default();
         components.insert_bundle((
@@ -170,7 +181,8 @@ impl RequestPipeline {
             if phase == Phase::Balance
                 && let Ok(mut head) = exchange.write::<RequestHead>()
             {
-                // From here on the head describes the upstream request.
+                // From here on the head describes the upstream request. The names a client
+                // listed in `Connection` went at ingress; only the fixed set goes here.
                 let websocket = is_websocket_upgrade(head.parts.version, head.headers());
                 remove_hop_by_hop(head.headers_mut());
                 if websocket {
@@ -267,6 +279,10 @@ impl RequestPipeline {
             .map_err(|_| ForwardError::InvalidTarget)?
             .borrow()
             .clone();
+        // Never dial what cannot be signed.
+        let Some(key) = route.snapshot().signing_key() else {
+            return Err(ForwardError::NoSigningKey);
+        };
         let retries = u16::try_from(route.matched().service.retries).unwrap_or(0);
         let mut attempt = 0;
         let connection = loop {
@@ -321,11 +337,36 @@ impl RequestPipeline {
                 }
             }
         };
-        let (parts, rewrite) = match exchange.write::<RequestHead>() {
-            Ok(mut head) => (head.take_parts(), std::mem::take(&mut head.rewrite)),
+        // The forward is the request's last hop: it takes the next number and every header
+        // name middleware set.
+        let (parts, rewrite, origin, middleware_headers) = match exchange.write::<RequestHead>() {
+            Ok(mut head) => {
+                let origin = HopOrigin {
+                    request_id: head.id,
+                    hop: head.signing.next_hop(),
+                    listener: head.listener,
+                    client_ip: head.client_ip(),
+                };
+                let names = head.signing.take_middleware_headers();
+                (
+                    head.take_parts(),
+                    std::mem::take(&mut head.rewrite),
+                    origin,
+                    names,
+                )
+            }
             Err(_) => return Err(ForwardError::InvalidTarget),
         };
         let (replica, address) = target;
+        let matched = route.matched();
+        let signature = PendingSignature {
+            key,
+            origin,
+            service: matched.signed_service,
+            replica: &route.replica(replica).id,
+            target: HopTarget::Route(matched.route),
+            middleware_headers: &middleware_headers,
+        };
         let response = forward::send(
             &pool,
             connection,
@@ -334,6 +375,7 @@ impl RequestPipeline {
             parts,
             &rewrite,
             body,
+            signature,
         )
         .await;
         if response.is_ok()
@@ -417,7 +459,7 @@ fn local(reply: LocalReply) -> (ResponseHead, ResponseBody) {
 fn answer_for(error: &ForwardError) -> Answer {
     match error {
         ForwardError::Timeout => Answer::Timeout,
-        ForwardError::ReservedPath => Answer::Gateway,
+        ForwardError::ReservedPath | ForwardError::NoSigningKey => Answer::Gateway,
         ForwardError::Connect(_)
         | ForwardError::Upstream(_)
         | ForwardError::UnexpectedUpgrade
@@ -446,12 +488,27 @@ fn forward_error(error: ForwardError, route_id: &str) -> LocalReply {
             local.message(StatusCode::NOT_FOUND, route::NOT_FOUND);
             return local.take().expect("message sets a reply");
         }
+        ForwardError::NoSigningKey => return no_signing_key(),
     };
     if let Some(suppressed) = crate::repeats::admit("proxy.upstream_failed", route_id) {
         ::log::warn!(event = "proxy.upstream_failed", route_id = route_id, status = status.as_u16(), category = error.category(), suppressed = suppressed, error:% = error; "upstream request failed");
     }
     let mut local = LocalResponse::default();
     local.message(status, message);
+    local.take().expect("message sets a reply")
+}
+
+/// The answer to every hop the snapshot cannot sign: `503`, nothing dialed. Logged at
+/// error level, at most once per window on each worker.
+pub(crate) fn no_signing_key() -> LocalReply {
+    if let Some(suppressed) = crate::repeats::admit("signing.key_unavailable", "") {
+        ::log::error!(event = "signing.key_unavailable", status = 503, suppressed = suppressed; "the gateway has no usable signing key; the request was not sent");
+    }
+    let mut local = LocalResponse::default();
+    local.message(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "The gateway has no signing key",
+    );
     local.take().expect("message sets a reply")
 }
 

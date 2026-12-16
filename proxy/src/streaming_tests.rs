@@ -124,6 +124,7 @@ async fn gateway(
             replica_id: "replica".into(),
             replica_group_id: "g".into(),
         }],
+        signing_key: Some(crate::fixtures::signing_key_row()),
         ..Default::default()
     })
     .unwrap();

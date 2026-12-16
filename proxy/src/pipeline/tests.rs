@@ -57,6 +57,7 @@ fn pipeline() -> Rc<RequestPipeline> {
         }],
         plugins: Vec::new(),
         networks: Vec::new(),
+        signing_key: Some(crate::fixtures::signing_key_row()),
         ..Default::default()
     })
     .unwrap();
@@ -159,7 +160,7 @@ async fn reject_hop_by_hop(
     head: Read<'_, RequestHead>,
     mut local: Mut<'_, LocalResponse>,
 ) -> sec::Result<Flow> {
-    let clean = ["connection", "keep-alive", "x-hop", "proxy-authorization"]
+    let clean = ["connection", "keep-alive", "x-foo", "proxy-authorization"]
         .iter()
         .all(|name| !head.headers().contains_key(*name));
     if clean && head.headers().contains_key("x-end-to-end") {
@@ -173,11 +174,29 @@ async fn reject_hop_by_hop(
     Ok(Flow::Stop)
 }
 
+/// Runs first in `Route` and in `Access`: a header the client listed in `Connection` and a
+/// client's signature are gone before any phase, and the fixed hop-by-hop fields are
+/// still there.
+async fn reject_ingress_leftovers(
+    head: Read<'_, RequestHead>,
+    mut local: Mut<'_, LocalResponse>,
+) -> sec::Result<Flow> {
+    let headers = head.headers();
+    let leftover = headers.contains_key("x-foo") || headers.contains_key("vanguard-signature");
+    let fixed_kept = headers.contains_key("keep-alive") && headers.contains_key("connection");
+    if leftover || !fixed_kept {
+        local.message(StatusCode::INTERNAL_SERVER_ERROR, "ingress leftovers");
+        return Ok(Flow::Stop);
+    }
+    Ok(Flow::Continue)
+}
+
 #[tokio::test]
 async fn hop_by_hop_headers_are_gone_before_balance() {
     let base = pipeline();
     let schedule = Orchestrator::new(orchestrator! {
-        on Phase::Route { async super::route::select; }
+        on Phase::Route { async reject_ingress_leftovers; async super::route::select; }
+        on Phase::Access { async reject_ingress_leftovers; }
         on Phase::Balance { async reject_hop_by_hop; }
     })
     .unwrap();
@@ -188,15 +207,19 @@ async fn hop_by_hop_headers_are_gone_before_balance() {
     let request = Request::builder()
         .uri("/orders")
         .header("host", "gateway")
-        .header("connection", "keep-alive, x-hop")
+        .header("connection", "keep-alive, X-Foo")
         .header("keep-alive", "timeout=5")
-        .header("x-hop", "1")
+        .header("x-foo", "1")
         .header("proxy-authorization", "Basic abc")
         .header("x-end-to-end", "1")
+        .header("Vanguard-Signature", "v2;forged")
+        .header("vanguard-signature", "v2;forged too")
         .body(())
         .unwrap();
     let response = pipeline.handle(request, crate::fixtures::client()).await;
-    assert_eq!(response.status(), StatusCode::OK);
+    let status = response.status();
+    let body = response.into_body().collect().await.unwrap().to_bytes();
+    assert_eq!(status, StatusCode::OK, "{body:?}");
 }
 
 mod completion {

@@ -186,6 +186,7 @@ mod tests {
                 path_prefix: Some("/r".into()),
                 ..crate::fixtures::route()
             }],
+            signing_key: Some(crate::fixtures::signing_key_row()),
             ..Default::default()
         };
         for &(id, weight, priority) in replicas {
@@ -378,6 +379,7 @@ mod tests {
                 name: "g0".into(),
                 priority: 0,
             }],
+            signing_key: Some(crate::fixtures::signing_key_row()),
             ..Default::default()
         };
         for &(id, weight) in replicas {

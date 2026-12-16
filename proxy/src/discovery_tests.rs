@@ -53,6 +53,7 @@ fn snapshot(upstream: SocketAddr) -> Snapshot {
             replica_id: "upstream".into(),
             replica_group_id: "discovery".into(),
         }],
+        signing_key: Some(crate::fixtures::signing_key_row()),
         ..Default::default()
     })
     .unwrap()

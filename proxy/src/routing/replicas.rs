@@ -26,6 +26,14 @@ impl Listener {
         }
     }
 
+    /// The name used in route `listeners` and in the gateway signature's `l` field.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Listener::Proxy => "proxy",
+            Listener::ProxyTls => "proxy_tls",
+        }
+    }
+
     pub(super) fn bit(self) -> u8 {
         match self {
             Listener::Proxy => 1,
@@ -183,4 +191,18 @@ impl Tier {
 
 fn invalid(message: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Listener;
+
+    #[test]
+    fn listener_names_round_trip() {
+        for listener in [Listener::Proxy, Listener::ProxyTls] {
+            assert_eq!(Listener::parse(listener.as_str()), Some(listener));
+        }
+        assert_eq!(Listener::Proxy.as_str(), "proxy");
+        assert_eq!(Listener::ProxyTls.as_str(), "proxy_tls");
+    }
 }

@@ -45,6 +45,7 @@ fn snapshot() -> Snapshot {
             config: serde_json::json!({"add": {"headers": ["x-fallback:yes"]}}),
             enabled: true,
         }],
+        signing_key: Some(crate::fixtures::signing_key_row()),
         ..Default::default()
     })
     .unwrap()
@@ -346,6 +347,7 @@ async fn grpc_status_trailers_cross_the_tls_listener_unchanged() -> TestResult {
                     replica_id: "replica".into(),
                     replica_group_id: "g".into(),
                 }],
+                signing_key: Some(crate::fixtures::signing_key_row()),
                 ..Default::default()
             })?;
             let gateway = Gateway::bind(&config).await?;

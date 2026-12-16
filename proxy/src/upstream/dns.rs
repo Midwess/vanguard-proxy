@@ -222,6 +222,7 @@ mod tests {
                 name: "g".into(),
                 priority: 0,
             }],
+            signing_key: Some(crate::fixtures::signing_key_row()),
             ..Default::default()
         };
         for (index, url) in urls.iter().enumerate() {

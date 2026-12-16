@@ -351,6 +351,7 @@ mod listener {
                         "service",
                         serde_json::json!({"middleware": ["auth"]}),
                     )],
+                    signing_key: Some(crate::fixtures::signing_key_row()),
                     ..Default::default()
                 };
                 provider(sdk).add_to(&mut rows);

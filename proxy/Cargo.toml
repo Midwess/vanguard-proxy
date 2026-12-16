@@ -9,6 +9,8 @@ name = "vanguard-proxy"
 path = "src/server.rs"
 
 [dependencies]
+# Encodes the gateway signature; already built for admin.
+base64 = "0.22"
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 http-body-util = "0.1"
 env_logger = { version = "0.10", default-features = false, features = ["regex"] }

@@ -38,6 +38,8 @@ pub(crate) struct Setup {
     pub providers: Vec<crate::middleware::testing::Provider>,
     /// Proxies whose `X-Forwarded-For` names the client; nobody by default.
     pub trusted_proxies: vanguard_config::TrustedProxies,
+    /// The snapshot's active key row; the fixture key by default.
+    pub signing_key: Option<vanguard_postgres::models::signing_keys::Model>,
 }
 
 impl Setup {
@@ -57,6 +59,7 @@ impl Setup {
             route_chain: None,
             providers: Vec::new(),
             trusted_proxies: Default::default(),
+            signing_key: Some(crate::fixtures::signing_key_row()),
         }
     }
 
@@ -98,6 +101,7 @@ impl Setup {
                     "routes": [{"name": "route", "middleware": self.route_chain}],
                 }),
             )],
+            signing_key: self.signing_key,
             ..Default::default()
         };
         for provider in &self.providers {
@@ -497,6 +501,7 @@ mod retries {
                 path_prefix: Some("/r".into()),
                 ..crate::fixtures::route()
             }],
+            signing_key: Some(crate::fixtures::signing_key_row()),
             ..Default::default()
         };
         for (index, (url, priority)) in replicas_by_priority.iter().enumerate() {
@@ -546,6 +551,31 @@ mod retries {
                     assert_eq!(send(&gateway, get("/r")).await.status, StatusCode::OK);
                 }
                 assert_eq!(upstream.observed.requests.get(), 4);
+            })
+            .await;
+    }
+
+    #[tokio::test]
+    async fn a_retried_forward_is_signed_once_for_the_replica_that_connected() {
+        LocalSet::new()
+            .run_until(async {
+                let upstream = TestUpstream::start(Speaks::Http1, Duration::ZERO).await;
+                // The refusing replica sorts first, so the first pick dials it.
+                let gateway = gateway(
+                    &[
+                        (format!("http://{}/", closed_port()), 0),
+                        (format!("http://{}/", upstream.addr), 0),
+                    ],
+                    5,
+                );
+                let reply = send(&gateway, get("/r")).await;
+                assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+                assert_eq!(upstream.observed.requests.get(), 1);
+                // One signature, naming the replica that accepted, with the hop number a
+                // forward without a retry has.
+                let signature = crate::signing::testing::verify_described(&reply.body);
+                assert_eq!(signature.get("r"), Some("replica-1"));
+                assert_eq!(signature.get("a"), Some("0"));
             })
             .await;
     }
@@ -659,6 +689,7 @@ mod verification {
                         connect_timeout_ms: 500,
                         ..crate::fixtures::service()
                     }],
+                    signing_key: Some(crate::fixtures::signing_key_row()),
                     ..Default::default()
                 },
             }
@@ -903,6 +934,7 @@ mod hero_shapes {
                 replica_id: "replica".into(),
                 replica_group_id: "g".into(),
             }],
+            signing_key: Some(crate::fixtures::signing_key_row()),
             ..Default::default()
         };
         let gateway = Rc::new(
@@ -1154,6 +1186,7 @@ mod reserved_path {
                         name: "g".into(),
                         priority: 0,
                     }],
+                    signing_key: Some(crate::fixtures::signing_key_row()),
                     ..Default::default()
                 };
                 for (id, upstream) in [("a", &first), ("b", &second)] {

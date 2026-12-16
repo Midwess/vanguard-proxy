@@ -4,6 +4,7 @@ use super::{
 };
 use crate::{
     plugins::{self, CompiledPlugin, RoutePlugins},
+    signing::SigningKey,
     upstream::balance::RotationKey,
 };
 use hyper::{
@@ -39,6 +40,12 @@ pub struct Snapshot {
     named_middleware: Box<[NamedMiddleware]>,
     /// Managed certificates for the HTTPS listener; not used by request routing.
     certificates: Arc<[crate::tls::ManagedCertificate]>,
+    /// `None` when no active key exists or the row is unusable: every forward and callback
+    /// then answers `503` without dialing.
+    signing_key: Option<SigningKey>,
+    /// `name@current_version` by service index, the signature's `s`. Empty for a service
+    /// with no current version, which has no routes or middleware to sign for.
+    signed_services: Box<[Box<str>]>,
 }
 
 struct Route {
@@ -64,6 +71,8 @@ struct Route {
 
 pub struct Matched<'a> {
     pub service: &'a services::Model,
+    /// `name@version` of the version the request is routed under, for the signature.
+    pub signed_service: &'a str,
     pub route: &'a str,
     pub route_id: &'a str,
     pub plugins: &'a RoutePlugins,
@@ -156,6 +165,16 @@ impl Snapshot {
             }
         }
 
+        let signing_key = compile_signing_key(rows.signing_key.as_ref());
+        let signed_services = rows
+            .services
+            .iter()
+            .map(|service| match &service.current_version {
+                Some(version) => format!("{}@{version}", service.name).into_boxed_str(),
+                None => Box::default(),
+            })
+            .collect();
+
         let (replicas, mut tiers, provider_groups) =
             compile_tiers(&mut rows.replicas, &rows.replica_groups, &rows.memberships)?;
 
@@ -234,7 +253,19 @@ impl Snapshot {
                     key_pem: row.key_pem,
                 })
                 .collect(),
+            signing_key,
+            signed_services,
         })
+    }
+
+    /// The key every hop is signed with; `None` makes every hop fail closed.
+    pub fn signing_key(&self) -> Option<&SigningKey> {
+        self.signing_key.as_ref()
+    }
+
+    /// `name@version` of a service's current version, such as a middleware provider.
+    pub fn signed_service(&self, service: usize) -> &str {
+        &self.signed_services[service]
     }
 
     /// The managed certificates stored with this revision.
@@ -338,6 +369,7 @@ impl Snapshot {
         let route = &self.routes[index];
         Matched {
             service: &self.services[route.service],
+            signed_service: &self.signed_services[route.service],
             route: &route.name,
             route_id: &route.id,
             plugins: &route.plugins,
@@ -601,6 +633,25 @@ fn into_tiers(by_priority: BTreeMap<Reverse<i32>, Vec<ReplicaIndex>>) -> Box<[Ti
         .into_iter()
         .map(|(Reverse(priority), replicas)| Tier::new(priority, replicas))
         .collect()
+}
+
+/// Parses the active key row. An unusable or missing row leaves the snapshot without a
+/// key rather than rejecting it, like an unusable managed certificate: the proxy keeps
+/// serving admin and logs, and answers `503` on every hop until a usable key loads.
+fn compile_signing_key(
+    row: Option<&vanguard_postgres::models::signing_keys::Model>,
+) -> Option<SigningKey> {
+    let Some(row) = row else {
+        log::error!(event = "signing.key_missing"; "no active gateway signing key; every request that would be forwarded or call middleware answers 503 until one is stored (run the migrations)");
+        return None;
+    };
+    match SigningKey::from_row(row) {
+        Ok(key) => Some(key),
+        Err(problem) => {
+            log::error!(event = "signing.key_rejected", generation = row.generation, problem:% = problem; "the active gateway signing key is unusable; every request that would be forwarded or call middleware answers 503");
+            None
+        }
+    }
 }
 
 fn invalid(message: &'static str) -> io::Error {

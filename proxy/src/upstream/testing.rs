@@ -118,7 +118,8 @@ pub type DescribedBody = StreamBody<
 /// `x-want-grpc-status` gets trailers with that status. With `x-stall-ms`, the
 /// body's first frame is followed by a pause that long before the final frame. With
 /// `x-want-status`, the response has that status, and with `x-want-set-cookie` it sets
-/// that cookie.
+/// that cookie. With `x-want-connection-option: <name>`, the response lists `<name>` in
+/// `Connection` and carries `<name>: 1`.
 async fn describe(request: Request<hyper::body::Incoming>) -> Response<DescribedBody> {
     let (head, body) = request.into_parts();
     let grpc_status = head.headers.get("x-want-grpc-status").cloned().or_else(|| {
@@ -188,6 +189,18 @@ async fn describe(request: Request<hyper::body::Incoming>) -> Response<Described
         response
             .headers_mut()
             .insert(hyper::header::SET_COOKIE, cookie.clone());
+    }
+    if let Some(option) = head
+        .headers
+        .get("x-want-connection-option")
+        .and_then(|name| hyper::header::HeaderName::from_bytes(name.as_bytes()).ok())
+    {
+        let headers = response.headers_mut();
+        headers.insert(
+            hyper::header::CONNECTION,
+            HeaderValue::from_str(option.as_str()).unwrap(),
+        );
+        headers.insert(option, HeaderValue::from_static("1"));
     }
     response
 }

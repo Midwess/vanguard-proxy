@@ -242,6 +242,7 @@ fn snapshot(upstream: SocketAddr) -> Snapshot {
             member("h1-idle", "conf-idle"),
             member("h1", "conf"),
         ],
+        signing_key: Some(crate::fixtures::signing_key_row()),
         ..Default::default()
     })
     .unwrap()

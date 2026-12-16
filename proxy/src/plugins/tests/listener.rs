@@ -33,6 +33,7 @@ const LIVE_ROUTES: [&str; 7] = [
 fn snapshot(live: SocketAddr, dead: SocketAddr) -> Result<Snapshot, Box<dyn Error>> {
     let mut rows = SnapshotRows {
         revision: 1,
+        signing_key: Some(crate::fixtures::signing_key_row()),
         ..Default::default()
     };
     for (service, url) in [
@@ -385,6 +386,7 @@ async fn plugins_work_through_the_real_listener() -> TestResult {
 fn office_snapshot(web: SocketAddr, rpc: SocketAddr) -> Result<Snapshot, Box<dyn Error>> {
     let mut rows = SnapshotRows {
         revision: 1,
+        signing_key: Some(crate::fixtures::signing_key_row()),
         ..Default::default()
     };
     for (service, url, prefix) in [

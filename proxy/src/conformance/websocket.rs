@@ -121,6 +121,28 @@ async fn a_refused_upgrade_returns_the_upstream_answer() -> TestResult {
 }
 
 #[tokio::test]
+async fn a_header_listed_in_connection_never_reaches_the_replica() -> TestResult {
+    with_gateway(async |h| {
+        for transport in BOTH {
+            // The replica refuses any handshake that carries `x-ws-reject`; ingress removes
+            // it because the client lists it, and the upgrade still switches.
+            let (mut socket, response) = open(
+                h,
+                transport,
+                &[("connection", "Upgrade, x-ws-reject"), ("x-ws-reject", "1")],
+            )
+            .await
+            .map_err(|error| format!("{transport:?}: {error}"))?;
+            assert_eq!(response.status(), 101);
+            socket.send(Message::text("listed")).await?;
+            assert_eq!(next_data(&mut socket).await, Message::text("listed"));
+        }
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
 async fn many_sockets_share_a_worker_without_mixing() -> TestResult {
     with_gateway(async |h| {
         let mut sockets = Vec::new();

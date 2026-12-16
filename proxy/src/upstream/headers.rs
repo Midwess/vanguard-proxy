@@ -20,23 +20,33 @@ const HOP_BY_HOP: [HeaderName; 7] = [
     UPGRADE,
 ];
 
-/// Removes connection-specific headers before a message crosses Vanguard.
+/// Removes every header the sender lists in `Connection` (RFC 9110 §7.6.1), in any case
+/// and list form, except the fixed [`HOP_BY_HOP`] names: [`remove_hop_by_hop`] removes
+/// those, and `Upgrade` must survive until the WebSocket check. Leaves `Connection`.
 ///
-/// Also removes every header named in `Connection`. `TE` survives only as `trailers`,
-/// the one value HTTP/2 permits and gRPC requires.
-pub fn remove_hop_by_hop(headers: &mut HeaderMap) {
-    if headers.contains_key(CONNECTION) {
-        let listed: Vec<HeaderName> = headers
-            .get_all(CONNECTION)
-            .iter()
-            .filter_map(|value| value.to_str().ok())
-            .flat_map(|value| value.split(','))
-            .filter_map(|token| HeaderName::from_bytes(token.trim().as_bytes()).ok())
-            .collect();
-        for name in listed {
-            headers.remove(name);
-        }
+/// Requests run it at ingress, before any phase, so a client can never remove a header a
+/// plugin or middleware sets later.
+pub fn remove_connection_options(headers: &mut HeaderMap) {
+    if !headers.contains_key(CONNECTION) {
+        return;
     }
+    let listed: Vec<HeaderName> = headers
+        .get_all(CONNECTION)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(','))
+        .filter_map(|token| HeaderName::from_bytes(token.trim().as_bytes()).ok())
+        .filter(|name| !HOP_BY_HOP.contains(name))
+        .collect();
+    for name in listed {
+        headers.remove(name);
+    }
+}
+
+/// Removes the fixed connection-specific headers before a message crosses Vanguard. `TE`
+/// survives only as `trailers`, the one value HTTP/2 permits and gRPC requires. Never reads
+/// the names listed in `Connection`; [`remove_connection_options`] removes those.
+pub fn remove_hop_by_hop(headers: &mut HeaderMap) {
     for name in HOP_BY_HOP {
         headers.remove(name);
     }
@@ -135,8 +145,39 @@ mod tests {
             ("x-other", "2"),
             ("x-end-to-end", "3"),
         ]);
+        remove_connection_options(&mut map);
+        // `Connection` itself stays for `remove_hop_by_hop`.
+        assert_eq!(names(&map), ["connection", "x-end-to-end"]);
         remove_hop_by_hop(&mut map);
         assert_eq!(names(&map), ["x-end-to-end"]);
+    }
+
+    #[test]
+    fn connection_options_keep_the_fixed_names_they_list() {
+        let mut map = headers(&[
+            ("connection", "keep-alive, Upgrade, te, x-foo"),
+            ("keep-alive", "timeout=5"),
+            ("upgrade", "websocket"),
+            ("te", "trailers"),
+            ("x-foo", "1"),
+        ]);
+        remove_connection_options(&mut map);
+        // `TE` is not in the fixed set, so a listed `TE` goes now, as `Balance` removed it.
+        assert_eq!(names(&map), ["connection", "keep-alive", "upgrade"]);
+        let mut none = headers(&[("x-foo", "1")]);
+        remove_connection_options(&mut none);
+        assert_eq!(names(&none), ["x-foo"]);
+    }
+
+    #[test]
+    fn the_fixed_pass_keeps_a_header_named_in_connection() {
+        let mut map = headers(&[
+            ("connection", "x-user-id"),
+            ("x-user-id", "u-42"),
+            ("keep-alive", "timeout=5"),
+        ]);
+        remove_hop_by_hop(&mut map);
+        assert_eq!(names(&map), ["x-user-id"]);
     }
 
     #[test]

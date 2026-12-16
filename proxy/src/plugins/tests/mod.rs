@@ -138,6 +138,7 @@ fn pipeline(
         routes: vec![route("a"), route("b")],
         plugins,
         networks: Vec::new(),
+        signing_key: Some(crate::fixtures::signing_key_row()),
         ..Default::default()
     })
     .expect("test snapshot compiles");
