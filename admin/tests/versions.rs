@@ -9,7 +9,14 @@ use sea_orm::{ColumnTrait, EntityTrait, PaginatorTrait, QueryFilter, Set};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use support::{Admin, TestResult, unique, with_admin};
-use vanguard_postgres::models::{caller_groups, replica_group_memberships};
+use vanguard_postgres::{
+    models::{
+        caller_groups, replica_group_memberships, replica_groups, replicas, routes,
+        service_versions, services,
+    },
+    new_id,
+    service_rules::{ReplicaGroupRule, RouteRule, ServiceRules},
+};
 
 /// A route forwarding `prefix` to replica group `default`, with `fields`.
 fn route(name: &str, prefix: &str, fields: Value) -> Value {
@@ -851,6 +858,134 @@ async fn deleting_a_service_removes_its_versions() -> TestResult {
         );
         let versions = get(admin, &format!("/services/{service}/versions")).await;
         assert_eq!(versions["data"].as_array().map(Vec::len), Some(1));
+    })
+    .await
+}
+
+/// Writes what the migration leaves for a legacy service: its rows, stored as the rules of
+/// version `0.0.0`, which is current, and one `0.0.0` replica. The route accepts every
+/// listener (`[]`), as legacy routes could.
+async fn migrated_service(name: &str) -> Result<(), sea_orm::DbErr> {
+    let db =
+        vanguard_postgres::connect(&vanguard_config::DatabaseConfig::from_env().unwrap()).await?;
+    let (service_id, route_id, group_id) = (new_id(), new_id(), new_id());
+    let mut rules = ServiceRules {
+        retries: 5,
+        connect_timeout_ms: 60_000,
+        write_timeout_ms: 60_000,
+        read_timeout_ms: 60_000,
+        plugins: Vec::new(),
+        routes: vec![RouteRule {
+            name: "legacy".into(),
+            priority: 0,
+            host: None,
+            path_prefix: Some("/legacy".into()),
+            methods: Vec::new(),
+            headers: BTreeMap::new(),
+            caller_group_id: None,
+            strip_path: false,
+            strip_prefix: None,
+            preserve_host: false,
+            listeners: Vec::new(),
+            replica_groups: vec![ReplicaGroupRule {
+                name: "primary".into(),
+                priority: 0,
+            }],
+            plugins: Vec::new(),
+        }],
+    };
+    rules.normalize();
+    let hash = rules.hash();
+    services::Entity::insert(services::ActiveModel {
+        id: Set(service_id.clone()),
+        name: Set(name.to_owned()),
+        ..Default::default()
+    })
+    .exec(&db)
+    .await?;
+    service_versions::Entity::insert(service_versions::ActiveModel {
+        service_id: Set(service_id.clone()),
+        version: Set("0.0.0".into()),
+        rules: Set(serde_json::to_value(&rules).unwrap()),
+        rules_hash: Set(hash.as_str().to_owned()),
+        withdrawn: Set(false),
+    })
+    .exec(&db)
+    .await?;
+    services::Entity::update_many()
+        .col_expr(
+            services::Column::CurrentVersion,
+            sea_orm::sea_query::Expr::value("0.0.0"),
+        )
+        .filter(services::Column::Id.eq(&service_id))
+        .exec(&db)
+        .await?;
+    routes::Entity::insert(routes::ActiveModel {
+        id: Set(route_id.clone()),
+        service_id: Set(service_id.clone()),
+        name: Set("legacy".into()),
+        path_prefix: Set(Some("/legacy".into())),
+        ..Default::default()
+    })
+    .exec(&db)
+    .await?;
+    replica_groups::Entity::insert(replica_groups::ActiveModel {
+        id: Set(group_id.clone()),
+        service_id: Set(service_id.clone()),
+        route_id: Set(route_id),
+        name: Set("primary".into()),
+        priority: Set(0),
+    })
+    .exec(&db)
+    .await?;
+    replicas::Entity::insert(replicas::ActiveModel {
+        service_id: Set(service_id.clone()),
+        id: Set("web-old:0".into()),
+        ip: Set(None),
+        url: Set("http://legacy.internal:8080/".into()),
+        weight: Set(1),
+        version: Set("0.0.0".into()),
+        groups: Set(vec!["primary".into()]),
+        rules_hash: Set(hash.as_str().to_owned()),
+        status: Set("current".into()),
+    })
+    .exec(&db)
+    .await?;
+    replica_group_memberships::Entity::insert(replica_group_memberships::ActiveModel {
+        service_id: Set(service_id),
+        replica_id: Set("web-old:0".into()),
+        replica_group_id: Set(group_id),
+    })
+    .exec(&db)
+    .await?;
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires a migrated PostgreSQL instance; set DATABASE_URL"]
+async fn a_migrated_service_upgrades_at_its_first_versioned_registration() -> TestResult {
+    with_admin(async |admin| {
+        let service = unique("legacy");
+        migrated_service(&service).await.expect("migrated rows");
+        assert_eq!(current_version(admin, &service).await, "0.0.0");
+        let legacy = get(admin, &format!("/services/{service}/routes/legacy")).await;
+        assert_eq!(legacy["listeners"], json!([]));
+        assert_eq!(status_of(admin, &service, "web-old:0").await, "current");
+
+        // A 0.0.0 build with other rules, or a prerelease of it, does not replace them.
+        let body = register(admin, &service, "web-pre:0", "0.0.0-rc.1", v1()).await;
+        assert_eq!(body["status"], "outdated");
+        let body = register(admin, &service, "web-same:0", "0.0.0", v1()).await;
+        assert_eq!(body["status"], "conflict");
+        assert_eq!(route_names(admin, &service).await, ["legacy"]);
+
+        let body = register(admin, &service, "web-new:0", "1.0.0", v1()).await;
+        assert_eq!(body["status"], "current");
+        assert_eq!(current_version(admin, &service).await, "1.0.0");
+        assert_eq!(route_names(admin, &service).await, ["orders"]);
+        let route = get(admin, &format!("/services/{service}/routes/orders")).await;
+        assert_eq!(route["listeners"], json!(["proxy"]));
+        assert_eq!(status_of(admin, &service, "web-old:0").await, "outdated");
     })
     .await
 }
