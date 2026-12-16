@@ -88,6 +88,9 @@ impl RouteInput {
                 "path_prefix must be an absolute path without a query or fragment",
             ));
         }
+        if let Some(path) = &self.path_prefix {
+            unreserved_prefix(path)?;
+        }
         for method in &self.methods {
             Method::from_bytes(method.as_bytes())
                 .map_err(|_| Error::BadRequest("invalid route method"))?;
@@ -173,6 +176,18 @@ impl RouteInput {
             plugins: plugins::rules(self.plugins)?,
         })
     }
+}
+
+/// Refuses a `path_prefix` under the reserved path, where services serve Vanguard's own
+/// middleware callbacks. The comparison is literal: the proxy refuses encoded and
+/// normalized spellings of the final path per request.
+fn unreserved_prefix(path_prefix: &str) -> Result<()> {
+    if path_prefix.starts_with("/_vanguard") {
+        return Err(Error::BadRequest(
+            "path_prefix must not start with /_vanguard, which Vanguard reserves",
+        ));
+    }
+    Ok(())
 }
 
 fn query(service_id: &str) -> sea_orm::Select<routes::Entity> {

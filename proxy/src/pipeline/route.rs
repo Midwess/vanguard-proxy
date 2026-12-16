@@ -4,6 +4,9 @@ use hyper::StatusCode;
 use sec::{Flow, Mut, Read, Res};
 use std::{cell::RefCell, sync::Arc};
 
+/// Kong's message for a request no route matches.
+pub const NOT_FOUND: &str = "no Route matched with those values";
+
 /// Matches the request head and peer against the worker's current snapshot.
 pub async fn select(
     head: Read<'_, RequestHead>,
@@ -19,7 +22,7 @@ pub async fn select(
         }
         None => {
             log::debug!(event = "proxy.route_not_found", revision = snapshot.revision, method:% = head.method(); "no matching proxy route");
-            local.message(StatusCode::NOT_FOUND, "no Route matched with those values");
+            local.message(StatusCode::NOT_FOUND, NOT_FOUND);
             Ok(Flow::Stop)
         }
     }

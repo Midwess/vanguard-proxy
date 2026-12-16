@@ -6,6 +6,7 @@
 use super::{
     headers::{is_websocket_upgrade, join_cookies, remove_hop_by_hop, set_websocket_upgrade},
     pool::{self, Origin, Pool, Protocol, Sender},
+    reserved_path::is_reserved,
     timeouts::{ReadTimeout, timed_out},
     tls::UpstreamTls,
 };
@@ -41,6 +42,9 @@ pub enum ForwardError {
     UnexpectedUpgrade,
     /// The forwarded URI could not be built.
     InvalidTarget,
+    /// The final upstream path is under `/_vanguard/`, which only Vanguard's own middleware
+    /// callbacks use. Nothing was sent; answered like an unmatched route.
+    ReservedPath,
 }
 
 impl std::fmt::Display for ForwardError {
@@ -58,6 +62,9 @@ impl std::fmt::Display for ForwardError {
             }
             ForwardError::InvalidTarget => {
                 formatter.write_str("could not build the upstream request")
+            }
+            ForwardError::ReservedPath => {
+                formatter.write_str("the upstream path is under the reserved /_vanguard/")
             }
         }
     }
@@ -127,7 +134,16 @@ pub async fn send(
     body: RequestBody,
 ) -> Result<Response<ReadTimeout>, ForwardError> {
     let Connection { origin, mut sender } = connection;
-    let request = upstream_request(route, replica, origin.protocol, parts, rewrite, body)?;
+    let request = match upstream_request(route, replica, origin.protocol, parts, rewrite, body) {
+        Ok(request) => request,
+        Err(error) => {
+            // Nothing was sent, so the connection stays usable.
+            if matches!(error, ForwardError::ReservedPath) {
+                pool.borrow_mut().checkin(origin, sender, Instant::now());
+            }
+            return Err(error);
+        }
+    };
     let upgrading = is_websocket_upgrade(request.version(), request.headers());
     let read_timeout = millis(route.matched().service.read_timeout_ms);
     let response = sender.send(request);
@@ -165,7 +181,8 @@ pub async fn send(
 }
 
 impl ForwardError {
-    /// Whether the failure happened before any request byte reached the upstream.
+    /// Whether the failure happened before any request byte reached the upstream, so
+    /// another replica may be tried. A reserved path is refused for every replica.
     pub fn before_sending(&self) -> bool {
         matches!(self, ForwardError::Connect(_) | ForwardError::Timeout)
     }
@@ -190,6 +207,7 @@ impl ForwardError {
             ForwardError::Upstream(_) => "upstream_failed",
             ForwardError::UnexpectedUpgrade => "upstream_protocol",
             ForwardError::InvalidTarget => "invalid_target",
+            ForwardError::ReservedPath => "reserved_path",
         }
     }
 }
@@ -239,6 +257,9 @@ fn upstream_request(
             target
         }
     };
+    if is_reserved(&target, &replica.destination.base_path) {
+        return Err(ForwardError::ReservedPath);
+    }
     if let Some(query) = query {
         target.push('?');
         target.push_str(query);

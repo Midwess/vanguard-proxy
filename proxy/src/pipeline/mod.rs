@@ -395,6 +395,7 @@ fn local(reply: LocalReply) -> (ResponseHead, ResponseBody) {
 fn answer_for(error: &ForwardError) -> Answer {
     match error {
         ForwardError::Timeout => Answer::Timeout,
+        ForwardError::ReservedPath => Answer::Gateway,
         ForwardError::Connect(_)
         | ForwardError::Upstream(_)
         | ForwardError::UnexpectedUpgrade
@@ -414,6 +415,15 @@ fn forward_error(error: ForwardError, route_id: &str) -> LocalReply {
             "An invalid response was received from the upstream server",
         ),
         ForwardError::InvalidTarget => return unexpected_error(),
+        ForwardError::ReservedPath => {
+            if let Some(suppressed) = crate::repeats::admit("proxy.reserved_path", route_id) {
+                ::log::warn!(event = "proxy.reserved_path", route_id = route_id, status = 404, suppressed = suppressed; "refused a request whose upstream path is under /_vanguard/");
+            }
+            // The same answer as an unmatched route, so the namespace is not advertised.
+            let mut local = LocalResponse::default();
+            local.message(StatusCode::NOT_FOUND, route::NOT_FOUND);
+            return local.take().expect("message sets a reply");
+        }
     };
     if let Some(suppressed) = crate::repeats::admit("proxy.upstream_failed", route_id) {
         ::log::warn!(event = "proxy.upstream_failed", route_id = route_id, status = status.as_u16(), category = error.category(), suppressed = suppressed, error:% = error; "upstream request failed");

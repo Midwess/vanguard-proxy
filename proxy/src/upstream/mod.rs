@@ -9,6 +9,7 @@ pub(crate) mod forward_tests;
 pub(crate) mod headers;
 pub(crate) mod health;
 pub(crate) mod pool;
+pub(crate) mod reserved_path;
 #[cfg(test)]
 pub(crate) mod testing;
 pub(crate) mod timeouts;

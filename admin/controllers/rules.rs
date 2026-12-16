@@ -169,6 +169,24 @@ mod tests {
     }
 
     #[test]
+    fn route_prefixes_under_the_reserved_path_are_refused() {
+        for prefix in ["/_vanguard", "/_vanguard/tools", "/_vanguardian"] {
+            assert_eq!(
+                message(rules(route(json!({"path_prefix": prefix})))),
+                "path_prefix must not start with /_vanguard, which Vanguard reserves",
+                "{prefix}"
+            );
+        }
+        // The comparison is literal; the proxy refuses encoded spellings per request.
+        for prefix in ["/%5Fvanguard", "/api/_vanguard", "/_Vanguard"] {
+            assert!(
+                rules(route(json!({"path_prefix": prefix}))).is_ok(),
+                "{prefix}"
+            );
+        }
+    }
+
+    #[test]
     fn omitted_limits_take_kong_defaults() {
         let omitted = rules(json!({})).unwrap();
         let explicit = rules(json!({

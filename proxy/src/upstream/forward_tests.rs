@@ -17,7 +17,10 @@ use vanguard_postgres::{
 
 pub(crate) struct Setup {
     pub url: String,
+    /// The route's path prefix, `/r` by default.
+    pub path_prefix: String,
     pub strip_path: bool,
+    pub strip_prefix: Option<String>,
     pub preserve_host: bool,
     pub plugins: Vec<plugins::Model>,
     pub with_replica: bool,
@@ -35,7 +38,9 @@ impl Setup {
     pub fn to(url: impl Into<String>) -> Self {
         Self {
             url: url.into(),
+            path_prefix: "/r".into(),
             strip_path: false,
+            strip_prefix: None,
             preserve_host: false,
             plugins: Vec::new(),
             with_replica: true,
@@ -57,8 +62,9 @@ impl Setup {
             }],
             routes: vec![routes::Model {
                 id: "r".into(),
-                path_prefix: Some("/r".into()),
+                path_prefix: Some(self.path_prefix),
                 strip_path: self.strip_path,
+                strip_prefix: self.strip_prefix,
                 preserve_host: self.preserve_host,
                 ..crate::fixtures::route()
             }],
@@ -933,6 +939,212 @@ mod hero_shapes {
     }
 }
 
+/// The reserved path `/_vanguard/` on the final upstream path: every bypass answers the
+/// unmatched-route `404` and leaves the replica untouched.
+mod reserved_path {
+    use super::*;
+
+    fn not_found() -> Value {
+        json!({"message": "no Route matched with those values"})
+    }
+
+    /// A catch-all `/` route to `<upstream><base>`, with `setup` applied.
+    async fn refused(setup: impl FnOnce(Setup) -> Setup, base: &str, request: Request<Bytes>) {
+        let upstream = TestUpstream::start(Speaks::Http1, Duration::ZERO).await;
+        let gateway = setup(Setup {
+            path_prefix: "/".into(),
+            ..Setup::to(format!("http://{}{base}", upstream.addr))
+        })
+        .gateway();
+        let uri = request.uri().clone();
+        let reply = send(&gateway, request).await;
+        assert_eq!(reply.status, StatusCode::NOT_FOUND, "{uri}: {}", reply.body);
+        assert_eq!(reply.body, not_found(), "{uri}");
+        assert_eq!(
+            upstream.observed.requests.get(),
+            0,
+            "{uri} reached the replica"
+        );
+    }
+
+    fn unchanged(setup: Setup) -> Setup {
+        setup
+    }
+
+    #[tokio::test]
+    async fn a_catch_all_route_never_forwards_the_reserved_path() {
+        LocalSet::new()
+            .run_until(async {
+                refused(unchanged, "/", get("/_vanguard/middleware/auth")).await;
+                refused(unchanged, "/", get("/_vanguard/")).await;
+            })
+            .await;
+    }
+
+    #[tokio::test]
+    async fn stripping_cannot_uncover_the_reserved_path() {
+        LocalSet::new()
+            .run_until(async {
+                let strip_path = |setup: Setup| Setup {
+                    path_prefix: "/api".into(),
+                    strip_path: true,
+                    ..setup
+                };
+                refused(strip_path, "/", get("/api/_vanguard/middleware/auth")).await;
+                let strip_prefix = |setup: Setup| Setup {
+                    path_prefix: "/api/_vanguard".into(),
+                    strip_prefix: Some("/api".into()),
+                    ..setup
+                };
+                refused(strip_prefix, "/", get("/api/_vanguard/middleware/auth")).await;
+            })
+            .await;
+    }
+
+    #[tokio::test]
+    async fn encodings_dot_segments_and_repeated_slashes_are_normalized() {
+        LocalSet::new()
+            .run_until(async {
+                for path in [
+                    "/%5Fvanguard/middleware/auth",
+                    "/_vanguard%2Fmiddleware%2Fauth",
+                    "/public/../_vanguard/middleware/auth",
+                    "/public/%2E%2E/_vanguard/middleware/auth",
+                    "//_vanguard//middleware/auth",
+                ] {
+                    refused(unchanged, "/", get(path)).await;
+                }
+            })
+            .await;
+    }
+
+    #[tokio::test]
+    async fn a_request_transformer_rewrite_cannot_reach_the_reserved_path() {
+        LocalSet::new()
+            .run_until(async {
+                let rewrite = |setup: Setup| Setup {
+                    plugins: vec![plugins::Model {
+                        id: "transformer".into(),
+                        service_id: "service".into(),
+                        route_id: Some("r".into()),
+                        name: "request-transformer".into(),
+                        config: json!({"replace": {"uri": "/_vanguard/middleware/auth"}}),
+                        enabled: true,
+                    }],
+                    ..setup
+                };
+                refused(rewrite, "/", get("/orders")).await;
+            })
+            .await;
+    }
+
+    #[tokio::test]
+    async fn the_reserved_path_after_the_replica_base_path_is_refused() {
+        LocalSet::new()
+            .run_until(async {
+                // The final path is `/app/_vanguard/middleware/auth`, where a provider
+                // replica at base path `/app` serves its callbacks.
+                refused(unchanged, "/app", get("/_vanguard/middleware/auth")).await;
+            })
+            .await;
+    }
+
+    #[tokio::test]
+    async fn a_websocket_upgrade_to_the_reserved_path_is_refused() {
+        LocalSet::new()
+            .run_until(async {
+                let upgrade = Request::builder()
+                    .uri("/_vanguard/middleware/auth")
+                    .header("host", "client.example")
+                    .header("connection", "upgrade")
+                    .header("upgrade", "websocket")
+                    .header("sec-websocket-version", "13")
+                    .header("sec-websocket-key", "dGhlIHNhbXBsZSBub25jZQ==")
+                    .body(Bytes::new())
+                    .unwrap();
+                refused(unchanged, "/", upgrade).await;
+            })
+            .await;
+    }
+
+    #[tokio::test]
+    async fn a_lookalike_path_is_forwarded() {
+        LocalSet::new()
+            .run_until(async {
+                let upstream = TestUpstream::start(Speaks::Http1, Duration::ZERO).await;
+                let gateway = Setup {
+                    path_prefix: "/".into(),
+                    ..Setup::to(format!("http://{}/", upstream.addr))
+                }
+                .gateway();
+                for path in ["/_vanguardian/x", "/_vanguard"] {
+                    let reply = send(&gateway, get(path)).await;
+                    assert_eq!(reply.status, StatusCode::OK, "{path}");
+                    assert_eq!(reply.body["uri"], path);
+                }
+            })
+            .await;
+    }
+
+    #[tokio::test]
+    async fn a_refused_path_is_not_retried_and_leaves_health_alone() {
+        LocalSet::new()
+            .run_until(async {
+                let first = TestUpstream::start(Speaks::Http1, Duration::ZERO).await;
+                let second = TestUpstream::start(Speaks::Http1, Duration::ZERO).await;
+                let mut rows = SnapshotRows {
+                    revision: 1,
+                    services: vec![vanguard_postgres::models::services::Model {
+                        retries: 5,
+                        ..crate::fixtures::service()
+                    }],
+                    routes: vec![routes::Model {
+                        id: "r".into(),
+                        path_prefix: Some("/".into()),
+                        ..crate::fixtures::route()
+                    }],
+                    replica_groups: vec![replica_groups::Model {
+                        id: "g".into(),
+                        service_id: "service".into(),
+                        route_id: "r".into(),
+                        name: "g".into(),
+                        priority: 0,
+                    }],
+                    ..Default::default()
+                };
+                for (id, upstream) in [("a", &first), ("b", &second)] {
+                    rows.replicas.push(replicas::Model {
+                        id: id.into(),
+                        url: format!("http://{}/", upstream.addr),
+                        ..crate::fixtures::replica()
+                    });
+                    rows.memberships.push(replica_group_memberships::Model {
+                        replica_id: id.into(),
+                        replica_group_id: "g".into(),
+                        ..crate::fixtures::membership()
+                    });
+                }
+                let gateway = Rc::new(
+                    RequestPipeline::new(Router::new(Arc::new(Snapshot::compile(rows).unwrap())))
+                        .unwrap(),
+                );
+                for _ in 0..4 {
+                    let reply = send(&gateway, get("/_vanguard/middleware/auth")).await;
+                    assert_eq!(reply.status, StatusCode::NOT_FOUND);
+                }
+                assert_eq!(first.observed.requests.get(), 0);
+                assert_eq!(second.observed.requests.get(), 0);
+                // Both replicas still take traffic: nothing counted against their health.
+                for _ in 0..2 {
+                    assert_eq!(send(&gateway, get("/orders")).await.status, StatusCode::OK);
+                }
+                assert_eq!(first.observed.requests.get(), 1);
+                assert_eq!(second.observed.requests.get(), 1);
+            })
+            .await;
+    }
+}
+
 #[test]
 fn upstream_failures_have_stable_categories() {
     use crate::upstream::forward::ForwardError;
@@ -948,4 +1160,6 @@ fn upstream_failures_have_stable_categories() {
     assert_eq!(connect(ErrorKind::NetworkUnreachable), "unreachable");
     assert_eq!(ForwardError::Timeout.category(), "timeout");
     assert_eq!(ForwardError::InvalidTarget.category(), "invalid_target");
+    assert_eq!(ForwardError::ReservedPath.category(), "reserved_path");
+    assert!(!ForwardError::ReservedPath.before_sending());
 }
