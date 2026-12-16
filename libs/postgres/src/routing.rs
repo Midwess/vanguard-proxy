@@ -6,7 +6,7 @@ use crate::{
         caller_group_networks, caller_groups, plugins, replica_group_memberships, replica_groups,
         replicas, routes, service_versions, services, tls_certificates,
     },
-    revision,
+    revision, signing_keys,
 };
 use sea_orm::{
     AccessMode, ColumnTrait, DatabaseConnection, DbErr, EntityTrait, IsolationLevel, JoinType,
@@ -35,6 +35,8 @@ pub struct SnapshotRows {
     pub current_versions: Vec<service_versions::Model>,
     /// Unexpired managed certificates, for the HTTPS listener.
     pub certificates: Vec<tls_certificates::Model>,
+    /// The active signing key, private key included. Never logged.
+    pub signing_key: Option<crate::models::signing_keys::Model>,
 }
 
 impl Reader {
@@ -77,6 +79,7 @@ impl Reader {
                 .all(&tx)
                 .await?,
             certificates: managed_tls::current_certificates(&tx).await?,
+            signing_key: signing_keys::active(&tx).await?,
         };
         tx.commit().await?;
         Ok(Some(rows))

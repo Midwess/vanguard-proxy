@@ -62,6 +62,16 @@ async fn register(
         .register(service, replica, version, rules, &["default"])
         .await;
     assert_eq!(status, StatusCode::OK, "{replica} {version}: {body}");
+    // Every registration answers the gateway's public keys (`signing_keys.rs` checks them);
+    // the rest of the body is compared exactly.
+    let mut body = body;
+    let keys = body
+        .as_object_mut()
+        .and_then(|body| body.remove("signing_keys"));
+    assert!(
+        matches!(&keys, Some(Value::Array(keys)) if !keys.is_empty()),
+        "{replica} {version}: {keys:?}"
+    );
     body
 }
 

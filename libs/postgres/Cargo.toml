@@ -7,6 +7,8 @@ license = "MIT"
 [dependencies]
 sea-orm = { version = "2.0", default-features = false, features = ["macros", "runtime-tokio-rustls", "sqlx-postgres", "with-chrono", "with-ipnetwork", "with-json"] }
 sea-orm-migration = { version = "2.0", default-features = false, features = ["runtime-tokio-rustls", "sqlx-postgres"] }
+# Generates the gateway signing key in its migration; already built through rustls.
+ring = "0.17"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 # Already built through sqlx-core with no features; the rules hash needs nothing more.

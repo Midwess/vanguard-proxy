@@ -13,4 +13,5 @@ pub use super::replicas::Entity as Replicas;
 pub use super::routes::Entity as Routes;
 pub use super::service_versions::Entity as ServiceVersions;
 pub use super::services::Entity as Services;
+pub use super::signing_keys::Entity as SigningKeys;
 pub use super::tls_certificates::Entity as TlsCertificates;

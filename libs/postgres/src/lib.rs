@@ -16,6 +16,7 @@ pub mod replicas;
 pub mod revision;
 pub mod routing;
 pub mod service_rules;
+pub mod signing_keys;
 
 /// The PostgreSQL server's host and port from the connection URL.
 pub fn server_address(config: &DatabaseConfig) -> Option<(String, u16)> {

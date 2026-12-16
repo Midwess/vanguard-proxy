@@ -6,6 +6,7 @@ mod replicas;
 mod routes;
 mod rules;
 mod services;
+mod signing_keys;
 pub(crate) mod tls;
 mod versions;
 
@@ -69,6 +70,7 @@ pub(crate) fn configure(config: &mut web::ServiceConfig) {
     plugins::configure(config);
     versions::configure(config);
     proxy_instances::configure(config);
+    signing_keys::configure(config);
     config.service(web::resource("/config/revision").route(web::get().to(revision)));
 }
 

@@ -1,6 +1,6 @@
 use super::{
     AdminState, Error, Page, ReplicaAttribution, Result, commit, name, patch, replica_id,
-    rules::RulesInput, services, unique, versions,
+    rules::RulesInput, services, signing_keys, unique, versions,
 };
 use actix_web::{HttpRequest, HttpResponse, web};
 use sea_orm::{
@@ -157,9 +157,13 @@ async fn register(
     let service = services::lock_or_create(&tx, &service).await?;
     let name = service.name.clone();
     let registered = versions::register(&tx, service, version, &rules, &hash, registration).await?;
+    // Read in the same transaction, so the response names only keys it could see.
+    let keys = signing_keys::published(&tx).await?;
     commit(tx, "replica", &replica, &attribution).await?;
     registered.log(&name, &replica);
-    Ok(HttpResponse::Ok().json(registered.view()))
+    let mut view = registered.view();
+    view["signing_keys"] = serde_json::to_value(keys).map_err(|_| Error::Storage)?;
+    Ok(HttpResponse::Ok().json(view))
 }
 
 fn address(request: &HttpRequest, input: &ReplicaInput) -> Result<ReplicaAddress> {

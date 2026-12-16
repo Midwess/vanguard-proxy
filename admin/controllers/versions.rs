@@ -302,7 +302,8 @@ pub(super) struct Registered {
 }
 
 impl Registered {
-    /// The response body: `{status, version, current_version, reason?}`.
+    /// The response body: `{status, version, current_version, reason?}`. The startup
+    /// registration adds `signing_keys`.
     pub(super) fn view(&self) -> Value {
         let mut view = json!({
             "status": self.status.as_str(),

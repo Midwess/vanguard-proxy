@@ -15,4 +15,5 @@ pub mod replicas;
 pub mod routes;
 pub mod service_versions;
 pub mod services;
+pub mod signing_keys;
 pub mod tls_certificates;

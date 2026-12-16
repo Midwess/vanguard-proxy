@@ -336,6 +336,7 @@ mod tiers {
             replicas,
             current_versions: Vec::new(),
             certificates: Vec::new(),
+            signing_key: None,
         }
     }
 

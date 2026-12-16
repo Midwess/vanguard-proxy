@@ -3883,6 +3883,7 @@ name = "vanguard-postgres"
 version = "0.1.0"
 dependencies = [
  "chrono",
+ "ring",
  "sea-orm",
  "sea-orm-migration",
  "serde",
