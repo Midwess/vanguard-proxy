@@ -1,14 +1,16 @@
-use crate::TlsSettings;
+use crate::{TlsSettings, TrustedProxies};
 use std::{env, io, net::SocketAddr, num::NonZeroUsize, thread};
 
 const MAX_PROXY_WORKERS: usize = 32;
 
-/// Listener addresses, worker count, and TLS settings.
+/// Listener addresses, worker count, TLS settings, and trusted proxies.
 pub struct ProxyConfig {
     pub proxy_addr: SocketAddr,
     pub admin_addr: Option<SocketAddr>,
     pub proxy_workers: NonZeroUsize,
     pub tls: TlsSettings,
+    /// `VANGUARD_TRUSTED_IPS`; empty by default, so the client IP is the TCP peer.
+    pub trusted_proxies: TrustedProxies,
 }
 
 impl Default for ProxyConfig {
@@ -18,13 +20,15 @@ impl Default for ProxyConfig {
             admin_addr: Some(([127, 0, 0, 1], 8001).into()),
             proxy_workers: NonZeroUsize::MIN,
             tls: TlsSettings::default(),
+            trusted_proxies: TrustedProxies::default(),
         }
     }
 }
 
 impl ProxyConfig {
-    /// Reads bind addresses, the admin toggle, `VANGUARD_PROXY_WORKERS`, and the TLS
-    /// settings ([`TlsSettings::from_env`]).
+    /// Reads bind addresses, the admin toggle, `VANGUARD_PROXY_WORKERS`, the TLS
+    /// settings ([`TlsSettings::from_env`]), and `VANGUARD_TRUSTED_IPS`
+    /// ([`TrustedProxies::from_env`]).
     pub fn from_env() -> io::Result<Self> {
         let defaults = Self::default();
         let admin_enabled = match env::var("VANGUARD_ADMIN_ENABLED").as_deref() {
@@ -50,6 +54,7 @@ impl ProxyConfig {
             admin_addr,
             proxy_workers: proxy_workers()?,
             tls: TlsSettings::from_env()?,
+            trusted_proxies: TrustedProxies::from_env()?,
         })
     }
 }

@@ -3837,6 +3837,9 @@ dependencies = [
 [[package]]
 name = "vanguard-config"
 version = "0.1.0"
+dependencies = [
+ "ipnetwork",
+]
 
 [[package]]
 name = "vanguard-connection"
