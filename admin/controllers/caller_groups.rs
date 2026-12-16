@@ -1,4 +1,7 @@
-use super::{AdminState, Error, Named, Page, Result, commit, name, select_name_or_id, unique};
+use super::{
+    AdminState, Error, Named, Page, ReplicaAttribution, Result, commit, name, select_name_or_id,
+    unique,
+};
 use actix_web::{HttpRequest, HttpResponse, web};
 use sea_orm::{
     ColumnTrait, ConnectionTrait, EntityTrait, QueryFilter, QueryOrder, QuerySelect, Set,
@@ -88,17 +91,28 @@ async fn view(db: &impl ConnectionTrait, group: groups::Model) -> Result<Value> 
 async fn put(
     state: web::Data<AdminState>,
     path: web::Path<String>,
+    attribution: ReplicaAttribution,
     body: web::Json<GroupInput>,
 ) -> Result<HttpResponse> {
-    Ok(HttpResponse::Ok().json(save(&state, path.into_inner(), body.into_inner(), false).await?))
+    Ok(HttpResponse::Ok().json(
+        save(
+            &state,
+            path.into_inner(),
+            body.into_inner(),
+            false,
+            &attribution,
+        )
+        .await?,
+    ))
 }
 
 async fn create(
     state: web::Data<AdminState>,
+    attribution: ReplicaAttribution,
     body: web::Json<Named<GroupInput>>,
 ) -> Result<HttpResponse> {
     let body = body.into_inner();
-    Ok(HttpResponse::Created().json(save(&state, body.name, body.body, true).await?))
+    Ok(HttpResponse::Created().json(save(&state, body.name, body.body, true, &attribution).await?))
 }
 
 async fn save(
@@ -106,6 +120,7 @@ async fn save(
     group_name: String,
     input: GroupInput,
     create: bool,
+    attribution: &ReplicaAttribution,
 ) -> Result<Value> {
     name(&group_name)?;
     let tx = state.db.begin().await?;
@@ -123,13 +138,14 @@ async fn save(
     let group = insert.exec_with_returning(&tx).await?;
     replace_networks(&tx, &group.id, input.networks).await?;
     let response = view(&tx, group).await?;
-    commit(tx, "caller_group", &group_name).await?;
+    commit(tx, "caller_group", &group_name, attribution).await?;
     Ok(response)
 }
 
 async fn update(
     state: web::Data<AdminState>,
     path: web::Path<String>,
+    attribution: ReplicaAttribution,
     body: web::Json<GroupPatch>,
 ) -> Result<HttpResponse> {
     let tx = state.db.begin().await?;
@@ -142,7 +158,7 @@ async fn update(
         replace_networks(&tx, &group.id, networks).await?;
     }
     let response = view(&tx, group).await?;
-    commit(tx, "caller_group", &path).await?;
+    commit(tx, "caller_group", &path, &attribution).await?;
     Ok(HttpResponse::Ok().json(response))
 }
 
@@ -172,7 +188,11 @@ async fn replace_networks(
     Ok(())
 }
 
-async fn delete(state: web::Data<AdminState>, path: web::Path<String>) -> Result<HttpResponse> {
+async fn delete(
+    state: web::Data<AdminState>,
+    path: web::Path<String>,
+    attribution: ReplicaAttribution,
+) -> Result<HttpResponse> {
     let tx = state.db.begin().await?;
     let result = groups::Entity::delete_many()
         .filter(select_name_or_id(
@@ -183,7 +203,7 @@ async fn delete(state: web::Data<AdminState>, path: web::Path<String>) -> Result
         .exec(&tx)
         .await?;
     if result.rows_affected != 0 {
-        commit(tx, "caller_group", &path).await?;
+        commit(tx, "caller_group", &path, &attribution).await?;
     } else {
         tx.rollback().await?;
     }

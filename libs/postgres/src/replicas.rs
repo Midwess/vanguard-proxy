@@ -10,7 +10,6 @@ use std::{
     net::{IpAddr, SocketAddr},
     num::NonZeroU16,
 };
-use ulid::Ulid;
 use url::Url;
 
 /// The address to store after validating the replica registration request.
@@ -113,7 +112,8 @@ fn supported_protocol(protocol: &str) -> bool {
 
 /// The complete desired state for one replica in a service.
 pub struct ReplicaRegistration<'a> {
-    pub id: Ulid,
+    /// The client-chosen replica ID. Admin validates its format before calling the store.
+    pub id: &'a str,
     pub address: ReplicaAddress,
     pub weight: i32,
     pub group_ids: &'a [String],
@@ -125,49 +125,30 @@ pub async fn register(
     service_id: &str,
     registration: ReplicaRegistration<'_>,
 ) -> Result<(), DbErr> {
-    save(db, service_id, registration, false).await
-}
-
-/// Inserts a replica and its memberships, rejecting an existing replica ID.
-pub async fn create(
-    db: &impl TransactionTrait,
-    service_id: &str,
-    registration: ReplicaRegistration<'_>,
-) -> Result<(), DbErr> {
-    save(db, service_id, registration, true).await
-}
-
-async fn save(
-    db: &impl TransactionTrait,
-    service_id: &str,
-    registration: ReplicaRegistration<'_>,
-    create: bool,
-) -> Result<(), DbErr> {
-    let id = registration.id.to_string();
+    let id = registration.id;
     let tx = db.begin().await?;
-    let mut insert = replicas::Entity::insert(replicas::ActiveModel {
+    replicas::Entity::insert(replicas::ActiveModel {
         service_id: Set(service_id.to_owned()),
-        id: Set(id.clone()),
+        id: Set(id.to_owned()),
         ip: Set(registration.address.ip.map(Into::into)),
         url: Set(registration.address.url.into()),
         weight: Set(registration.weight),
-    });
-    if !create {
-        insert = insert.on_conflict(
-            OnConflict::columns([replicas::Column::ServiceId, replicas::Column::Id])
-                .update_columns([
-                    replicas::Column::Ip,
-                    replicas::Column::Url,
-                    replicas::Column::Weight,
-                ])
-                .to_owned(),
-        );
-    }
-    insert.exec_without_returning(&tx).await?;
+    })
+    .on_conflict(
+        OnConflict::columns([replicas::Column::ServiceId, replicas::Column::Id])
+            .update_columns([
+                replicas::Column::Ip,
+                replicas::Column::Url,
+                replicas::Column::Weight,
+            ])
+            .to_owned(),
+    )
+    .exec_without_returning(&tx)
+    .await?;
 
     replica_group_memberships::Entity::delete_many()
         .filter(replica_group_memberships::Column::ServiceId.eq(service_id))
-        .filter(replica_group_memberships::Column::ReplicaId.eq(id.as_str()))
+        .filter(replica_group_memberships::Column::ReplicaId.eq(id))
         .exec(&tx)
         .await?;
     if !registration.group_ids.is_empty() {
@@ -177,7 +158,7 @@ async fn save(
                 .iter()
                 .map(|group_id| replica_group_memberships::ActiveModel {
                     service_id: Set(service_id.to_owned()),
-                    replica_id: Set(id.clone()),
+                    replica_id: Set(id.to_owned()),
                     replica_group_id: Set(group_id.clone()),
                 });
         replica_group_memberships::Entity::insert_many(memberships)
@@ -189,9 +170,27 @@ async fn save(
 }
 
 /// Removes one replica and its group memberships, returning whether it existed.
-pub async fn delete(db: &impl ConnectionTrait, service_id: &str, id: Ulid) -> Result<bool, DbErr> {
-    let result = replicas::Entity::delete_by_id((service_id.to_owned(), id.to_string()))
+pub async fn delete(db: &impl ConnectionTrait, service_id: &str, id: &str) -> Result<bool, DbErr> {
+    let result = replicas::Entity::delete_by_id((service_id.to_owned(), id.to_owned()))
         .exec(db)
         .await?;
     Ok(result.rows_affected != 0)
+}
+
+/// Removes the replica ID's registrations from the given services, which the caller has
+/// locked, and returns how many were removed. Memberships cascade.
+pub async fn deregister(
+    db: &impl ConnectionTrait,
+    id: &str,
+    service_ids: &[String],
+) -> Result<u64, DbErr> {
+    if service_ids.is_empty() {
+        return Ok(0);
+    }
+    let result = replicas::Entity::delete_many()
+        .filter(replicas::Column::Id.eq(id))
+        .filter(replicas::Column::ServiceId.is_in(service_ids))
+        .exec(db)
+        .await?;
+    Ok(result.rows_affected)
 }

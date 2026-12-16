@@ -1,14 +1,19 @@
 use super::{
-    AdminState, Error, Named, Page, Result, commit, name, patch, routes, select_name_or_id,
+    AdminState, Error, Named, Page, ReplicaAttribution, Result, commit, name, patch, routes,
+    select_name_or_id,
 };
 use actix_web::{HttpRequest, HttpResponse, web};
 use sea_orm::{
-    ActiveModelTrait, ConnectionTrait, DatabaseTransaction, EntityTrait, QueryFilter, QuerySelect,
-    Set, TransactionTrait, sea_query::OnConflict,
+    ActiveModelTrait, ColumnTrait, ConnectionTrait, DatabaseTransaction, EntityTrait, QueryFilter,
+    QueryOrder, QuerySelect, Set, TransactionTrait,
+    sea_query::{OnConflict, Query},
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
-use vanguard_postgres::{models::services, new_id};
+use vanguard_postgres::{
+    models::{replicas, services},
+    new_id,
+};
 
 pub(super) fn configure(config: &mut web::ServiceConfig) {
     config
@@ -124,6 +129,28 @@ pub(super) async fn lock(tx: &DatabaseTransaction, service: &str) -> Result<serv
         .ok_or(Error::NotFound("service"))
 }
 
+/// Locks every service with a registration of `replica` in one statement, in ascending
+/// service ID order. PostgreSQL locks the rows in that order, so concurrent instance
+/// removals that share services cannot deadlock; other writers lock one service each.
+pub(super) async fn lock_hosting(
+    tx: &DatabaseTransaction,
+    replica: &str,
+) -> Result<Vec<services::Model>> {
+    Ok(hosting(replica).all(tx).await?)
+}
+
+fn hosting(replica: &str) -> sea_orm::Select<services::Entity> {
+    let registered = Query::select()
+        .column(replicas::Column::ServiceId)
+        .from(replicas::Entity)
+        .and_where(replicas::Column::Id.eq(replica))
+        .to_owned();
+    services::Entity::find()
+        .filter(services::Column::Id.in_subquery(registered))
+        .order_by_asc(services::Column::Id)
+        .lock_exclusive()
+}
+
 fn query(service: &str) -> sea_orm::Select<services::Entity> {
     services::Entity::find().filter(select_name_or_id(
         service,
@@ -165,17 +192,29 @@ async fn get(state: web::Data<AdminState>, path: web::Path<String>) -> Result<Ht
 async fn put(
     state: web::Data<AdminState>,
     path: web::Path<String>,
+    attribution: ReplicaAttribution,
     body: web::Json<ServiceInput>,
 ) -> Result<HttpResponse> {
-    Ok(HttpResponse::Ok().json(save(&state, path.into_inner(), body.into_inner(), false).await?))
+    Ok(HttpResponse::Ok().json(
+        save(
+            &state,
+            path.into_inner(),
+            body.into_inner(),
+            false,
+            &attribution,
+        )
+        .await?,
+    ))
 }
 
 async fn create(
     state: web::Data<AdminState>,
+    attribution: ReplicaAttribution,
     body: web::Json<Named<ServiceInput>>,
 ) -> Result<HttpResponse> {
     let input = body.into_inner();
-    Ok(HttpResponse::Created().json(save(&state, input.name, input.body, true).await?))
+    Ok(HttpResponse::Created()
+        .json(save(&state, input.name, input.body, true, &attribution).await?))
 }
 
 async fn save(
@@ -183,6 +222,7 @@ async fn save(
     service: String,
     input: ServiceInput,
     create: bool,
+    attribution: &ReplicaAttribution,
 ) -> Result<Value> {
     name(&service)?;
     let limits = input.limits();
@@ -222,13 +262,14 @@ async fn save(
     let model = insert.exec_with_returning(&tx).await?;
     routes::replace(&tx, &model.id, desired_routes).await?;
     let response = view(&tx, model).await?;
-    commit(tx, "service", &service).await?;
+    commit(tx, "service", &service, attribution).await?;
     Ok(response)
 }
 
 async fn update(
     state: web::Data<AdminState>,
     path: web::Path<String>,
+    attribution: ReplicaAttribution,
     body: web::Json<serde_json::Map<String, Value>>,
 ) -> Result<HttpResponse> {
     let fields = body.into_inner();
@@ -246,11 +287,15 @@ async fn update(
     limits.apply(&mut model);
     let model = model.update(&tx).await?;
     let response = view(&tx, model).await?;
-    commit(tx, "service", &path).await?;
+    commit(tx, "service", &path, &attribution).await?;
     Ok(HttpResponse::Ok().json(response))
 }
 
-async fn delete(state: web::Data<AdminState>, path: web::Path<String>) -> Result<HttpResponse> {
+async fn delete(
+    state: web::Data<AdminState>,
+    path: web::Path<String>,
+    attribution: ReplicaAttribution,
+) -> Result<HttpResponse> {
     let tx = state.db.begin().await?;
     let result = services::Entity::delete_many()
         .filter(select_name_or_id(
@@ -261,7 +306,7 @@ async fn delete(state: web::Data<AdminState>, path: web::Path<String>) -> Result
         .exec(&tx)
         .await?;
     if result.rows_affected != 0 {
-        commit(tx, "service", &path).await?;
+        commit(tx, "service", &path, &attribution).await?;
     } else {
         tx.rollback().await?;
     }
@@ -275,4 +320,22 @@ async fn view(db: &impl ConnectionTrait, service: services::Model) -> Result<Val
     view["name"] = json!(service.name);
     view["routes"] = json!(routes);
     Ok(view)
+}
+
+#[cfg(test)]
+mod tests {
+    use sea_orm::{DbBackend, QueryTrait};
+
+    #[test]
+    fn hosting_services_are_locked_in_one_ordered_statement() {
+        let sql = super::hosting("web-7f9c4:0")
+            .build(DbBackend::Postgres)
+            .to_string();
+        assert!(
+            sql.ends_with(
+                r#"WHERE "services"."id" IN (SELECT "service_id" FROM "replicas" WHERE "replicas"."id" = 'web-7f9c4:0') ORDER BY "services"."id" ASC FOR UPDATE"#
+            ),
+            "{sql}"
+        );
+    }
 }

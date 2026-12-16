@@ -4,7 +4,7 @@
 //! Configuration is validated by `vanguard-plugins` and stored normalized, so reads
 //! return every default.
 
-use super::{AdminState, Error, Page, Result, commit, id, routes, services};
+use super::{AdminState, Error, Page, ReplicaAttribution, Result, commit, id, routes, services};
 use actix_web::{HttpRequest, HttpResponse, web};
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, ConnectionTrait, EntityTrait, IntoActiveModel, QueryFilter, Set,
@@ -126,6 +126,7 @@ async fn create(
     service: &str,
     route: Option<&str>,
     input: PluginInput,
+    attribution: &ReplicaAttribution,
 ) -> Result<HttpResponse> {
     // Validate before opening a transaction so a rejected body never touches the revision.
     let config = validate(&input.name, &input.config).map_err(config_error)?;
@@ -142,25 +143,28 @@ async fn create(
     })
     .exec_with_returning(&tx)
     .await?;
-    commit(tx, "plugin", &plugin.id).await?;
+    commit(tx, "plugin", &plugin.id, attribution).await?;
     Ok(HttpResponse::Created().json(view(plugin)))
 }
 
 async fn create_for_service(
     state: web::Data<AdminState>,
     path: web::Path<String>,
+    attribution: ReplicaAttribution,
     body: web::Json<PluginInput>,
 ) -> Result<HttpResponse> {
-    create(&state, &path, None, body.into_inner()).await
+    create(&state, &path, None, body.into_inner(), &attribution).await
 }
 
 async fn create_for_route(
     state: web::Data<AdminState>,
     path: web::Path<(String, String)>,
+    attribution: ReplicaAttribution,
     body: web::Json<PluginInput>,
 ) -> Result<HttpResponse> {
     let (service, route) = path.into_inner();
-    create(&state, &service, Some(&route), body.into_inner()).await
+    let input = body.into_inner();
+    create(&state, &service, Some(&route), input, &attribution).await
 }
 
 async fn find(db: &impl ConnectionTrait, plugin: &str) -> Result<Option<plugins::Model>> {
@@ -206,6 +210,7 @@ fn merge(
 async fn update(
     state: web::Data<AdminState>,
     path: web::Path<String>,
+    attribution: ReplicaAttribution,
     body: web::Json<Map<String, Value>>,
 ) -> Result<HttpResponse> {
     id(&path)?;
@@ -222,11 +227,15 @@ async fn update(
     model.config = Set(config.to_json());
     model.enabled = Set(enabled);
     let plugin = model.update(&tx).await?;
-    commit(tx, "plugin", &plugin.id).await?;
+    commit(tx, "plugin", &plugin.id, &attribution).await?;
     Ok(HttpResponse::Ok().json(view(plugin)))
 }
 
-async fn delete(state: web::Data<AdminState>, path: web::Path<String>) -> Result<HttpResponse> {
+async fn delete(
+    state: web::Data<AdminState>,
+    path: web::Path<String>,
+    attribution: ReplicaAttribution,
+) -> Result<HttpResponse> {
     id(&path)?;
     let tx = state.db.begin().await?;
     let Some(plugin) = find(&tx, &path).await? else {
@@ -241,7 +250,7 @@ async fn delete(state: web::Data<AdminState>, path: web::Path<String>) -> Result
     if deleted == 0 {
         tx.rollback().await?;
     } else {
-        commit(tx, "plugin", &path).await?;
+        commit(tx, "plugin", &path, &attribution).await?;
     }
     Ok(HttpResponse::NoContent().finish())
 }

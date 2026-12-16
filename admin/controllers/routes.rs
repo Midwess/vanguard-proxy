@@ -1,6 +1,6 @@
 use super::{
-    AdminState, Error, Page, Result, commit, id, name, patch, replica_groups, select_name_or_id,
-    services, unique,
+    AdminState, Error, Page, ReplicaAttribution, Result, commit, id, name, patch, replica_groups,
+    select_name_or_id, services, unique,
 };
 use actix_web::{
     HttpRequest, HttpResponse,
@@ -320,21 +320,33 @@ async fn get(
 async fn put(
     state: web::Data<AdminState>,
     path: web::Path<(String, String)>,
+    attribution: ReplicaAttribution,
     body: web::Json<RouteInput>,
 ) -> Result<HttpResponse> {
     let (service, route) = path.into_inner();
+    let input = body.into_inner();
     Ok(HttpResponse::Ok()
-        .json(write(&state, &service, route, body.into_inner(), Write::Replace).await?))
+        .json(write(&state, &service, route, input, Write::Replace, &attribution).await?))
 }
 
 async fn create(
     state: web::Data<AdminState>,
     path: web::Path<String>,
+    attribution: ReplicaAttribution,
     body: web::Json<NamedRoute>,
 ) -> Result<HttpResponse> {
     let body = body.into_inner();
-    Ok(HttpResponse::Created()
-        .json(write(&state, &path, body.name, body.input, Write::Create).await?))
+    Ok(HttpResponse::Created().json(
+        write(
+            &state,
+            &path,
+            body.name,
+            body.input,
+            Write::Create,
+            &attribution,
+        )
+        .await?,
+    ))
 }
 
 async fn write(
@@ -343,6 +355,7 @@ async fn write(
     route: String,
     body: RouteInput,
     write: Write,
+    attribution: &ReplicaAttribution,
 ) -> Result<Value> {
     name(&route)?;
     body.validate()?;
@@ -350,13 +363,14 @@ async fn write(
     let service = services::lock(&tx, service).await?;
     let model = save(&tx, &service.id, route.clone(), body, write).await?;
     let groups = replica_groups::for_route(&tx, &model).await?;
-    commit(tx, "route", &route).await?;
+    commit(tx, "route", &route, attribution).await?;
     Ok(view(model, groups))
 }
 
 async fn update(
     state: web::Data<AdminState>,
     path: web::Path<(String, String)>,
+    attribution: ReplicaAttribution,
     body: web::Json<serde_json::Map<String, Value>>,
 ) -> Result<HttpResponse> {
     let (service, route) = path.into_inner();
@@ -373,13 +387,14 @@ async fn update(
     input.validate()?;
     let model = save(&tx, &service.id, existing.name, input, Write::Patch).await?;
     let groups = replica_groups::for_route(&tx, &model).await?;
-    commit(tx, "route", &route).await?;
+    commit(tx, "route", &route, &attribution).await?;
     Ok(HttpResponse::Ok().json(view(model, groups)))
 }
 
 async fn delete(
     state: web::Data<AdminState>,
     path: web::Path<(String, String)>,
+    attribution: ReplicaAttribution,
 ) -> Result<HttpResponse> {
     let (service, route) = path.into_inner();
     let tx = state.db.begin().await?;
@@ -394,7 +409,7 @@ async fn delete(
         .exec(&tx)
         .await?;
     if result.rows_affected != 0 {
-        commit(tx, "route", &route).await?;
+        commit(tx, "route", &route, &attribution).await?;
     } else {
         tx.rollback().await?;
     }

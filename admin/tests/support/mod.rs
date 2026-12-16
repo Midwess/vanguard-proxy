@@ -39,6 +39,29 @@ impl Admin {
         headers: &[(&str, &str)],
         body: Option<Value>,
     ) -> (StatusCode, HeaderMap, Value) {
+        self.send(method, path, headers, body.map(|body| body.to_string()))
+            .await
+    }
+
+    /// Sends `body` as-is with a JSON content type, for malformed request bodies.
+    pub async fn request_raw(
+        &self,
+        method: Method,
+        path: &str,
+        headers: &[(&str, &str)],
+        body: &str,
+    ) -> (StatusCode, HeaderMap, Value) {
+        self.send(method, path, headers, Some(body.to_owned()))
+            .await
+    }
+
+    async fn send(
+        &self,
+        method: Method,
+        path: &str,
+        headers: &[(&str, &str)],
+        body: Option<String>,
+    ) -> (StatusCode, HeaderMap, Value) {
         let stream = TcpStream::connect(self.addr)
             .await
             .expect("admin reachable");
@@ -56,7 +79,7 @@ impl Admin {
         let body = match body {
             Some(body) => {
                 request = request.header("content-type", "application/json");
-                Bytes::from(body.to_string())
+                Bytes::from(body)
             }
             None => Bytes::new(),
         };

@@ -1,5 +1,6 @@
 use super::{
-    AdminState, Error, Page, Result, commit, name, routes, select_name_or_id, services, unique,
+    AdminState, Error, Page, ReplicaAttribution, Result, commit, name, routes, select_name_or_id,
+    services, unique,
 };
 use actix_web::{HttpRequest, HttpResponse, web};
 use sea_orm::{
@@ -189,16 +190,28 @@ async fn find(
 async fn put(
     state: web::Data<AdminState>,
     path: web::Path<(String, String, String)>,
+    attribution: ReplicaAttribution,
     body: web::Json<GroupInput>,
 ) -> Result<HttpResponse> {
     let (service, route_name, group) = path.into_inner();
-    Ok(HttpResponse::Ok()
-        .json(write(&state, &service, &route_name, group, body.priority, false).await?))
+    Ok(HttpResponse::Ok().json(
+        write(
+            &state,
+            &service,
+            &route_name,
+            group,
+            body.priority,
+            false,
+            &attribution,
+        )
+        .await?,
+    ))
 }
 
 async fn create(
     state: web::Data<AdminState>,
     path: web::Path<(String, String)>,
+    attribution: ReplicaAttribution,
     body: web::Json<NamedGroup>,
 ) -> Result<HttpResponse> {
     let (service, route_name) = path.into_inner();
@@ -211,6 +224,7 @@ async fn create(
             body.name,
             body.priority,
             true,
+            &attribution,
         )
         .await?,
     ))
@@ -223,18 +237,20 @@ async fn write(
     group: String,
     priority: i32,
     create: bool,
+    attribution: &ReplicaAttribution,
 ) -> Result<Value> {
     name(&group)?;
     let tx = state.db.begin().await?;
     let route = lock_route(&tx, service, route_name).await?;
     let model = save(&tx, &route, group.clone(), priority, create).await?;
-    commit(tx, "replica_group", &group).await?;
+    commit(tx, "replica_group", &group, attribution).await?;
     Ok(view(model))
 }
 
 async fn update(
     state: web::Data<AdminState>,
     path: web::Path<(String, String, String)>,
+    attribution: ReplicaAttribution,
     body: web::Json<GroupPatch>,
 ) -> Result<HttpResponse> {
     let (service, route_name, group) = path.into_inner();
@@ -245,7 +261,7 @@ async fn update(
         let mut model: groups::ActiveModel = model.into();
         model.priority = Set(priority);
         let model = model.update(&tx).await?;
-        commit(tx, "replica_group", &group).await?;
+        commit(tx, "replica_group", &group, &attribution).await?;
         return Ok(HttpResponse::Ok().json(view(model)));
     }
     tx.rollback().await?;
@@ -255,6 +271,7 @@ async fn update(
 async fn delete(
     state: web::Data<AdminState>,
     path: web::Path<(String, String, String)>,
+    attribution: ReplicaAttribution,
 ) -> Result<HttpResponse> {
     let (service, route_name, group) = path.into_inner();
     let tx = state.db.begin().await?;
@@ -269,7 +286,7 @@ async fn delete(
         .exec(&tx)
         .await?;
     if result.rows_affected != 0 {
-        commit(tx, "replica_group", &group).await?;
+        commit(tx, "replica_group", &group, &attribution).await?;
     } else {
         tx.rollback().await?;
     }

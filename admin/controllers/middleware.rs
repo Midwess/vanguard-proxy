@@ -5,7 +5,7 @@
 //! in that response only; `POST .../middleware/secret` rotates it the same way. Callers
 //! that run several middleware instances behind one callback URL supply their own.
 
-use super::{AdminState, Error, Result, commit, endpoint, services};
+use super::{AdminState, Error, ReplicaAttribution, Result, commit, endpoint, services};
 use actix_web::{HttpResponse, http::header::HeaderName, web};
 use sea_orm::{ActiveModelTrait, EntityTrait, Set, TransactionTrait};
 use serde::Deserialize;
@@ -68,6 +68,7 @@ async fn get(state: web::Data<AdminState>, path: web::Path<String>) -> Result<Ht
 async fn put(
     state: web::Data<AdminState>,
     path: web::Path<String>,
+    attribution: ReplicaAttribution,
     body: web::Json<BindingInput>,
 ) -> Result<HttpResponse> {
     let input = body.into_inner();
@@ -112,13 +113,14 @@ async fn put(
             .await?
         }
     };
-    commit(tx, "middleware", &path).await?;
+    commit(tx, "middleware", &path, &attribution).await?;
     Ok(HttpResponse::Ok().json(view(&binding, generated.as_deref())))
 }
 
 async fn update(
     state: web::Data<AdminState>,
     path: web::Path<String>,
+    attribution: ReplicaAttribution,
     body: web::Json<BindingPatch>,
 ) -> Result<HttpResponse> {
     let patch = body.into_inner();
@@ -139,11 +141,15 @@ async fn update(
         model.forward_headers = Set(header_names(names)?);
     }
     let binding = model.update(&tx).await?;
-    commit(tx, "middleware", &path).await?;
+    commit(tx, "middleware", &path, &attribution).await?;
     Ok(HttpResponse::Ok().json(view(&binding, None)))
 }
 
-async fn rotate(state: web::Data<AdminState>, path: web::Path<String>) -> Result<HttpResponse> {
+async fn rotate(
+    state: web::Data<AdminState>,
+    path: web::Path<String>,
+    attribution: ReplicaAttribution,
+) -> Result<HttpResponse> {
     let tx = state.db.begin().await?;
     let service = services::lock(&tx, &path).await?;
     let binding = middleware_bindings::Entity::find_by_id(service.id)
@@ -154,18 +160,22 @@ async fn rotate(state: web::Data<AdminState>, path: web::Path<String>) -> Result
     let mut model: middleware_bindings::ActiveModel = binding.into();
     model.signing_secret = Set(Some(secret.clone()));
     model.update(&tx).await?;
-    commit(tx, "middleware", &path).await?;
+    commit(tx, "middleware", &path, &attribution).await?;
     Ok(HttpResponse::Ok().json(json!({"signing_secret": hex(&secret)})))
 }
 
-async fn delete(state: web::Data<AdminState>, path: web::Path<String>) -> Result<HttpResponse> {
+async fn delete(
+    state: web::Data<AdminState>,
+    path: web::Path<String>,
+    attribution: ReplicaAttribution,
+) -> Result<HttpResponse> {
     let tx = state.db.begin().await?;
     let service = services::lock(&tx, &path).await?;
     let result = middleware_bindings::Entity::delete_by_id(service.id)
         .exec(&tx)
         .await?;
     if result.rows_affected != 0 {
-        commit(tx, "middleware", &path).await?;
+        commit(tx, "middleware", &path, &attribution).await?;
     } else {
         tx.rollback().await?;
     }

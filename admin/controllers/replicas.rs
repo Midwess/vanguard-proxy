@@ -1,4 +1,7 @@
-use super::{AdminState, Error, Page, Result, commit, id, patch, services, unique};
+use super::{
+    AdminState, Error, Page, ReplicaAttribution, Result, commit, id, patch, replica_id, services,
+    unique,
+};
 use actix_web::{HttpRequest, HttpResponse, web};
 use sea_orm::{
     ColumnTrait, ConnectionTrait, EntityTrait, QueryFilter, QueryOrder, TransactionTrait,
@@ -7,23 +10,24 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{collections::HashMap, net::IpAddr, num::NonZeroU16};
 use vanguard_postgres::{
-    models::{replica_group_memberships as memberships, replicas},
+    models::{replica_group_memberships as memberships, replicas, services as service_model},
     replicas::{self as store, ReplicaAddress, ReplicaAddressError, ReplicaRegistration},
 };
 
 pub(super) fn configure(config: &mut web::ServiceConfig) {
     config
-        .service(
-            web::resource("/services/{service}/replicas")
-                .route(web::get().to(list))
-                .route(web::post().to(create)),
-        )
+        .service(web::resource("/services/{service}/replicas").route(web::get().to(list)))
         .service(
             web::resource("/services/{service}/replicas/{replica}")
                 .route(web::get().to(get))
                 .route(web::put().to(put))
                 .route(web::patch().to(update))
                 .route(web::delete().to(delete)),
+        )
+        .service(
+            web::resource("/replicas/{replica}")
+                .route(web::get().to(registrations))
+                .route(web::delete().to(deregister)),
         );
 }
 
@@ -37,13 +41,6 @@ struct ReplicaInput {
     #[serde(default = "default_weight")]
     weight: i32,
     group_ids: Vec<String>,
-}
-
-#[derive(Deserialize)]
-struct NewReplica {
-    id: String,
-    #[serde(flatten)]
-    input: ReplicaInput,
 }
 
 fn default_weight() -> i32 {
@@ -134,7 +131,7 @@ async fn get(
     path: web::Path<(String, String)>,
 ) -> Result<HttpResponse> {
     let (service, replica) = path.into_inner();
-    id(&replica)?;
+    replica_id(&replica)?;
     let tx = state.snapshot().await?;
     let service = services::find(&tx, &service).await?;
     let response = find(&tx, &service.id, &replica).await?;
@@ -142,10 +139,13 @@ async fn get(
     Ok(HttpResponse::Ok().json(response))
 }
 
+// Replica-scoped writes declare `ReplicaAttribution` before the body, so a header naming
+// another replica answers 403 before the body is read.
 async fn put(
     state: web::Data<AdminState>,
     path: web::Path<(String, String)>,
     request: HttpRequest,
+    attribution: ReplicaAttribution,
     body: web::Json<ReplicaInput>,
 ) -> Result<HttpResponse> {
     let (service, replica) = path.into_inner();
@@ -156,25 +156,14 @@ async fn put(
             &service,
             &replica,
             body.into_inner(),
-            false,
+            &attribution,
         )
         .await?,
     ))
 }
 
-async fn create(
-    state: web::Data<AdminState>,
-    path: web::Path<String>,
-    request: HttpRequest,
-    body: web::Json<NewReplica>,
-) -> Result<HttpResponse> {
-    let body = body.into_inner();
-    Ok(HttpResponse::Created()
-        .json(write(&state, &request, &path, &body.id, body.input, true).await?))
-}
-
 fn registration<'a>(
-    replica: &str,
+    replica: &'a str,
     address: ReplicaAddress,
     input: &'a ReplicaInput,
 ) -> Result<ReplicaRegistration<'a>> {
@@ -187,7 +176,7 @@ fn registration<'a>(
     }
 
     Ok(ReplicaRegistration {
-        id: id(replica)?,
+        id: replica_id(replica)?,
         address,
         weight: input.weight,
         group_ids: &input.group_ids,
@@ -222,8 +211,10 @@ async fn write(
     service: &str,
     replica: &str,
     input: ReplicaInput,
-    create: bool,
+    attribution: &ReplicaAttribution,
 ) -> Result<Value> {
+    replica_id(replica)?;
+    attribution.require(replica)?;
     let address = ReplicaAddress::from_registration(
         observed_ip(request)?,
         input.detect_ip,
@@ -235,13 +226,9 @@ async fn write(
     let registration = registration(replica, address, &input)?;
     let tx = state.db.begin().await?;
     let service = services::lock(&tx, service).await?;
-    if create {
-        store::create(&tx, &service.id, registration).await?;
-    } else {
-        store::register(&tx, &service.id, registration).await?;
-    }
+    store::register(&tx, &service.id, registration).await?;
     let response = find(&tx, &service.id, replica).await?;
-    commit(tx, "replica", replica).await?;
+    commit(tx, "replica", replica, attribution).await?;
     Ok(response)
 }
 
@@ -249,10 +236,12 @@ async fn update(
     state: web::Data<AdminState>,
     path: web::Path<(String, String)>,
     request: HttpRequest,
+    attribution: ReplicaAttribution,
     body: web::Json<serde_json::Map<String, Value>>,
 ) -> Result<HttpResponse> {
     let (service, replica) = path.into_inner();
-    id(&replica)?;
+    replica_id(&replica)?;
+    attribution.require(&replica)?;
     let fields = body.into_inner();
     if fields
         .get("detect_ip")
@@ -302,22 +291,92 @@ async fn update(
     };
     store::register(&tx, &service.id, registration(&replica, address, &input)?).await?;
     let response = find(&tx, &service.id, &replica).await?;
-    commit(tx, "replica", &replica).await?;
+    commit(tx, "replica", &replica, &attribution).await?;
     Ok(HttpResponse::Ok().json(response))
 }
 
 async fn delete(
     state: web::Data<AdminState>,
     path: web::Path<(String, String)>,
+    attribution: ReplicaAttribution,
 ) -> Result<HttpResponse> {
     let (service, replica) = path.into_inner();
-    let replica_id = id(&replica)?;
+    replica_id(&replica)?;
+    attribution.require(&replica)?;
     let tx = state.db.begin().await?;
     let service = services::lock(&tx, &service).await?;
-    if store::delete(&tx, &service.id, replica_id).await? {
-        commit(tx, "replica", &replica).await?;
+    if store::delete(&tx, &service.id, &replica).await? {
+        commit(tx, "replica", &replica, &attribution).await?;
     } else {
         tx.rollback().await?;
     }
+    Ok(HttpResponse::NoContent().finish())
+}
+
+/// Every registration of one instance across services, ordered by service name.
+async fn registrations(
+    state: web::Data<AdminState>,
+    path: web::Path<String>,
+) -> Result<HttpResponse> {
+    let replica = path.into_inner();
+    replica_id(&replica)?;
+    let tx = state.snapshot().await?;
+    let rows = replicas::Entity::find()
+        .filter(replicas::Column::Id.eq(&replica))
+        .find_also_related(service_model::Entity)
+        .order_by_asc(service_model::Column::Name)
+        .all(&tx)
+        .await?;
+    if rows.is_empty() {
+        tx.rollback().await?;
+        return Err(Error::NotFound("replica"));
+    }
+    let mut groups = HashMap::<_, Vec<_>>::new();
+    for row in memberships::Entity::find()
+        .filter(memberships::Column::ReplicaId.eq(&replica))
+        .order_by_asc(memberships::Column::ReplicaGroupId)
+        .all(&tx)
+        .await?
+    {
+        groups
+            .entry(row.service_id)
+            .or_default()
+            .push(row.replica_group_id);
+    }
+    tx.commit().await?;
+    let registrations = rows
+        .into_iter()
+        .map(|(model, service)| {
+            let service = service.ok_or(Error::Storage)?;
+            let group_ids = groups.remove(&model.service_id).unwrap_or_default();
+            let mut registration = view(model, group_ids);
+            registration["service"] = json!(service.name);
+            registration["service_id"] = json!(service.id);
+            Ok(registration)
+        })
+        .collect::<Result<Vec<_>>>()?;
+    Ok(HttpResponse::Ok().json(json!({"id": replica, "registrations": registrations})))
+}
+
+/// Removes an instance from every service in one transaction and one revision.
+async fn deregister(
+    state: web::Data<AdminState>,
+    path: web::Path<String>,
+    attribution: ReplicaAttribution,
+) -> Result<HttpResponse> {
+    let replica = path.into_inner();
+    replica_id(&replica)?;
+    attribution.require(&replica)?;
+    let tx = state.db.begin().await?;
+    let hosting = services::lock_hosting(&tx, &replica)
+        .await?
+        .into_iter()
+        .map(|service| service.id)
+        .collect::<Vec<_>>();
+    if store::deregister(&tx, &replica, &hosting).await? == 0 {
+        tx.rollback().await?;
+        return Err(Error::NotFound("replica"));
+    }
+    commit(tx, "replica", &replica, &attribution).await?;
     Ok(HttpResponse::NoContent().finish())
 }
