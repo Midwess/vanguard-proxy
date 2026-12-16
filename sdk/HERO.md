@@ -75,8 +75,8 @@ if registration.status != ReplicaStatus::Current {
 
 The gateway and `vanguard-sdk` 0.2 are released together; SDK 0.1 clients are not supported by the new admin API.
 
-1. Back up the database, then deploy the gateway. Its migration stores each existing service's routes, replica groups, plugins, and limits as version `0.0.0`, makes it current, and keeps routing unchanged, including routes that accept every listener.
-2. Deploy each app with SDK 0.2. Its first registration of a version above `0.0.0` becomes current and replaces the migrated rules, and instances still on `0.0.0` become `outdated`.
+1. Back up the database, then run the migrations and deploy the gateway, every instance. The migrations store each existing service's routes, replica groups, plugins, and limits as version `0.0.0`, make it current, keep routing unchanged (including routes that accept every listener), and generate the gateway signing key. Grant the proxy's and admin's database roles `SELECT` on `signing_keys` (Gateway Signing).
+2. Then deploy each app with SDK 0.2. Its first registration of a version above `0.0.0` becomes current and replaces the migrated rules, and instances still on `0.0.0` become `outdated`. An app that verifies gateway signatures before every gateway instance is on the new release refuses the requests an old instance sends unsigned (`401`).
 3. Before that deploy, map `is_public` as below: every public route must list `Listener::ProxyTls`, because a route registered without listeners is internal only.
 
 ## `GatewayService`
@@ -135,7 +135,9 @@ A provider declares each named middleware in `ServiceRules::provided_middleware`
 ```rust
 use axum::{Router, middleware::from_fn_with_state};
 use tower::ServiceBuilder;
-use vanguard_sdk::{NamedMiddleware, ReplicaGroupDefinition, ServiceRules, middleware::callback};
+use vanguard_sdk::{
+    GatewayVerifier, NamedMiddleware, ReplicaGroupDefinition, ServiceRules, middleware::callback,
+};
 
 let auth = NamedMiddleware {
     // Request headers Vanguard copies into each callback.
@@ -143,11 +145,16 @@ let auth = NamedMiddleware {
     // Served at `/_vanguard/middleware/auth` by the replicas in group `default`.
     ..NamedMiddleware::new("auth", vec![ReplicaGroupDefinition { name: "default".into(), priority: 0 }])
 };
+let rules = ServiceRules { provided_middleware: vec![auth.clone()], ..rules };
+let registration = admin.register("identity", env!("CARGO_PKG_VERSION"), &rules, &replica).await?;
+// Checks every callback's gateway signature, body included, before any layer runs.
+let verifier = GatewayVerifier::new(&admin, &registration)?;
 let app = Router::new()
     .merge(api)
-    .nest(&auth.path, callback(ServiceBuilder::new().layer(from_fn_with_state(state, authenticate))));
-let rules = ServiceRules { provided_middleware: vec![auth], ..rules };
+    .nest(&auth.path, callback(&verifier, ServiceBuilder::new().layer(from_fn_with_state(state, authenticate))));
 ```
+
+A callback whose signature does not name a middleware this service provides, or that was meant for another replica or version, answers `401` before any layer runs, and Vanguard answers the client `502`. Layers can read the verified signature with `Extension<VerifiedGatewayRequest>`.
 
 - **Names are global.** A name belongs to the service whose current version provides it. A version of another service that provides the same name is rejected as a whole: its replicas are `conflict` (the reason names the owner) and its current version keeps serving. To move a name, the owner publishes a version without it, then an instance of the new owner's version restarts.
 - **The declaration is part of the rules.** Changing a middleware's path, timeout (`timeout_ms`, 1000 by default, at most 600000), forwarded headers (at most 32) or replica groups means raising the provider's version.
@@ -156,6 +163,36 @@ let rules = ServiceRules { provided_middleware: vec![auth], ..rules };
 A consumer lists the names it wants, in order, in `ServiceRules::middleware` (at most 8). A route inherits that chain unless `RouteDefinition::middleware` replaces it; `Some(vec![])` turns middleware off for the route, for example on a health check. Each middleware runs after the previous one approved, and sees the request headers earlier middleware set. A name no current version provides answers `503`; a failed callback answers `502`, and one that times out `504`. The request is never forwarded then.
 
 **Deployment rule.** Admin and every service behind Vanguard, providers included, must have no public domain and no public port: they are reachable only on the private network or through Vanguard. Vanguard never forwards a client request to a path under `/_vanguard/`, where callbacks are served, but the network still protects the traffic itself, which is plaintext behind Vanguard.
+
+## Gateway Signing
+
+Kong sends upstreams nothing that proves where a request came from. Vanguard signs every request it sends, each upstream forward and each middleware callback, with one gateway key, in one `Vanguard-Signature` header. Verify it, so an app serves only requests that came through Vanguard after every check passed:
+
+```rust
+use std::num::NonZeroUsize;
+use axum::{Extension, routing::get};
+use vanguard_sdk::{GatewayVerifier, VerifiedGatewayRequest};
+
+let registration = admin.register("orders", env!("CARGO_PKG_VERSION"), &rules, &replica).await?;
+let verifier = GatewayVerifier::new(&admin, &registration)?;
+let app = Router::new()
+    .route("/orders/{id}", get(order))
+    .layer(verifier.layer())
+    // Outside the layer: callers that do not come through Vanguard.
+    .route("/healthz", get(|| async { "ok" }));
+
+async fn order(Extension(verified): Extension<VerifiedGatewayRequest>, headers: HeaderMap) { /* … */ }
+```
+
+- **Build the verifier from the startup registration.** It knows the service, the registered version, the replica ID, the middleware the service provides, and Vanguard's public keys from the registration response. A request signed with a key generation it does not know makes it fetch `GET /signing-keys` once (at most every 30 s per verifier).
+- **Install the layer only on routes Vanguard serves.** Health checks, metrics and anything else called directly would get `401`; route them outside the layer, as above. Verify in the first app after Vanguard: a proxy in between that changes the authority or path breaks every signature.
+- **Trust identity headers only when middleware set them.** `VerifiedGatewayRequest::is_signed_header(&name)` is true for every header the chain set, such as `x-user-id`; their values are signed. Any other header is client input, even with a valid signature. Read the client IP from `verified.client_ip`, the route from `verified.route()`.
+- **Log `verified.request_id`.** It is Vanguard's `request_id`, so app logs join the gateway's. A refused request is logged by the SDK with its reason, request ID and hop, never the header; `WrongService` (signed for another version of the service, normally a request routed under the old version during a deploy) at error level, the rest at warn.
+- **Keep clocks in sync.** A signature is accepted from 5 s before its signing time until 35 s after it, so the app's and the gateway's clocks need NTP; the error names both times.
+- **Replays.** Without more, a captured request can be replayed to the same replica within 35 s. `verifier.with_replay_cache(NonZeroUsize::new(capacity).unwrap())` refuses a second use of a signature. Size it as the replica's peak requests per second times 40; a full cache refuses new requests rather than forgetting entries.
+- **What is not signed:** request bodies of upstream forwards (they stream), responses and trailers, and client headers middleware did not set. Signing is not encryption: the deployment rule still applies.
+
+Roll out in this order: run the migrations, roll every Vanguard instance, then deploy apps on SDK 0.2 with the verifier.
 
 ## Client Addresses
 
