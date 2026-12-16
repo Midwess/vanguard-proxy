@@ -117,7 +117,8 @@ pub type DescribedBody = StreamBody<
 /// `grpc-status: 0` trailers, the way a gRPC server ends a call, and one with
 /// `x-want-grpc-status` gets trailers with that status. With `x-stall-ms`, the
 /// body's first frame is followed by a pause that long before the final frame. With
-/// `x-want-status`, the response has that status.
+/// `x-want-status`, the response has that status, and with `x-want-set-cookie` it sets
+/// that cookie.
 async fn describe(request: Request<hyper::body::Incoming>) -> Response<DescribedBody> {
     let (head, body) = request.into_parts();
     let grpc_status = head.headers.get("x-want-grpc-status").cloned().or_else(|| {
@@ -179,6 +180,11 @@ async fn describe(request: Request<hyper::body::Incoming>) -> Response<Described
     });
     let mut response: Response<DescribedBody> = Response::new(StreamBody::new(Box::pin(frames)));
     *response.status_mut() = status;
+    if let Some(cookie) = head.headers.get("x-want-set-cookie") {
+        response
+            .headers_mut()
+            .insert(hyper::header::SET_COOKIE, cookie.clone());
+    }
     response
 }
 

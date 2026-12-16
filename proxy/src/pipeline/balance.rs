@@ -2,7 +2,7 @@ use super::exchange::{LocalResponse, MatchedRoute, UpstreamTarget};
 use crate::{
     routing::{Dial, Replica},
     upstream::{
-        balance::{Balancer, TierChange},
+        balance::{Balancer, RotationKey, TierChange},
         dns::{AddressBook, AddressCursors},
         health::Health,
     },
@@ -28,13 +28,19 @@ pub async fn select(
     let book = Arc::clone(&addresses.borrow());
     let health = health.borrow();
     let untried = |address: SocketAddr| !target.tried(address) && health.is_healthy(address);
-    let picked = balancer.borrow_mut().pick(route, |index| {
-        reachable(route.replica(index), &book, untried)
-    });
+    let picked = balancer.borrow_mut().pick(
+        route.snapshot(),
+        RotationKey::Route(route.matched().route_id),
+        route.tiers(),
+        |index| reachable(route.replica(index), &book, untried),
+    );
     if let Some(change) = picked.as_ref().and_then(|pick| pick.change) {
+        let matched = route.matched();
         log_tier_change(
-            route.matched().service.name.as_str(),
-            route.matched().route,
+            TierOwner::Route {
+                service: matched.service.name.as_str(),
+                route: matched.route,
+            },
             change,
         );
     }
@@ -57,20 +63,56 @@ pub async fn select(
     Ok(Flow::Continue)
 }
 
+/// Whose tiers changed: a route's, or a named middleware's on its provider.
+#[derive(Clone, Copy)]
+pub(crate) enum TierOwner<'a> {
+    Route {
+        service: &'a str,
+        route: &'a str,
+    },
+    Middleware {
+        provider: &'a str,
+        middleware: &'a str,
+    },
+}
+
 /// Logged once per change on each worker, not per request.
-fn log_tier_change(service: &str, route: &str, change: TierChange) {
-    match change {
-        TierChange::Fallback { tier, preferred } => {
+pub(crate) fn log_tier_change(owner: TierOwner<'_>, change: TierChange) {
+    // `log` cannot vary its key-value pairs inside one call.
+    match (owner, change) {
+        (TierOwner::Route { service, route }, TierChange::Fallback { tier, preferred }) => {
             log::warn!(event = "upstream.tier_fallback", service = service, route = route, tier = tier, preferred_tier = preferred; "requests fell back to a lower replica tier");
         }
-        TierChange::Recovered { tier } => {
+        (TierOwner::Route { service, route }, TierChange::Recovered { tier }) => {
             log::info!(event = "upstream.tier_recovered", service = service, route = route, tier = tier; "requests are back on the preferred replica tier");
+        }
+        (
+            TierOwner::Middleware {
+                provider,
+                middleware,
+            },
+            TierChange::Fallback { tier, preferred },
+        ) => {
+            log::warn!(event = "upstream.tier_fallback", provider = provider, middleware = middleware, tier = tier, preferred_tier = preferred; "middleware callbacks fell back to a lower replica tier");
+        }
+        (
+            TierOwner::Middleware {
+                provider,
+                middleware,
+            },
+            TierChange::Recovered { tier },
+        ) => {
+            log::info!(event = "upstream.tier_recovered", provider = provider, middleware = middleware, tier = tier; "middleware callbacks are back on the preferred replica tier");
         }
     }
 }
 
 /// Whether the replica has an address this request may still dial.
-fn reachable(replica: &Replica, book: &AddressBook, eligible: impl Fn(SocketAddr) -> bool) -> bool {
+pub(crate) fn reachable(
+    replica: &Replica,
+    book: &AddressBook,
+    eligible: impl Fn(SocketAddr) -> bool,
+) -> bool {
     match &replica.destination.dial {
         Dial::Address(address) => eligible(*address),
         Dial::Name { host, port } => book

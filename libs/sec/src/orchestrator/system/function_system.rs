@@ -246,3 +246,7 @@ macro_rules! impl_handler {
 
 for_each_parameter_tuple!(impl_handler);
 impl_handler!(A, B, C, D, E, G, H, I, J);
+// Vanguard: 10 and 11 parameters, for the `Access` handler that runs a middleware chain
+// through the worker's balancer, address cursors, health and connection pool.
+impl_handler!(A, B, C, D, E, G, H, I, J, K);
+impl_handler!(A, B, C, D, E, G, H, I, J, K, L);

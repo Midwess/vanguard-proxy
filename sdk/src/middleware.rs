@@ -1,8 +1,13 @@
-//! Serves Vanguard's middleware callback with ordinary Axum middleware.
+//! Serves a named middleware's callbacks with ordinary Axum middleware.
+//!
+//! A provider declares the middleware in its rules (see [`crate::NamedMiddleware`]) and
+//! mounts [`callback`] at the declared path, `/_vanguard/middleware/{name}` by default, on
+//! its normal private listener. Vanguard never forwards client requests under
+//! `/_vanguard/`.
 //!
 //! Compose layers with Tower's `ServiceBuilder` (for example `axum::middleware::from_fn`
-//! and `from_fn_with_state`) and pass them to [`callback`]. For each verified callback the
-//! SDK rebuilds the client's request from its metadata (no body), runs the layers in their
+//! and `from_fn_with_state`) and pass them to [`callback`]. For each callback the SDK
+//! rebuilds the client's request from its metadata (no body), runs the layers in their
 //! normal order, and ends with [`Approve`]:
 //!
 //! - If the response that comes back is the one [`Approve`] produced, possibly with
@@ -12,7 +17,6 @@
 //!
 //! Layers can read [`GatewayContext`] with `Extension<GatewayContext>`.
 
-use crate::SigningSecret;
 use axum::{
     Router,
     body::{Body, to_bytes},
@@ -29,12 +33,9 @@ use std::{
     future::{Ready, ready},
     net::IpAddr,
     task::{Context, Poll},
-    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use tower::{Layer, Service, ServiceExt};
 
-/// Callbacks signed further from now than this are rejected as replays or clock skew.
-pub const MAX_SIGNATURE_AGE: Duration = Duration::from_secs(300);
 /// Callback metadata is small; anything larger is not from Vanguard.
 const MAX_CALLBACK_BYTES: usize = 64 * 1024;
 /// Short-circuit bodies larger than this are cut, matching Vanguard's decision limit.
@@ -52,7 +53,7 @@ const RESERVED: [&str; 9] = [
     "upgrade",
 ];
 
-/// What Vanguard verified about the request, for layers to read.
+/// Gateway metadata about the request, read from the callback body, for layers to read.
 #[derive(Clone, Debug)]
 pub struct GatewayContext {
     pub client_ip: IpAddr,
@@ -61,6 +62,8 @@ pub struct GatewayContext {
     pub request_id: String,
     /// The authority the client used.
     pub authority: Option<String>,
+    /// The named middleware Vanguard called, so one app can serve several names.
+    pub middleware: String,
 }
 
 /// The innermost service: approves the request as the layers left it.
@@ -91,43 +94,34 @@ impl Service<Request> for Approve {
     }
 }
 
-#[derive(Debug, thiserror::Error)]
-#[error("the signing secret must be hex for at least 32 bytes")]
-pub struct InvalidSecret;
-
-/// A router with Vanguard's callback at `/`. Nest it on a private listener at the path
-/// registered as the binding's `callback_url`.
-pub fn callback<L>(secret: &SigningSecret, layers: L) -> Result<Router, InvalidSecret>
+/// A router with Vanguard's callback at `/`. Nest it at the named middleware's path,
+/// `/_vanguard/middleware/{name}` by default, on the app's normal private listener.
+pub fn callback<L>(layers: L) -> Router
 where
     L: Layer<Approve>,
     L::Service:
         Service<Request, Response = Response, Error = Infallible> + Clone + Send + Sync + 'static,
     <L::Service as Service<Request>>::Future: Send + 'static,
 {
-    let bytes = secret
-        .bytes()
-        .filter(|bytes| bytes.len() >= 32)
-        .ok_or(InvalidSecret)?;
-    let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, &bytes);
     let chain = layers.layer(Approve);
-    Ok(Router::new().route(
+    Router::new().route(
         "/",
-        post(move |request: Request| answer(key.clone(), chain.clone(), request)),
-    ))
+        post(move |request: Request| answer(chain.clone(), request)),
+    )
 }
 
-async fn answer<S>(key: ring::hmac::Key, chain: S, request: Request) -> Response
+async fn answer<S>(chain: S, request: Request) -> Response
 where
     S: Service<Request, Response = Response, Error = Infallible>,
 {
-    let (parts, body) = request.into_parts();
+    let (_parts, body) = request.into_parts();
     let Ok(body) = to_bytes(body, MAX_CALLBACK_BYTES).await else {
         return StatusCode::PAYLOAD_TOO_LARGE.into_response();
     };
-    if !verified(&key, &parts.headers, &body, SystemTime::now()) {
-        // Nothing of the chain runs for an unsigned, forged, or stale callback.
-        return StatusCode::UNAUTHORIZED.into_response();
-    }
+    // The one check before any layer runs. The gateway signature (gateway-signing) is
+    // verified here against the request's parts and body, and its `m` must name a
+    // middleware this service provides; a failure answers 401 without running the layers.
+    // Until then, callbacks are trusted through the private network alone.
     let Ok(metadata) = serde_json::from_slice::<Metadata>(&body) else {
         return StatusCode::BAD_REQUEST.into_response();
     };
@@ -143,35 +137,6 @@ where
         .into_response()
 }
 
-/// Checks `t=<seconds>,v1=<hex HMAC-SHA256 of "<t>." + body>` and its age.
-fn verified(key: &ring::hmac::Key, headers: &HeaderMap, body: &[u8], now: SystemTime) -> bool {
-    let Some(signature) = headers
-        .get("vanguard-signature")
-        .and_then(|value| value.to_str().ok())
-    else {
-        return false;
-    };
-    let Some((timestamp, mac)) = signature
-        .strip_prefix("t=")
-        .and_then(|rest| rest.split_once(",v1="))
-    else {
-        return false;
-    };
-    let Ok(seconds) = timestamp.parse::<u64>() else {
-        return false;
-    };
-    let now = now.duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
-    if now.abs_diff(seconds) > MAX_SIGNATURE_AGE.as_secs() {
-        return false;
-    }
-    let Some(mac) = SigningSecret::from_hex(mac).bytes() else {
-        return false;
-    };
-    let mut signed = format!("{seconds}.").into_bytes();
-    signed.extend_from_slice(body);
-    ring::hmac::verify(key, &signed, &mac).is_ok()
-}
-
 #[derive(Deserialize)]
 struct Metadata {
     method: String,
@@ -183,6 +148,7 @@ struct Metadata {
     service: String,
     route: String,
     request_id: String,
+    middleware: String,
 }
 
 impl Metadata {
@@ -210,6 +176,7 @@ impl Metadata {
             route: self.route,
             request_id: self.request_id,
             authority: self.authority,
+            middleware: self.middleware,
         });
         Some((request, headers))
     }

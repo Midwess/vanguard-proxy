@@ -9,9 +9,9 @@ use std::{
 use tokio::{net::TcpListener, task::LocalSet};
 use tokio_util::sync::CancellationToken;
 use vanguard_sdk::{
-    AdminClient, Listener, MiddlewareDefinition, PluginDefinition, ReplicaDefinition,
+    AdminClient, Listener, NamedMiddleware, PluginDefinition, ReplicaDefinition,
     ReplicaDestination, ReplicaGroupDefinition, ReplicaStatus, RouteDefinition, ServiceRules,
-    SigningSecret, admin::Error as AdminError,
+    admin::Error as AdminError,
 };
 
 type TestResult = Result<(), Box<dyn Error>>;
@@ -227,50 +227,80 @@ async fn registers_a_versioned_service_end_to_end() -> TestResult {
 
 #[tokio::test]
 #[ignore = "requires a migrated PostgreSQL instance; set DATABASE_URL"]
-async fn middleware_bindings_still_attach_to_registered_services() -> TestResult {
+async fn providers_register_named_middleware_and_consumers_their_chains() -> TestResult {
     with_admin(async |admin| {
-        let name = unique("orders");
-        admin
+        let (identity, orders, billing) = (unique("identity"), unique("orders"), unique("billing"));
+        let auth = unique("auth");
+        let provided = NamedMiddleware {
+            timeout_ms: Some(500),
+            forward_headers: vec!["authorization".into(), "cookie".into()],
+            ..NamedMiddleware::new(
+                &auth,
+                vec![ReplicaGroupDefinition {
+                    name: "primary".into(),
+                    priority: 10,
+                }],
+            )
+        };
+        let provider = ServiceRules {
+            provided_middleware: vec![provided],
+            ..ServiceRules::default()
+        };
+        let registration = admin
             .register(
-                &name,
+                &identity,
                 "1.0.0",
-                &ServiceRules::default(),
-                &ReplicaDefinition {
-                    groups: Vec::new(),
-                    ..replica("http://replica.internal:8080/")
-                },
+                &provider,
+                &replica("http://identity.internal:8080/"),
             )
             .await?;
-        let middleware = MiddlewareDefinition {
-            callback_url: "http://auth.internal:9000/vanguard".into(),
-            timeout_ms: 500,
-            forward_headers: vec!["authorization".into()],
-            signing_secret: None,
+        assert_eq!(registration.status, ReplicaStatus::Current);
+
+        let consumer = ServiceRules {
+            middleware: vec![auth.clone()],
+            routes: vec![
+                route("orders", Vec::new()),
+                RouteDefinition {
+                    middleware: Some(Vec::new()),
+                    ..route("health", Vec::new())
+                },
+            ],
+            ..ServiceRules::default()
         };
-        let created = admin.put_middleware(&name, &middleware).await?;
-        let secret = created.signing_secret.expect("generated once");
-        assert_eq!(secret.bytes().map(|bytes| bytes.len()), Some(32));
+        let registration = admin
+            .register(
+                &orders,
+                "1.0.0",
+                &consumer,
+                &replica("http://orders.internal:8080/"),
+            )
+            .await?;
+        assert_eq!(registration.status, ReplicaStatus::Current);
+
+        // The name is taken: another service's version providing it is rejected whole.
+        let claimed = admin
+            .register(
+                &billing,
+                "1.0.0",
+                &provider,
+                &replica("http://billing.internal:8080/"),
+            )
+            .await?;
+        assert_eq!(claimed.status, ReplicaStatus::Conflict);
+        assert_eq!(claimed.current_version, None);
+        let reason = claimed.reason.expect("a reason");
+        assert!(reason.contains(&identity), "{reason}");
         assert!(
-            admin
-                .put_middleware(&name, &middleware)
-                .await?
-                .signing_secret
-                .is_none()
+            logged(&billing)
+                .iter()
+                .any(|(level, message)| *level == log::Level::Error && message.contains(&auth)),
+            "{:?}",
+            logged(&billing)
         );
-        let rotated = admin.rotate_middleware_secret(&name).await?;
-        assert_ne!(rotated, secret);
-        let shared = MiddlewareDefinition {
-            signing_secret: Some(SigningSecret::from_hex("cd".repeat(32))),
-            ..middleware
-        };
-        assert!(
-            admin
-                .put_middleware(&name, &shared)
-                .await?
-                .signing_secret
-                .is_none()
-        );
-        admin.delete_service(&name).await?;
+
+        for service in [&billing, &orders, &identity] {
+            admin.delete_service(service).await?;
+        }
         Ok(())
     })
     .await

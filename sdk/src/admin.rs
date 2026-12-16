@@ -129,8 +129,9 @@ impl AdminClient {
         self.optional(&format!("/services/{name}")).await
     }
 
-    /// Removes the service with its routes, replicas, plugins, middleware binding, and every
-    /// stored version. The next registration of any version becomes current.
+    /// Removes the service with its routes, replicas, plugins, and every stored version,
+    /// which also releases the middleware names it provides. The next registration of any
+    /// version becomes current.
     pub async fn delete_service(&self, name: &str) -> Result<()> {
         self.delete(&format!("/services/{name}")).await
     }
@@ -151,42 +152,6 @@ impl AdminClient {
             StatusCode::NOT_FOUND => Ok(false),
             status => Err(rejected(status, &bytes)),
         }
-    }
-
-    /// Binds the service to a middleware callback. The response carries a signing secret
-    /// only when Vanguard generated one, which happens once.
-    pub async fn put_middleware(
-        &self,
-        service: &str,
-        binding: &MiddlewareDefinition,
-    ) -> Result<MiddlewareBinding> {
-        self.call(
-            Method::PUT,
-            &format!("/services/{service}/middleware"),
-            Some(binding),
-        )
-        .await
-    }
-
-    /// Replaces the binding's signing secret and returns the new one, once.
-    pub async fn rotate_middleware_secret(&self, service: &str) -> Result<SigningSecret> {
-        #[derive(Deserialize)]
-        struct Rotated {
-            signing_secret: SigningSecret,
-        }
-        let rotated: Rotated = self
-            .call(
-                Method::POST,
-                &format!("/services/{service}/middleware/secret"),
-                None::<&()>,
-            )
-            .await?;
-        Ok(rotated.signing_secret)
-    }
-
-    pub async fn delete_middleware(&self, service: &str) -> Result<()> {
-        self.delete(&format!("/services/{service}/middleware"))
-            .await
     }
 
     async fn call<T: DeserializeOwned>(
@@ -283,11 +248,12 @@ fn rejected(status: StatusCode, body: &[u8]) -> Error {
     Error::Rejected { status, message }
 }
 
-/// A service version's complete rules: its routes, service plugins, and upstream limits.
-/// The rules of a version never change once registered, so a build whose rules differ
-/// must use a higher version.
+/// A service version's complete rules: its routes, service plugins, upstream limits, its
+/// middleware chain, and the named middleware it provides. The rules of a version never
+/// change once registered, so a build whose rules differ must use a higher version.
 #[derive(Clone, Debug, Default, Serialize)]
 pub struct ServiceRules {
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub routes: Vec<RouteDefinition>,
     /// Plugins for every route; a route plugin of the same name replaces one on its route.
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -302,6 +268,51 @@ pub struct ServiceRules {
     pub write_timeout_ms: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub read_timeout_ms: Option<u32>,
+    /// The named middleware every route calls, in order, before forwarding, unless the
+    /// route lists its own. At most 8 distinct names; a name no service provides yet
+    /// answers `503` until one does.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub middleware: Vec<String>,
+    /// The named middleware this service provides. A name belongs to one service at a
+    /// time: a version that provides a name another service's current version provides
+    /// is rejected (`conflict`) until that service publishes a version without it.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub provided_middleware: Vec<NamedMiddleware>,
+}
+
+/// A named middleware a service provides. Mount [`crate::middleware::callback`] at `path`.
+#[derive(Clone, Debug, Serialize)]
+pub struct NamedMiddleware {
+    /// The global name consumers list in their chains: 1 to 128 characters of
+    /// `[A-Za-z0-9._~-]`.
+    pub name: String,
+    /// Where the callback is served: `/_vanguard/` followed by path segments, appended to
+    /// each replica's base path.
+    pub path: String,
+    /// The whole budget of one callback; 1000 when `None`, at most 600000.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub timeout_ms: Option<u32>,
+    /// Request headers copied into each callback, such as `authorization` and `cookie`;
+    /// at most 32.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub forward_headers: Vec<String>,
+    /// The replica groups whose current replicas serve the callbacks; at least one.
+    pub replica_groups: Vec<ReplicaGroupDefinition>,
+}
+
+impl NamedMiddleware {
+    /// `name`, served at `/_vanguard/middleware/{name}` by the replicas of
+    /// `replica_groups`, with the default timeout and no forwarded headers.
+    pub fn new(name: impl Into<String>, replica_groups: Vec<ReplicaGroupDefinition>) -> Self {
+        let name = name.into();
+        Self {
+            path: format!("/_vanguard/middleware/{name}"),
+            name,
+            timeout_ms: None,
+            forward_headers: Vec::new(),
+            replica_groups,
+        }
+    }
 }
 
 /// A route, matched by host, path prefix, methods, headers, and caller group.
@@ -332,6 +343,10 @@ pub struct RouteDefinition {
     /// `ProxyTls` for a public route.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub listeners: Vec<Listener>,
+    /// The route's own middleware chain. `None` inherits the service's chain;
+    /// `Some(vec![])` turns middleware off for the route; a list replaces the service's.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub middleware: Option<Vec<String>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -356,8 +371,8 @@ pub struct ReplicaDefinition {
     #[serde(flatten)]
     pub destination: ReplicaDestination,
     pub weight: i32,
-    /// Replica group names. Each must be declared by a route in the registered rules; the
-    /// replica joins that group on every route that declares it.
+    /// Replica group names. Each must be declared by a route or a provided middleware in
+    /// the registered rules; the replica joins that group wherever it is declared.
     pub groups: Vec<String>,
 }
 
@@ -408,61 +423,6 @@ impl PluginDefinition {
             enabled: true,
         }
     }
-}
-
-#[derive(Clone, Debug, Serialize)]
-pub struct MiddlewareDefinition {
-    pub callback_url: String,
-    pub timeout_ms: u32,
-    /// Request headers copied into each callback, such as `authorization` and `cookie`.
-    pub forward_headers: Vec<String>,
-    /// Supply one when several middleware instances share the callback URL; otherwise
-    /// Vanguard generates one when the binding is created.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub signing_secret: Option<SigningSecret>,
-}
-
-/// A 32-byte or longer HMAC key, as hex on the wire.
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(transparent)]
-pub struct SigningSecret(String);
-
-impl SigningSecret {
-    pub fn from_hex(hex: impl Into<String>) -> Self {
-        Self(hex.into())
-    }
-
-    pub fn as_hex(&self) -> &str {
-        &self.0
-    }
-
-    /// The key bytes, if the hex is well formed.
-    pub fn bytes(&self) -> Option<Vec<u8>> {
-        let (pairs, rest) = self.0.as_bytes().as_chunks::<2>();
-        if !rest.is_empty() {
-            return None;
-        }
-        let digit = |byte: u8| char::from(byte).to_digit(16);
-        pairs
-            .iter()
-            .map(|&[high, low]| u8::try_from(digit(high)? << 4 | digit(low)?).ok())
-            .collect()
-    }
-}
-
-impl std::fmt::Debug for SigningSecret {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("SigningSecret(..)")
-    }
-}
-
-#[derive(Clone, Debug, Deserialize)]
-pub struct MiddlewareBinding {
-    pub callback_url: String,
-    pub timeout_ms: u32,
-    pub forward_headers: Vec<String>,
-    /// Present only in the response that generated it.
-    pub signing_secret: Option<SigningSecret>,
 }
 
 /// What admin recorded for one startup registration.
@@ -559,6 +519,43 @@ mod tests {
         assert_eq!(
             serde_json::to_value(&public).unwrap()["listeners"],
             json!(["proxy", "proxy_tls"])
+        );
+    }
+
+    #[test]
+    fn middleware_rules_serialize_only_what_is_set() {
+        let empty = serde_json::to_value(ServiceRules::default()).unwrap();
+        assert_eq!(empty, json!({}));
+        let inherit = serde_json::to_value(RouteDefinition::default()).unwrap();
+        assert!(inherit.get("middleware").is_none(), "{inherit}");
+        let off = RouteDefinition {
+            middleware: Some(Vec::new()),
+            ..RouteDefinition::default()
+        };
+        assert_eq!(serde_json::to_value(&off).unwrap()["middleware"], json!([]));
+
+        let auth = NamedMiddleware::new(
+            "auth",
+            vec![ReplicaGroupDefinition {
+                name: "default".into(),
+                priority: 0,
+            }],
+        );
+        let rules = ServiceRules {
+            middleware: vec!["auth".into(), "audit".into()],
+            provided_middleware: vec![auth],
+            ..ServiceRules::default()
+        };
+        assert_eq!(
+            serde_json::to_value(&rules).unwrap(),
+            json!({
+                "middleware": ["auth", "audit"],
+                "provided_middleware": [{
+                    "name": "auth",
+                    "path": "/_vanguard/middleware/auth",
+                    "replica_groups": [{"name": "default", "priority": 0}],
+                }],
+            })
         );
     }
 

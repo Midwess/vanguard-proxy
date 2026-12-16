@@ -1,4 +1,4 @@
-//! The middleware callback route, driven with signed callbacks as Vanguard sends them.
+//! The named middleware callback route, driven with callbacks as Vanguard sends them.
 
 use axum::{
     Extension, Router,
@@ -9,19 +9,11 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use serde_json::{Value, json};
-use std::{
-    sync::{Arc, Mutex},
-    time::{SystemTime, UNIX_EPOCH},
-};
 use tower::{ServiceBuilder, ServiceExt};
 use vanguard_sdk::{
-    SigningSecret,
+    NamedMiddleware, ReplicaGroupDefinition,
     middleware::{GatewayContext, callback},
 };
-
-fn secret() -> SigningSecret {
-    SigningSecret::from_hex("5a".repeat(32))
-}
 
 fn metadata() -> Value {
     json!({
@@ -33,31 +25,17 @@ fn metadata() -> Value {
         "service": "orders",
         "route": "orders-read",
         "request_id": "0123456789abcdef0123456789abcdef",
+        "middleware": "auth",
     })
 }
 
-/// A callback signed the way Vanguard signs it, `age` seconds ago.
-fn signed(body: &Value, key: &[u8], age: u64) -> Request {
-    let body = body.to_string();
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_secs()
-        - age;
-    let mut signed = format!("{now}.").into_bytes();
-    signed.extend_from_slice(body.as_bytes());
-    let tag = ring::hmac::sign(&ring::hmac::Key::new(ring::hmac::HMAC_SHA256, key), &signed);
-    let hex: String = tag
-        .as_ref()
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect();
+/// A callback as Vanguard posts it, to `path`.
+fn posted(path: &str, body: &Value) -> Request {
     Request::builder()
         .method("POST")
-        .uri("/")
-        .header("vanguard-signature", format!("t={now},v1={hex}"))
+        .uri(path)
         .header("content-type", "application/json")
-        .body(Body::from(body))
+        .body(Body::from(body.to_string()))
         .unwrap()
 }
 
@@ -77,12 +55,8 @@ async fn pass(request: Request, next: Next) -> Response {
 
 #[tokio::test]
 async fn an_approving_chain_returns_an_approval() {
-    let router = callback(
-        &secret(),
-        ServiceBuilder::new().layer(middleware::from_fn(pass)),
-    )
-    .unwrap();
-    let (status, decision) = decision(router, signed(&metadata(), &[0x5a; 32], 0)).await;
+    let router = callback(ServiceBuilder::new().layer(middleware::from_fn(pass)));
+    let (status, decision) = decision(router, posted("/", &metadata())).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(decision["decision"], "approve");
     assert_eq!(
@@ -92,26 +66,51 @@ async fn an_approving_chain_returns_an_approval() {
 }
 
 #[tokio::test]
-async fn unsigned_forged_or_stale_callbacks_never_run_the_chain() {
-    let ran = Arc::new(Mutex::new(0));
-    let counter = Arc::clone(&ran);
+async fn the_router_answers_at_the_declared_path() {
+    let auth = NamedMiddleware::new(
+        "auth",
+        vec![ReplicaGroupDefinition {
+            name: "default".into(),
+            priority: 0,
+        }],
+    );
+    assert_eq!(auth.path, "/_vanguard/middleware/auth");
+    let api = Router::new().route("/orders", axum::routing::get(|| async { "orders" }));
+    let app = api.nest(
+        &auth.path,
+        callback(ServiceBuilder::new().layer(middleware::from_fn(pass))),
+    );
+    let (status, decision) = decision(
+        app.clone(),
+        posted("/_vanguard/middleware/auth", &metadata()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(decision["decision"], "approve");
+    let other = app
+        .oneshot(posted("/_vanguard/middleware/audit", &metadata()))
+        .await
+        .unwrap();
+    assert_eq!(other.status(), StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn malformed_callbacks_never_run_the_layers() {
+    let ran = std::sync::Arc::new(std::sync::Mutex::new(0));
+    let counter = std::sync::Arc::clone(&ran);
     let counting = middleware::from_fn(move |request: Request, next: Next| {
-        let counter = Arc::clone(&counter);
+        let counter = std::sync::Arc::clone(&counter);
         async move {
             *counter.lock().unwrap() += 1;
             next.run(request).await
         }
     });
-    let router = callback(&secret(), ServiceBuilder::new().layer(counting)).unwrap();
-    let mut unsigned = signed(&metadata(), &[0x5a; 32], 0);
-    unsigned.headers_mut().remove("vanguard-signature");
-    for request in [
-        unsigned,
-        signed(&metadata(), &[0x11; 32], 0),
-        signed(&metadata(), &[0x5a; 32], 3_600),
-    ] {
-        let (status, _) = decision(router.clone(), request).await;
-        assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let router = callback(ServiceBuilder::new().layer(counting));
+    let mut missing = metadata();
+    missing.as_object_mut().unwrap().remove("middleware");
+    for body in [json!("not metadata"), missing] {
+        let (status, _) = decision(router.clone(), posted("/", &body)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
     }
     assert_eq!(*ran.lock().unwrap(), 0);
 }
@@ -123,6 +122,7 @@ async fn authorize(mut request: Request, next: Next) -> Response {
         .cloned()
         .unwrap();
     assert_eq!(context.service, "orders");
+    assert_eq!(context.middleware, "auth");
     assert_eq!(context.client_ip.to_string(), "192.0.2.10");
     if request.headers()["authorization"] != "Bearer good" {
         return (StatusCode::UNAUTHORIZED, "no").into_response();
@@ -156,8 +156,8 @@ async fn layers_edit_the_request_and_decorate_the_approval() {
     let layers = ServiceBuilder::new()
         .layer(middleware::from_fn(authorize))
         .layer(middleware::from_fn(audit));
-    let router = callback(&secret(), layers).unwrap();
-    let (status, decision) = decision(router, signed(&metadata(), &[0x5a; 32], 0)).await;
+    let router = callback(layers);
+    let (status, decision) = decision(router, posted("/", &metadata())).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(decision["decision"], "approve", "{decision}");
     assert_eq!(
@@ -179,8 +179,8 @@ async fn a_layer_response_short_circuits_even_when_it_is_2xx() {
     let early = middleware::from_fn(|_: Request, _: Next| async {
         (StatusCode::OK, [("x-cached", "yes")], "from the layer").into_response()
     });
-    let router = callback(&secret(), ServiceBuilder::new().layer(early)).unwrap();
-    let (_, decision) = decision(router, signed(&metadata(), &[0x5a; 32], 0)).await;
+    let router = callback(ServiceBuilder::new().layer(early));
+    let (_, decision) = decision(router, posted("/", &metadata())).await;
     assert_eq!(decision["decision"], "respond");
     assert_eq!(decision["status"], 200);
     assert_eq!(decision["headers"]["x-cached"], json!(["yes"]));
@@ -191,18 +191,8 @@ async fn a_layer_response_short_circuits_even_when_it_is_2xx() {
 async fn a_rejecting_layer_responds_with_its_status() {
     let mut rejected = metadata();
     rejected["headers"]["authorization"] = json!(["Bearer bad"]);
-    let router = callback(
-        &secret(),
-        ServiceBuilder::new().layer(middleware::from_fn(authorize)),
-    )
-    .unwrap();
-    let (_, decision) = decision(router, signed(&rejected, &[0x5a; 32], 0)).await;
+    let router = callback(ServiceBuilder::new().layer(middleware::from_fn(authorize)));
+    let (_, decision) = decision(router, posted("/", &rejected)).await;
     assert_eq!(decision["decision"], "respond");
     assert_eq!(decision["status"], 401);
-}
-
-#[test]
-fn a_short_secret_is_refused() {
-    let layers = ServiceBuilder::new().layer(middleware::from_fn(pass));
-    assert!(callback(&SigningSecret::from_hex("ab".repeat(8)), layers).is_err());
 }

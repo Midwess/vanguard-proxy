@@ -240,7 +240,8 @@ pub struct RequestTimings {
     upstream_head: Option<Instant>,
     /// When the response head, upstream or local, was ready for the client.
     responded: Option<Instant>,
-    /// How long the middleware callback took, when the service has one.
+    /// How long the route's middleware chain took, every callback included, when it has
+    /// one.
     middleware: Option<std::time::Duration>,
 }
 
@@ -249,7 +250,7 @@ pub struct RequestTimings {
 pub struct PhaseDurations {
     /// From receipt to the first upstream attempt, or to a local answer's readiness.
     pub gateway_us: Option<u64>,
-    /// The middleware callback, which `gateway_us` includes.
+    /// The whole middleware chain, which `gateway_us` includes.
     pub middleware_us: Option<u64>,
     /// From the start of the final upstream attempt to the upstream's response head.
     pub upstream_ttfb_us: Option<u64>,
@@ -416,6 +417,6 @@ pub struct PluginState {
     pub cors_preflight: bool,
     /// Rate-limit headers for the response.
     pub rate_limit_headers: Option<HeaderMap>,
-    /// Response headers the middleware callback approved.
+    /// Response headers the middleware chain approved, merged in chain order.
     pub middleware_response_headers: Option<HeaderMap>,
 }

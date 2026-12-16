@@ -30,8 +30,12 @@ pub(crate) struct Setup {
     pub ip: Option<ipnetwork::IpNetwork>,
     /// Trust for TLS replicas; the public roots only when `None`.
     pub upstream_tls: Option<std::sync::Arc<super::tls::UpstreamTls>>,
-    /// The service's middleware binding.
-    pub middleware: Option<vanguard_postgres::models::middleware_bindings::Model>,
+    /// The service's middleware chain.
+    pub chain: Vec<String>,
+    /// The route's own middleware chain, when it has one.
+    pub route_chain: Option<Vec<String>>,
+    /// Middleware provider services.
+    pub providers: Vec<crate::middleware::testing::Provider>,
 }
 
 impl Setup {
@@ -47,7 +51,22 @@ impl Setup {
             timeouts: (60_000, 60_000, 60_000),
             ip: None,
             upstream_tls: None,
-            middleware: None,
+            chain: Vec::new(),
+            route_chain: None,
+            providers: Vec::new(),
+        }
+    }
+
+    /// The service's chain is `chain`, provided by `providers`.
+    pub fn with_chain(
+        self,
+        chain: &[&str],
+        providers: Vec<crate::middleware::testing::Provider>,
+    ) -> Self {
+        Self {
+            chain: chain.iter().map(|name| (*name).to_owned()).collect(),
+            providers,
+            ..self
         }
     }
 
@@ -69,9 +88,18 @@ impl Setup {
                 ..crate::fixtures::route()
             }],
             plugins: self.plugins,
-            middleware: self.middleware.into_iter().collect(),
+            current_versions: vec![crate::middleware::testing::version(
+                "service",
+                json!({
+                    "middleware": self.chain,
+                    "routes": [{"name": "route", "middleware": self.route_chain}],
+                }),
+            )],
             ..Default::default()
         };
+        for provider in &self.providers {
+            provider.add_to(&mut rows);
+        }
         if self.with_replica {
             rows.replica_groups.push(replica_groups::Model {
                 id: "g".into(),

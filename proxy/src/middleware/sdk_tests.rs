@@ -1,5 +1,8 @@
-//! Vanguard calling the SDK's middleware callback: Axum layers decide, Vanguard forwards.
+//! Vanguard calling a provider built with the SDK: Axum layers decide, Vanguard forwards.
+//! The provider declares its middleware with the SDK's rules types and serves it at the
+//! declared path.
 
+use super::testing::Provider;
 use crate::upstream::{
     forward_tests::{Setup, base, send},
     testing::{Speaks, TestUpstream},
@@ -18,28 +21,60 @@ use std::{
     time::Duration,
 };
 use tokio::task::LocalSet;
-use tower::ServiceBuilder;
-use vanguard_postgres::models::middleware_bindings;
-use vanguard_sdk::{SigningSecret, middleware::callback};
+use tower::{Layer, Service, ServiceBuilder};
+use vanguard_sdk::{
+    NamedMiddleware, ReplicaGroupDefinition,
+    middleware::{Approve, callback},
+};
 
-const SECRET_HEX: &str = "3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c";
+/// The `auth` middleware as a provider declares it with the SDK.
+fn declared() -> NamedMiddleware {
+    NamedMiddleware {
+        timeout_ms: Some(1_000),
+        forward_headers: vec!["authorization".into(), "cookie".into()],
+        ..NamedMiddleware::new(
+            "auth",
+            vec![ReplicaGroupDefinition {
+                name: "default".into(),
+                priority: 0,
+            }],
+        )
+    }
+}
 
-/// Serves the SDK's callback router on an ephemeral port.
-async fn serve(router: Router) -> SocketAddr {
+/// Serves `layers` as the SDK's callback at the declared path, beside the provider's own
+/// API, on an ephemeral port.
+async fn serve<L>(layers: L) -> SocketAddr
+where
+    L: Layer<Approve>,
+    L::Service: Service<axum::extract::Request, Response = Response, Error = std::convert::Infallible>
+        + Clone
+        + Send
+        + Sync
+        + 'static,
+    <L::Service as Service<axum::extract::Request>>::Future: Send + 'static,
+{
+    let app = Router::new()
+        .route("/api", axum::routing::get(|| async { "provider api" }))
+        .nest(&declared().path, callback(layers));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     addr
 }
 
-fn binding(callback: SocketAddr) -> middleware_bindings::Model {
-    middleware_bindings::Model {
-        service_id: "service".into(),
-        callback_url: format!("http://{callback}/"),
-        signing_secret: SigningSecret::from_hex(SECRET_HEX).bytes(),
-        timeout_ms: 1_000,
-        forward_headers: vec!["authorization".into(), "cookie".into()],
-    }
+/// The provider service `identity`, whose rules provide [`declared`], with one replica at
+/// `addr`.
+fn provider(addr: SocketAddr) -> Provider {
+    let mut identity = Provider::new("identity", "auth", [format!("http://{addr}/")]);
+    identity.provides = vec![serde_json::to_value(declared()).unwrap()];
+    // Stored rules carry the timeout admin defaults; the SDK sets it here.
+    identity.provides[0]["timeout_ms"] = serde_json::json!(1_000);
+    identity
+}
+
+fn guarded(upstream: &TestUpstream, sdk: SocketAddr) -> Setup {
+    Setup::to(base(upstream, "http")).with_chain(&["auth"], vec![provider(sdk)])
 }
 
 fn request(headers: &[(&str, &str)]) -> hyper::Request<Bytes> {
@@ -76,13 +111,8 @@ mod composition {
                 let layers = ServiceBuilder::new()
                     .layer(layer("first"))
                     .layer(layer("second"));
-                let sdk =
-                    serve(callback(&SigningSecret::from_hex(SECRET_HEX), layers).unwrap()).await;
-                let gateway = Setup {
-                    middleware: Some(binding(sdk)),
-                    ..Setup::to(base(&upstream, "http"))
-                }
-                .gateway();
+                let sdk = serve(layers).await;
+                let gateway = guarded(&upstream, sdk).gateway();
                 let reply = send(&gateway, request(&[])).await;
                 assert_eq!(reply.status, StatusCode::OK);
                 assert_eq!(upstream.observed.requests.get(), 1, "forwarded once");
@@ -107,37 +137,15 @@ mod composition {
                     let approval = next.run(request).await;
                     (approval.status(), "replaced").into_response()
                 });
-                let sdk = serve(
-                    callback(
-                        &SigningSecret::from_hex(SECRET_HEX),
-                        ServiceBuilder::new().layer(cached),
-                    )
-                    .unwrap(),
-                )
-                .await;
-                let gateway = Setup {
-                    middleware: Some(binding(sdk)),
-                    ..Setup::to(base(&upstream, "http"))
-                }
-                .gateway();
+                let sdk = serve(ServiceBuilder::new().layer(cached)).await;
+                let gateway = guarded(&upstream, sdk).gateway();
                 let reply = send(&gateway, request(&[])).await;
                 assert_eq!(reply.status, StatusCode::OK);
                 assert_eq!(reply.headers["x-cached"], "yes");
                 assert_eq!(reply.body, serde_json::json!({"cached": true}));
 
-                let sdk = serve(
-                    callback(
-                        &SigningSecret::from_hex(SECRET_HEX),
-                        ServiceBuilder::new().layer(replacing),
-                    )
-                    .unwrap(),
-                )
-                .await;
-                let gateway = Setup {
-                    middleware: Some(binding(sdk)),
-                    ..Setup::to(base(&upstream, "http"))
-                }
-                .gateway();
+                let sdk = serve(ServiceBuilder::new().layer(replacing)).await;
+                let gateway = guarded(&upstream, sdk).gateway();
                 let reply = send(&gateway, request(&[])).await;
                 assert_eq!(reply.status, StatusCode::OK);
                 assert_eq!(
@@ -212,13 +220,8 @@ mod auth {
     }
 
     async fn gateway(upstream: &TestUpstream) -> std::rc::Rc<crate::pipeline::RequestPipeline> {
-        let layers = ServiceBuilder::new().layer(middleware::from_fn(authenticate));
-        let sdk = serve(callback(&SigningSecret::from_hex(SECRET_HEX), layers).unwrap()).await;
-        Setup {
-            middleware: Some(binding(sdk)),
-            ..Setup::to(base(upstream, "http"))
-        }
-        .gateway()
+        let sdk = serve(ServiceBuilder::new().layer(middleware::from_fn(authenticate))).await;
+        guarded(upstream, sdk).gateway()
     }
 
     #[tokio::test]
@@ -314,9 +317,8 @@ mod listener {
                         next.run(request).await
                     },
                 ));
-                let sdk =
-                    serve(callback(&SigningSecret::from_hex(SECRET_HEX), layers).unwrap()).await;
-                let snapshot = Snapshot::compile(SnapshotRows {
+                let sdk = serve(layers).await;
+                let mut rows = SnapshotRows {
                     revision: 1,
                     services: vec![crate::fixtures::service()],
                     routes: vec![routes::Model {
@@ -345,10 +347,14 @@ mod listener {
                         replica_id: "replica".into(),
                         replica_group_id: "g".into(),
                     }],
-                    middleware: vec![binding(sdk)],
+                    current_versions: vec![crate::middleware::testing::version(
+                        "service",
+                        serde_json::json!({"middleware": ["auth"]}),
+                    )],
                     ..Default::default()
-                })
-                .unwrap();
+                };
+                provider(sdk).add_to(&mut rows);
+                let snapshot = Snapshot::compile(rows).unwrap();
                 let config = ProxyConfig {
                     proxy_addr: ([127, 0, 0, 1], 0).into(),
                     admin_addr: None,
@@ -373,6 +379,14 @@ mod listener {
                     .unwrap();
                     assert!(rejected.starts_with("HTTP/1.1 401"), "{rejected}");
                     assert!(rejected.ends_with("sign in"), "{rejected}");
+                    // The provider's callback path is never reachable through Vanguard.
+                    let probe = exchange_raw(
+                        proxy,
+                        "POST /_vanguard/middleware/auth HTTP/1.1\r\nHost: orders.example\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    )
+                    .await
+                    .unwrap();
+                    assert!(probe.starts_with("HTTP/1.1 404"), "{probe}");
                     let _ = stop.send(());
                 };
                 let serve = gateway.serve(snapshot, Default::default(), None, async {

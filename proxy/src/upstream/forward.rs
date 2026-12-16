@@ -13,7 +13,7 @@ use super::{
 use crate::{
     body::RequestBody,
     pipeline::exchange::UpstreamRewrite,
-    routing::{Replica, Scheme, SelectedRoute},
+    routing::{Destination, Replica, Scheme, SelectedRoute},
     tunnel::UpstreamUpgrade,
 };
 use hyper::{
@@ -28,6 +28,7 @@ use std::{
     time::{Duration, Instant},
 };
 use tokio::time::timeout;
+use vanguard_postgres::models::services;
 
 /// Why no upstream response head arrived. Each maps to Kong's local response.
 #[derive(Debug)]
@@ -76,21 +77,60 @@ pub struct Connection {
     sender: Sender,
 }
 
-/// Takes a pooled connection to `address` or opens one. Failing here sends no request
-/// bytes, so the caller may try another address.
-pub async fn connect(
+impl Connection {
+    /// How the connection speaks: HTTP/1.1 or HTTP/2.
+    pub fn protocol(&self) -> Protocol {
+        self.origin.protocol
+    }
+
+    /// Sends `request` and hands the connection back to the pool right away; an HTTP/1.1
+    /// connection becomes ready again once the response body ends. The response arrives
+    /// through the returned future.
+    pub fn send(
+        self,
+        pool: &RefCell<Pool>,
+        request: Request<RequestBody>,
+    ) -> impl Future<Output = hyper::Result<Response<hyper::body::Incoming>>> + use<> {
+        let Connection { origin, mut sender } = self;
+        let response = sender.send(request);
+        pool.borrow_mut().checkin(origin, sender, Instant::now());
+        response
+    }
+}
+
+/// The connect and write timeouts a new connection gets. A pooled connection keeps those
+/// of whoever opened it, so every user of an origin passes the same service's limits.
+#[derive(Clone, Copy, Debug)]
+pub struct ConnectLimits {
+    pub connect: Duration,
+    pub write: Duration,
+}
+
+impl ConnectLimits {
+    /// The limits of `service`, which owns the replica being dialed.
+    pub fn of(service: &services::Model) -> Self {
+        Self {
+            connect: millis(service.connect_timeout_ms),
+            write: millis(service.write_timeout_ms),
+        }
+    }
+}
+
+/// Takes a pooled connection to `address` or opens one with `limits`, speaking the
+/// protocol the destination's scheme names. Nothing is sent, so on failure the caller may
+/// try another address.
+pub async fn acquire(
     pool: &RefCell<Pool>,
     upstream_tls: &UpstreamTls,
-    route: &SelectedRoute,
-    replica: &Replica,
+    destination: &Destination,
     address: SocketAddr,
-) -> Result<Connection, ForwardError> {
-    let protocol = match replica.destination.scheme {
+    limits: ConnectLimits,
+) -> io::Result<Connection> {
+    let protocol = match destination.scheme {
         Scheme::Http | Scheme::Https => Protocol::Http1,
         Scheme::Grpc | Scheme::Grpcs => Protocol::H2,
     };
-    let service = route.matched().service;
-    let tls_name = replica.destination.tls_name.as_deref();
+    let tls_name = destination.tls_name.as_deref();
     let (origin, checked_out) = {
         let mut pool = pool.borrow_mut();
         let origin = Origin {
@@ -102,24 +142,37 @@ pub async fn connect(
     };
     let mut sender = match checked_out {
         Some(sender) => sender,
-        None => pool::connect(
-            origin,
-            tls_name.map(|name| (name, upstream_tls)),
-            millis(service.connect_timeout_ms),
-            millis(service.write_timeout_ms),
-        )
+        None => {
+            pool::connect(
+                origin,
+                tls_name.map(|name| (name, upstream_tls)),
+                limits.connect,
+                limits.write,
+            )
+            .await?
+        }
+    };
+    // A pooled connection the upstream closed fails here, still before any bytes.
+    sender.ready().await.map_err(io::Error::other)?;
+    Ok(Connection { origin, sender })
+}
+
+/// Takes a pooled connection to `address` or opens one, with the matched service's limits.
+/// Failing here sends no request bytes, so the caller may try another address.
+pub async fn connect(
+    pool: &RefCell<Pool>,
+    upstream_tls: &UpstreamTls,
+    route: &SelectedRoute,
+    replica: &Replica,
+    address: SocketAddr,
+) -> Result<Connection, ForwardError> {
+    let limits = ConnectLimits::of(route.matched().service);
+    acquire(pool, upstream_tls, &replica.destination, address, limits)
         .await
         .map_err(|error| match error.kind() {
             io::ErrorKind::TimedOut => ForwardError::Timeout,
             _ => ForwardError::Connect(error),
-        })?,
-    };
-    // A pooled connection the upstream closed fails here, still before any bytes.
-    sender
-        .ready()
-        .await
-        .map_err(|error| ForwardError::Connect(io::Error::other(error)))?;
-    Ok(Connection { origin, sender })
+        })
 }
 
 /// Sends the request on `connection` and waits for the response head. Never retried:

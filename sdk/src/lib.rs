@@ -14,8 +14,18 @@
 //! ([`REPLICA_ID_HEADER`]) on every admin request, and removes it from every service with
 //! [`AdminClient::deregister`] during graceful shutdown.
 //!
+//! A service can provide named middleware: it declares each one in its rules
+//! ([`NamedMiddleware`]) and serves the callbacks with [`middleware::callback`], mounted at
+//! the declared path under `/_vanguard/`. Other services list the names they want, in
+//! order, as their middleware chain ([`ServiceRules::middleware`], or a route's own
+//! [`RouteDefinition::middleware`]).
+//!
 //! `HERO.md` in this crate maps every `GatewayService` and `GatewayRoute` field Hero uses
 //! to a Vanguard registration.
+
+// The gateway verifier that gateway-signing adds to `middleware::callback` uses ring's
+// ed25519; the dependency stays linked until then, now that the HMAC check is gone.
+use ring as _;
 
 pub mod admin;
 pub mod directory;
@@ -25,9 +35,9 @@ pub mod grpc;
 pub mod middleware;
 
 pub use admin::{
-    AdminClient, Error, Listener, MiddlewareBinding, MiddlewareDefinition, PluginDefinition,
-    Protocol, REPLICA_ID_HEADER, Registration, ReplicaDefinition, ReplicaDestination,
-    ReplicaGroupDefinition, ReplicaStatus, RouteDefinition, Service, ServiceRules, SigningSecret,
+    AdminClient, Error, Listener, NamedMiddleware, PluginDefinition, Protocol, REPLICA_ID_HEADER,
+    Registration, ReplicaDefinition, ReplicaDestination, ReplicaGroupDefinition, ReplicaStatus,
+    RouteDefinition, Service, ServiceRules,
 };
 pub use directory::{DirectoryOptions, DiscoveryError, ProxyDirectory, ProxyTarget};
 pub use gateway::GatewayHttp;
