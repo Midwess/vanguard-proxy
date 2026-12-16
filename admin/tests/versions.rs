@@ -389,7 +389,7 @@ async fn invalid_registrations_store_nothing() -> TestResult {
             ),
             (
                 json!({"version": "1.0.0", "rules": v1(), "replica": {"detect_ip": false, "url": "http://replica.internal:8080/", "groups": ["undeclared"]}}),
-                Some("replica group undeclared is not declared by any route"),
+                Some("replica group undeclared is not declared by any route or provided middleware"),
             ),
             (
                 json!({"version": "1.0.0", "rules": v1(), "replica": {"detect_ip": true, "groups": []}}),
@@ -892,7 +892,10 @@ async fn migrated_service(name: &str) -> Result<(), sea_orm::DbErr> {
                 priority: 0,
             }],
             plugins: Vec::new(),
+            middleware: None,
         }],
+        middleware: Vec::new(),
+        provided_middleware: Vec::new(),
     };
     rules.normalize();
     let hash = rules.hash();

@@ -13,11 +13,13 @@ use std::{
     fmt,
 };
 
-/// Everything a service declares for one version: its routes (with their replica groups
-/// and route plugins), its service plugins, and its upstream limits.
+/// Everything a service declares for one version: its routes (with their replica groups,
+/// route plugins and middleware chains), its service plugins, its upstream limits, its
+/// middleware chain, and the named middleware it provides.
 ///
-/// A field added later must be an `Option` that stays `None` when unused, so the
-/// canonical form, which leaves `null` members out, keeps the hash of stored documents.
+/// A field added later must be left out of the document when unused (an `Option` that
+/// stays `None`, or a list skipped when empty) and must read back as that value when
+/// missing (`#[serde(default)]`), so stored documents keep their hash and still load.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ServiceRules {
     pub retries: u16,
@@ -26,6 +28,12 @@ pub struct ServiceRules {
     pub read_timeout_ms: u32,
     pub plugins: Vec<PluginRule>,
     pub routes: Vec<RouteRule>,
+    /// The ordered middleware chain of every route that does not list its own.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub middleware: Vec<String>,
+    /// The named middleware this service provides, sorted by name.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub provided_middleware: Vec<NamedMiddlewareRule>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -46,12 +54,31 @@ pub struct RouteRule {
     pub listeners: Vec<String>,
     pub replica_groups: Vec<ReplicaGroupRule>,
     pub plugins: Vec<PluginRule>,
+    /// The route's own middleware chain, in order. `None` inherits the service chain;
+    /// `Some([])` turns middleware off for the route.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub middleware: Option<Vec<String>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReplicaGroupRule {
     pub name: String,
     pub priority: i32,
+}
+
+/// A named middleware a service provides. Its name is global: one service's current
+/// version owns it at a time.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NamedMiddlewareRule {
+    pub name: String,
+    /// The callback path under `/_vanguard/`, appended to each replica's base path.
+    pub path: String,
+    /// The whole budget of one callback, retry included.
+    pub timeout_ms: u32,
+    /// Request headers copied into each callback: lowercase, deduplicated and sorted.
+    pub forward_headers: Vec<String>,
+    /// The replica groups whose current replicas serve the callbacks, by name.
+    pub replica_groups: Vec<ReplicaGroupRule>,
 }
 
 /// A built-in plugin with its normalized configuration.
@@ -64,7 +91,8 @@ pub struct PluginRule {
 
 impl ServiceRules {
     /// Sorts every list by name and lowercases case-insensitive names, so equal rules
-    /// written in another order or case have one form. Callers validate first.
+    /// written in another order or case have one form. Middleware chains keep their
+    /// order, which is the order of the callbacks. Callers validate first.
     ///
     /// Applies no listener default: the backfill relies on `[]` staying `[]`.
     pub fn normalize(&mut self) {
@@ -73,6 +101,14 @@ impl ServiceRules {
             route.normalize();
         }
         sort_by_name(&mut self.routes, |route| &route.name);
+        for provided in &mut self.provided_middleware {
+            for name in &mut provided.forward_headers {
+                name.make_ascii_lowercase();
+            }
+            sort_unique(&mut provided.forward_headers);
+            sort_by_name(&mut provided.replica_groups, |group| &group.name);
+        }
+        sort_by_name(&mut self.provided_middleware, |provided| &provided.name);
     }
 
     /// The document as UTF-8 JSON with object keys sorted by byte order at every level,
@@ -89,11 +125,16 @@ impl ServiceRules {
         RulesHash::of(&self.canonical_json())
     }
 
-    /// Every replica group name the routes declare.
+    /// Every replica group name the routes and the provided middleware declare.
     pub fn group_names(&self) -> BTreeSet<&str> {
-        self.routes
+        let routes = self.routes.iter().flat_map(|route| &route.replica_groups);
+        let middleware = self
+            .provided_middleware
             .iter()
-            .flat_map(|route| route.replica_groups.iter().map(|group| group.name.as_str()))
+            .flat_map(|provided| &provided.replica_groups);
+        routes
+            .chain(middleware)
+            .map(|group| group.name.as_str())
             .collect()
     }
 }
@@ -221,6 +262,7 @@ mod tests {
                 priority: 0,
             }],
             plugins: Vec::new(),
+            middleware: None,
         }
     }
 
@@ -240,6 +282,24 @@ mod tests {
             read_timeout_ms: 60_000,
             plugins: Vec::new(),
             routes,
+            middleware: Vec::new(),
+            provided_middleware: Vec::new(),
+        }
+    }
+
+    fn provided(name: &str, groups: &[(&str, i32)]) -> NamedMiddlewareRule {
+        NamedMiddlewareRule {
+            name: name.into(),
+            path: format!("/_vanguard/middleware/{name}"),
+            timeout_ms: 1_000,
+            forward_headers: vec!["cookie".into(), "authorization".into()],
+            replica_groups: groups
+                .iter()
+                .map(|&(name, priority)| ReplicaGroupRule {
+                    name: name.into(),
+                    priority,
+                })
+                .collect(),
         }
     }
 
@@ -333,6 +393,73 @@ mod tests {
             String::from_utf8(rules.canonical_json())
                 .unwrap()
                 .contains(r#""listeners":[],"#)
+        );
+    }
+
+    #[test]
+    fn provided_middleware_is_sorted_but_chains_keep_their_order() {
+        let mut first = rules(vec![route("checkout")]);
+        first.provided_middleware = vec![
+            provided("auth", &[("b", 0), ("a", 1)]),
+            provided("audit", &[("a", 0)]),
+        ];
+        first.middleware = vec!["auth".into(), "audit".into()];
+        let mut second = first.clone();
+        second.provided_middleware.reverse();
+        second.provided_middleware[1].replica_groups.reverse();
+        second.provided_middleware[1].forward_headers =
+            vec!["Authorization".into(), "cookie".into(), "cookie".into()];
+        let (first, second) = (normalized(first), normalized(second));
+        assert_eq!(first, second);
+        assert_eq!(first.hash(), second.hash());
+        assert_eq!(first.provided_middleware[0].name, "audit");
+        assert_eq!(
+            first.provided_middleware[1].forward_headers,
+            ["authorization", "cookie"]
+        );
+
+        let mut reordered = first.clone();
+        reordered.middleware.reverse();
+        assert_ne!(normalized(reordered).hash(), first.hash());
+    }
+
+    #[test]
+    fn an_absent_route_chain_differs_from_an_empty_one() {
+        let inherit = normalized(rules(vec![route("checkout")]));
+        let mut off = inherit.clone();
+        off.routes[0].middleware = Some(Vec::new());
+        let mut own = inherit.clone();
+        own.routes[0].middleware = Some(vec!["auth".into()]);
+        let hashes: BTreeSet<_> = [&inherit, &off, &own]
+            .into_iter()
+            .map(|rules| rules.hash().as_str().to_owned())
+            .collect();
+        assert_eq!(hashes.len(), 3);
+        assert!(
+            String::from_utf8(off.canonical_json())
+                .unwrap()
+                .contains(r#""middleware":[]"#)
+        );
+    }
+
+    #[test]
+    fn documents_stored_before_middleware_still_load() {
+        let rules = normalized(rules(vec![route("checkout")]));
+        let stored = serde_json::to_value(&rules).unwrap();
+        assert!(stored.get("middleware").is_none(), "{stored}");
+        assert!(stored.get("provided_middleware").is_none(), "{stored}");
+        assert!(stored["routes"][0].get("middleware").is_none(), "{stored}");
+        let loaded: ServiceRules = serde_json::from_value(stored).unwrap();
+        assert_eq!(loaded, rules);
+    }
+
+    #[test]
+    fn group_names_include_provided_middleware() {
+        let mut rules = rules(vec![route("checkout")]);
+        rules.provided_middleware = vec![provided("auth", &[("auth-replicas", 0)])];
+        assert_eq!(
+            rules.group_names(),
+            BTreeSet::from(["auth-replicas", "default"])
         );
     }
 

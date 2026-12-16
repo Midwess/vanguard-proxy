@@ -353,7 +353,7 @@ pub(super) async fn register(
         // Only a version that can become current is checked against global state; a lower
         // one cannot become current on its own.
         let check = if current.as_ref().is_none_or(|current| &version > current) {
-            rules::check_global_state(tx, rules).await?
+            rules::check_global_state(tx, &service.id, rules).await?
         } else {
             Ok(())
         };
@@ -435,7 +435,7 @@ async fn move_current(
         .await?
         .ok_or(Error::NotFound("service version"))?;
     let rules = stored_rules(&row)?;
-    if let Err(reason) = rules::check_global_state(&tx, &rules).await? {
+    if let Err(reason) = rules::check_global_state(&tx, &service.id, &rules).await? {
         return Err(Error::Rejected(format!(
             "version {target} was rejected: {reason}"
         )));

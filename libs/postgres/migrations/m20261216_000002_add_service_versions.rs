@@ -339,6 +339,7 @@ async fn legacy_rules(
             listeners: row.try_get("", "listeners")?,
             replica_groups: groups.remove(&id).unwrap_or_default(),
             plugins: route_plugins.remove(&id).unwrap_or_default(),
+            middleware: None,
         });
     }
 
@@ -349,6 +350,8 @@ async fn legacy_rules(
         read_timeout_ms: limit("read_timeout_ms")?,
         plugins: service_plugins,
         routes,
+        middleware: Vec::new(),
+        provided_middleware: Vec::new(),
     };
     rules.normalize();
     Ok(rules)

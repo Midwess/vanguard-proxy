@@ -207,6 +207,7 @@ async fn backfill_stores_legacy_rows_as_version_0_0_0() -> TestResult {
         listeners,
         replica_groups: groups,
         plugins,
+        middleware: None,
     };
     let correlation = |enabled| PluginRule {
         name: "correlation-id".into(),
@@ -238,6 +239,8 @@ async fn backfill_stores_legacy_rows_as_version_0_0_0() -> TestResult {
                 vec![correlation(true)],
             ),
         ],
+        middleware: Vec::new(),
+        provided_middleware: Vec::new(),
     };
     assert_eq!(rules, expected);
     assert_eq!(stored.rules_hash, expected.hash().as_str());

@@ -1,5 +1,5 @@
 use super::{
-    AdminState, Error, Page, Result, id, name, plugins, replica_groups, select_name_or_id,
+    AdminState, Error, Page, Result, id, name, plugins, replica_groups, rules, select_name_or_id,
     services, unique,
 };
 use actix_web::{
@@ -62,6 +62,10 @@ pub(super) struct RouteInput {
     /// A leading part of `path_prefix` to remove instead of all of it (Kong strips the part
     /// of a regex path before its capture group).
     strip_prefix: Option<String>,
+    /// The route's own middleware chain. Absent or `null` inherits the service chain; `[]`
+    /// turns middleware off; a list replaces the service chain.
+    #[serde(default)]
+    middleware: Option<Vec<String>>,
 }
 
 /// Listener names a route can be restricted to.
@@ -147,6 +151,9 @@ impl RouteInput {
                 ));
             }
         }
+        if let Some(chain) = &self.middleware {
+            rules::middleware_chain(chain)?;
+        }
         replica_groups::validate_list(&self.replica_groups)
     }
 
@@ -174,6 +181,7 @@ impl RouteInput {
                 .map(replica_groups::NamedGroup::into_rule)
                 .collect(),
             plugins: plugins::rules(self.plugins)?,
+            middleware: self.middleware,
         })
     }
 }

@@ -21,6 +21,21 @@ pub async fn current(db: &impl ConnectionTrait) -> Result<i64, DbErr> {
         .ok_or_else(|| DbErr::RecordNotFound("gateway revision".into()))
 }
 
+/// Locks the revision row until the transaction ends (`SELECT ... FOR UPDATE`), so writes
+/// that check global state, such as middleware name claims, run one at a time. Take it
+/// after any service row lock: [`advance`] updates the same row at commit, so the lock
+/// order stays service, then revision.
+pub async fn lock(tx: &DatabaseTransaction) -> Result<i64, DbErr> {
+    Entity::find_by_id(true)
+        .select_only()
+        .column(Column::Revision)
+        .lock_exclusive()
+        .into_tuple()
+        .one(tx)
+        .await?
+        .ok_or_else(|| DbErr::RecordNotFound("gateway revision".into()))
+}
+
 /// Advances the revision and schedules a notification that PostgreSQL emits only on commit.
 pub async fn advance(tx: &DatabaseTransaction) -> Result<i64, DbErr> {
     let revision = Entity::update_many()

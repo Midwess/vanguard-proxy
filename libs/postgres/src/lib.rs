@@ -11,6 +11,7 @@ pub mod managed_tls;
 pub mod migrations;
 #[path = "../models/mod.rs"]
 pub mod models;
+pub mod named_middleware;
 pub mod replicas;
 pub mod revision;
 pub mod routing;

@@ -146,7 +146,7 @@ async fn register(
         .find(|group| !declared.contains(group.as_str()))
     {
         return Err(Error::InvalidInput(format!(
-            "replica group {group} is not declared by any route"
+            "replica group {group} is not declared by any route or provided middleware"
         )));
     }
     let address = address(&request, &input)?;
