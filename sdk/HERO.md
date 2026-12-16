@@ -84,7 +84,7 @@ The gateway and `vanguard-sdk` 0.2 are released together; SDK 0.1 clients are no
 | Hero field | Vanguard |
 |---|---|
 | `name` | The service name passed to `register` and every other call. |
-| `url` | The replica: `ReplicaDefinition { destination: ReplicaDestination::url(url), weight, groups }` in `register`, registered under the client's replica ID. `groups` names the replica groups the replica serves; each must be declared by a route. `http`, `https`, `grpc`, and `grpcs` URLs are supported. To dial the registering host's own address instead, use `ReplicaDestination::DetectIp { port, protocol }`. |
+| `url` | The replica: `ReplicaDefinition { destination: ReplicaDestination::url(url), weight, groups }` in `register`, registered under the client's replica ID. `groups` names the replica groups the replica serves; each must be declared by a route or a provided middleware. `http`, `https`, `grpc`, and `grpcs` URLs are supported. To dial the registering host's own address instead, use `ReplicaDestination::DetectIp { port, protocol }`. |
 | `routes` | `ServiceRules::routes`, the complete list (see below). |
 | `retries` | `ServiceRules::retries` (Kong's default, 5, when `None`). Vanguard retries connection attempts only, never a request that was sent. |
 | `connect_timeout`, `write_timeout`, `read_timeout` | `connect_timeout_ms`, `write_timeout_ms`, `read_timeout_ms` (default 60000). |
@@ -128,7 +128,34 @@ An instance that crashes keeps its registrations. An operator lists them with `G
 
 ## Middleware
 
-Hero has no counterpart for Vanguard's service middleware. To protect a service with Axum middleware, register a binding with `AdminClient::put_middleware` and serve `vanguard_sdk::middleware::callback` at its `callback_url` on a private listener (see the `middleware` module documentation). Supply `signing_secret` when several instances of the middleware service share the callback URL. Otherwise keep the secret from the response that created the binding.
+Hero has no counterpart for Vanguard's named middleware. A service that protects others with Axum middleware, such as authentication, becomes a middleware provider: it declares the middleware in its own rules and serves its callbacks. Services that want it list its name.
+
+A provider declares each named middleware in `ServiceRules::provided_middleware` and mounts `vanguard_sdk::middleware::callback` at the declared path on its normal private listener:
+
+```rust
+use axum::{Router, middleware::from_fn_with_state};
+use tower::ServiceBuilder;
+use vanguard_sdk::{NamedMiddleware, ReplicaGroupDefinition, ServiceRules, middleware::callback};
+
+let auth = NamedMiddleware {
+    // Request headers Vanguard copies into each callback.
+    forward_headers: vec!["authorization".into(), "cookie".into()],
+    // Served at `/_vanguard/middleware/auth` by the replicas in group `default`.
+    ..NamedMiddleware::new("auth", vec![ReplicaGroupDefinition { name: "default".into(), priority: 0 }])
+};
+let app = Router::new()
+    .merge(api)
+    .nest(&auth.path, callback(ServiceBuilder::new().layer(from_fn_with_state(state, authenticate))));
+let rules = ServiceRules { provided_middleware: vec![auth], ..rules };
+```
+
+- **Names are global.** A name belongs to the service whose current version provides it. A version of another service that provides the same name is rejected as a whole: its replicas are `conflict` (the reason names the owner) and its current version keeps serving. To move a name, the owner publishes a version without it, then an instance of the new owner's version restarts.
+- **The declaration is part of the rules.** Changing a middleware's path, timeout (`timeout_ms`, 1000 by default, at most 600000), forwarded headers (at most 32) or replica groups means raising the provider's version.
+- **Callbacks go to the provider's current replicas** in the declared groups, balanced by weight with failover like any upstream request. A connection that fails before anything is sent is retried once on another replica.
+
+A consumer lists the names it wants, in order, in `ServiceRules::middleware` (at most 8). A route inherits that chain unless `RouteDefinition::middleware` replaces it; `Some(vec![])` turns middleware off for the route, for example on a health check. Each middleware runs after the previous one approved, and sees the request headers earlier middleware set. A name no current version provides answers `503`; a failed callback answers `502`, and one that times out `504`. The request is never forwarded then.
+
+**Deployment rule.** Admin and every service behind Vanguard, providers included, must have no public domain and no public port: they are reachable only on the private network or through Vanguard. Vanguard never forwards a client request to a path under `/_vanguard/`, where callbacks are served, but the network still protects the traffic itself, which is plaintext behind Vanguard.
 
 ## Reaching the Gateway
 
