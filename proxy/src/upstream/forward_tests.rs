@@ -80,6 +80,7 @@ impl Setup {
                 ip: self.ip,
                 url: self.url,
                 weight: 1,
+                ..crate::fixtures::replica()
             });
             rows.memberships.push(replica_group_memberships::Model {
                 service_id: "service".into(),
@@ -466,6 +467,7 @@ mod retries {
                 ip: None,
                 url: url.clone(),
                 weight: 1,
+                ..crate::fixtures::replica()
             });
             rows.memberships.push(replica_group_memberships::Model {
                 service_id: "service".into(),
@@ -650,6 +652,7 @@ mod verification {
                 ip: None,
                 url: format!("http://{address}/"),
                 weight,
+                ..crate::fixtures::replica()
             });
             self.rows
                 .memberships
@@ -843,6 +846,7 @@ mod hero_shapes {
                 ip: None,
                 url: format!("{scheme}://{}/", upstream.addr),
                 weight: 1,
+                ..crate::fixtures::replica()
             }],
             memberships: vec![replica_group_memberships::Model {
                 service_id: "service".into(),

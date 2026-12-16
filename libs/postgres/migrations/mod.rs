@@ -10,6 +10,9 @@ mod m20261215_000006_add_middleware_settings;
 mod m20261215_000007_create_proxy_instances;
 mod m20261215_000008_create_managed_tls;
 mod m20261216_000001_widen_replica_ids;
+mod m20261216_000002_add_service_versions;
+
+pub use m20261216_000002_add_service_versions::backfill_legacy_versions;
 
 /// The ordered Vanguard PostgreSQL migrations.
 pub struct Migrator;
@@ -27,6 +30,7 @@ impl MigratorTrait for Migrator {
             Box::new(m20261215_000007_create_proxy_instances::Migration),
             Box::new(m20261215_000008_create_managed_tls::Migration),
             Box::new(m20261216_000001_widen_replica_ids::Migration),
+            Box::new(m20261216_000002_add_service_versions::Migration),
         ]
     }
 }

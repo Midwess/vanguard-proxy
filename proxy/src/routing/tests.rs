@@ -297,14 +297,15 @@ mod tiers {
             ip: ip.map(|ip| ip.parse().unwrap()),
             url: url.into(),
             weight,
+            ..crate::fixtures::replica()
         }
     }
 
     fn member(replica: &str, group: &str) -> replica_group_memberships::Model {
         replica_group_memberships::Model {
-            service_id: "service".into(),
             replica_id: replica.into(),
             replica_group_id: group.into(),
+            ..crate::fixtures::membership()
         }
     }
 
@@ -419,6 +420,87 @@ mod tiers {
             r3.destination.dial,
             Dial::Address("10.0.0.3:50051".parse().unwrap())
         );
+    }
+
+    fn with_status(mut replica: replicas::Model, status: &str) -> replicas::Model {
+        replica.status = status.into();
+        replica
+    }
+
+    /// Each route's tiers as `(priority, replica IDs)`.
+    fn tier_ids(route: &crate::routing::SelectedRoute) -> Vec<(i32, Vec<String>)> {
+        route
+            .tiers()
+            .iter()
+            .map(|tier| {
+                let ids = tier
+                    .replicas()
+                    .iter()
+                    .map(|&index| route.replica(index).id.to_string())
+                    .collect();
+                (tier.priority(), ids)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn only_current_replicas_receive_new_requests() {
+        let mut replicas = standard_replicas();
+        replicas[1] = with_status(replicas[1].clone(), "outdated");
+        replicas[2] = with_status(replicas[2].clone(), "conflict");
+        // Their memberships stay in the rows and do not make the snapshot invalid.
+        let snapshot = Arc::new(Snapshot::compile(rows(replicas)).unwrap());
+        let route = select(&snapshot, "/checkout");
+        assert_eq!(tier_ids(&route), [(10, vec!["r1".to_owned()])]);
+        let members: Vec<_> = snapshot.tier_members().collect();
+        assert_eq!(members, [("checkout", 10, "r1")]);
+        assert_eq!(snapshot.replicas().len(), 1);
+        // r2 is the only replica dialed by name.
+        assert_eq!(snapshot.dial_names().count(), 0);
+        let all = Arc::new(Snapshot::compile(rows(standard_replicas())).unwrap());
+        assert_eq!(all.dial_names().collect::<Vec<_>>(), ["replica.internal"]);
+    }
+
+    #[test]
+    fn excluded_replicas_are_never_parsed() {
+        let mut replicas = standard_replicas();
+        replicas[0] = with_status(replica("r1", None, "not a url", 0), "outdated");
+        let snapshot = Arc::new(Snapshot::compile(rows(replicas)).unwrap());
+        assert_eq!(
+            tier_ids(&select(&snapshot, "/checkout")),
+            [(10, vec!["r2".to_owned()]), (0, vec!["r3".to_owned()])]
+        );
+        // An unknown status is not `current` either.
+        let mut replicas = standard_replicas();
+        replicas[0] = with_status(replicas[0].clone(), "draining");
+        let snapshot = Arc::new(Snapshot::compile(rows(replicas)).unwrap());
+        assert_eq!(snapshot.replicas().len(), 2);
+    }
+
+    #[test]
+    fn a_membership_of_an_unknown_replica_still_rejects_the_snapshot() {
+        let mut rows = rows(standard_replicas());
+        rows.memberships.push(member("r9", "backup"));
+        assert!(Snapshot::compile(rows).is_err());
+    }
+
+    #[test]
+    fn a_selected_route_keeps_its_replicas_across_a_reload() {
+        let before = Arc::new(Snapshot::compile(rows(standard_replicas())).unwrap());
+        let in_flight = select(&before, "/checkout");
+        let mut replicas = standard_replicas();
+        replicas[0] = with_status(replicas[0].clone(), "outdated");
+        let after = Arc::new(Snapshot::compile(rows(replicas)).unwrap());
+        drop(before);
+
+        let ids = |route: &crate::routing::SelectedRoute| -> Vec<String> {
+            tier_ids(route)
+                .into_iter()
+                .flat_map(|(_, ids)| ids)
+                .collect()
+        };
+        assert_eq!(ids(&in_flight), ["r1", "r2", "r3"]);
+        assert_eq!(ids(&select(&after, "/checkout")), ["r2", "r3"]);
     }
 
     #[test]

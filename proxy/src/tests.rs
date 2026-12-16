@@ -214,6 +214,7 @@ async fn serve_admin_and_proxy() -> Result<(), Box<dyn Error>> {
             ip: None,
             url: format!("http://{}/", upstream.addr),
             weight: 1,
+            ..crate::fixtures::replica()
         });
         rows.memberships.push(replica_group_memberships::Model {
             service_id: service.clone(),

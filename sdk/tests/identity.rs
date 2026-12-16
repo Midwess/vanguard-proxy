@@ -1,5 +1,6 @@
-//! The admin client's replica identity against a fake admin API: local validation,
-//! the `Vanguard-Replica-Id` header on every request, and `deregister`.
+//! The admin client against a fake admin API: local validation of the replica ID and the
+//! service version, the `Vanguard-Replica-Id` header on every request, registration
+//! statuses, and `deregister`.
 
 use axum::{
     Router,
@@ -8,11 +9,17 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use serde_json::{Value, json};
-use std::sync::{Arc, Mutex};
+use std::{
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::Duration,
+};
 use tokio::net::TcpListener;
 use vanguard_sdk::{
-    AdminClient, Error, PluginDefinition, REPLICA_ID_HEADER, ReplicaDefinition, ReplicaDestination,
-    ServiceDefinition,
+    AdminClient, Error, REPLICA_ID_HEADER, ReplicaDefinition, ReplicaDestination, ReplicaStatus,
+    ServiceRules,
 };
 
 /// One request as the fake admin saw it: method, path, and the replica header.
@@ -23,6 +30,8 @@ struct Recorded {
     requests: Mutex<Vec<Seen>>,
     /// Statuses `DELETE /replicas/{id}` answers, in order.
     deregister: Mutex<Vec<StatusCode>>,
+    /// The body a startup registration answers.
+    registration: Mutex<Value>,
 }
 
 struct FakeAdmin {
@@ -34,6 +43,9 @@ impl FakeAdmin {
     async fn start(deregister: Vec<StatusCode>) -> Self {
         let recorded = Arc::new(Recorded {
             deregister: Mutex::new(deregister),
+            registration: Mutex::new(
+                json!({"status": "current", "version": "1.0.0", "current_version": "1.0.0"}),
+            ),
             ..Recorded::default()
         });
         let app = Router::new()
@@ -74,8 +86,11 @@ async fn answer(
             .remove(0)
             .into_response(),
         (Method::DELETE, _) => StatusCode::NO_CONTENT.into_response(),
-        (Method::GET, _) | (Method::PUT, "/services/orders") => json_response(service),
-        _ => json_response(json!({"id": "created"})),
+        (Method::GET, _) => json_response(service),
+        (Method::PUT, path) if path.starts_with("/services/orders/replicas/") => {
+            json_response(recorded.registration.lock().unwrap().clone())
+        }
+        _ => StatusCode::NOT_FOUND.into_response(),
     }
 }
 
@@ -139,29 +154,11 @@ async fn every_request_names_the_client_replica() {
     let client = AdminClient::new(&admin.url, id).unwrap();
 
     assert!(client.get_service("orders").await.unwrap().is_some());
-    client
-        .put_service("orders", &ServiceDefinition::default())
+    let registration = client
+        .register("orders", "1.0.0", &ServiceRules::default(), &replica())
         .await
         .unwrap();
-    client
-        .add_plugin(
-            "orders",
-            None,
-            &PluginDefinition::new("correlation-id", json!(null)),
-        )
-        .await
-        .unwrap();
-    client
-        .put_replica(
-            "orders",
-            &ReplicaDefinition {
-                destination: ReplicaDestination::url("http://orders.internal:8080/"),
-                weight: 1,
-                group_ids: Vec::new(),
-            },
-        )
-        .await
-        .unwrap();
+    assert_eq!(registration.status, ReplicaStatus::Current);
     client.delete_replica("orders").await.unwrap();
     client.delete_service("orders").await.unwrap();
 
@@ -170,12 +167,6 @@ async fn every_request_names_the_client_replica() {
         admin.requests(),
         vec![
             (Method::GET, "/services/orders".into(), header.clone()),
-            (Method::PUT, "/services/orders".into(), header.clone()),
-            (
-                Method::POST,
-                "/services/orders/plugins".into(),
-                header.clone()
-            ),
             (
                 Method::PUT,
                 format!("/services/orders/replicas/{id}"),
@@ -216,4 +207,75 @@ async fn deregister_removes_the_instance_and_reports_whether_it_was_registered()
         Some(id.to_owned()),
     );
     assert_eq!(admin.requests(), vec![expected; 3]);
+}
+
+fn replica() -> ReplicaDefinition {
+    ReplicaDefinition {
+        destination: ReplicaDestination::url("http://orders.internal:8080/"),
+        weight: 1,
+        groups: Vec::new(),
+    }
+}
+
+/// An admin URL whose listener only counts the connections it accepts.
+async fn counting_listener() -> (String, Arc<AtomicUsize>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let accepted = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&accepted);
+    tokio::spawn(async move {
+        while listener.accept().await.is_ok() {
+            counter.fetch_add(1, Ordering::SeqCst);
+        }
+    });
+    (url, accepted)
+}
+
+#[tokio::test]
+async fn an_invalid_version_fails_before_any_request() {
+    let (url, accepted) = counting_listener().await;
+    let client = AdminClient::new(&url, "web-7f9c4:0").unwrap();
+    let oversized = format!("1.0.0-{}", "a".repeat(123));
+    for version in ["latest", "1.4", "v1.4.0", "", oversized.as_str()] {
+        match client
+            .register("orders", version, &ServiceRules::default(), &replica())
+            .await
+        {
+            Err(Error::InvalidVersion(value)) => assert_eq!(value, version),
+            other => panic!("{version:?}: unexpected result {other:?}"),
+        }
+    }
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(accepted.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn registrations_report_every_status() {
+    let admin = FakeAdmin::start(Vec::new()).await;
+    let client = AdminClient::new(&admin.url, "web-7f9c4:0").unwrap();
+    let (rules, replica) = (ServiceRules::default(), replica());
+    let register = || client.register("orders", "1.4.0+build.7", &rules, &replica);
+    for (body, status) in [
+        (
+            json!({"status": "outdated", "version": "1.4.0", "current_version": "1.5.0",
+                "reason": "version 1.5.0 is current; this replica receives no new requests"}),
+            ReplicaStatus::Outdated,
+        ),
+        (
+            json!({"status": "conflict", "version": "1.4.0", "current_version": "1.4.0",
+                "reason": "the rules differ"}),
+            ReplicaStatus::Conflict,
+        ),
+    ] {
+        *admin.recorded.registration.lock().unwrap() = body.clone();
+        let registration = register().await.unwrap();
+        assert_eq!(registration.status, status);
+        assert_eq!(registration.version, "1.4.0");
+        assert_eq!(registration.reason.as_deref(), body["reason"].as_str());
+    }
+
+    // A status this SDK does not know is an unexpected response, not a guess.
+    *admin.recorded.registration.lock().unwrap() =
+        json!({"status": "draining", "version": "1.4.0", "current_version": "1.4.0"});
+    assert!(matches!(register().await, Err(Error::Response(_))));
 }

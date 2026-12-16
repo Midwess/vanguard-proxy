@@ -338,6 +338,7 @@ mod listener {
                         ip: None,
                         url: format!("http://{}/", upstream.addr),
                         weight: 1,
+                        ..crate::fixtures::replica()
                     }],
                     memberships: vec![replica_group_memberships::Model {
                         service_id: "service".into(),

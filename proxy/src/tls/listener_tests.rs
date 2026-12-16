@@ -339,6 +339,7 @@ async fn grpc_status_trailers_cross_the_tls_listener_unchanged() -> TestResult {
                     ip: None,
                     url: format!("grpc://{}/", upstream.addr),
                     weight: 1,
+                    ..crate::fixtures::replica()
                 }],
                 memberships: vec![replica_group_memberships::Model {
                     service_id: "service".into(),

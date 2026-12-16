@@ -117,6 +117,7 @@ async fn gateway(
             ip: None,
             url: format!("{scheme}://{upstream}/"),
             weight: 1,
+            ..crate::fixtures::replica()
         }],
         memberships: vec![replica_group_memberships::Model {
             service_id: "service".into(),

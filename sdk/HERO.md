@@ -1,70 +1,101 @@
 # Registering Hero Services with Vanguard
 
-This guide maps each `GatewayService` and `GatewayRoute` field that Hero's Kong client uses (`midwess/hero` at `1eef470`, `src/api_gateway`) to a Vanguard registration through `vanguard_sdk::AdminClient`. Vanguard has no expression router, regex routes, or gRPC-Web plugin. The table says what to do for each field Vanguard does not support.
+This guide maps each `GatewayService` and `GatewayRoute` field that Hero's Kong client uses (`midwess/hero` at `1eef470`, `src/api_gateway`) to a Vanguard startup registration through `vanguard_sdk::AdminClient::register`. Vanguard has no expression router, regex routes, or gRPC-Web plugin. The table says what to do for each field Vanguard does not support.
 
 ## Model
 
-Kong attaches the upstream URL to the service. Vanguard keeps the service and its routes in one definition (`put_service`), and registers replicas separately (`put_replica`). Each route forwards to the replicas in its replica groups, so give every route a group, then register the replica in the groups of the routes it serves.
+Kong attaches the upstream URL to the service, and Hero reconciles the service, its plugins, and its routes on every start, so the last instance to start wins. Vanguard versions the rules instead. Each instance makes one startup registration per service with `AdminClient::register`: the service version, the version's complete rules (`ServiceRules`: routes with their replica groups and route plugins, service plugins, and upstream limits), and the instance's replica (destination, weight, and replica groups by name). Vanguard stores the rules of a version the first time it sees them and never changes them. It serves the rules of the current version, the newest version that has a replica with matching rules, and sends new requests only to that version's replicas.
+
+Each route forwards to the replicas in its replica groups, so give every route a group, then list the group names the replica serves in `ReplicaDefinition::groups`. A replica joins the group of that name on every route that declares it.
 
 Each app instance builds one `AdminClient` with its replica ID: 1 to 128 characters of `[A-Za-z0-9._:-]`, other than `.` and `..`. On Railway, use `RAILWAY_REPLICA_ID`; elsewhere a pod name or a ULID generated at startup works. The client registers the instance under that ID in every service, so one instance has one ID everywhere, and it sends the ID as `Vanguard-Replica-Id` on every admin request:
 
 ```rust
+use serde_json::json;
 use vanguard_sdk::{
-    AdminClient, ReplicaDefinition, ReplicaDestination, ReplicaGroupDefinition, RouteDefinition,
-    ServiceDefinition,
+    AdminClient, Listener, PluginDefinition, ReplicaDefinition, ReplicaDestination,
+    ReplicaGroupDefinition, ReplicaStatus, RouteDefinition, ServiceRules,
 };
 
 let replica_id = std::env::var("RAILWAY_REPLICA_ID")?;
 // Fails with `Error::InvalidReplicaId` before sending anything if the ID is not usable.
 let admin = AdminClient::new("http://vanguard-admin:8001", &replica_id)?;
-let service = admin
-    .put_service(
+let rules = ServiceRules {
+    routes: vec![RouteDefinition {
+        name: "orders-grpc".into(),
+        path_prefix: Some("/orders.v1.Orders/".into()),
+        // Hero's default, `is_public = true`. Without listeners a route is internal only.
+        listeners: vec![Listener::Proxy, Listener::ProxyTls],
+        replica_groups: vec![ReplicaGroupDefinition { name: "default".into(), priority: 0 }],
+        ..RouteDefinition::default()
+    }],
+    // Hero's `enable_cors`.
+    plugins: vec![PluginDefinition::new("cors", json!({"origins": ["https://app.example"]}))],
+    retries: Some(5),
+    ..ServiceRules::default()
+};
+// At every start, once per service: `PUT /services/orders/replicas/{replica_id}`.
+let registration = admin
+    .register(
         "orders",
-        &ServiceDefinition {
-            routes: vec![RouteDefinition {
-                name: "orders-grpc".into(),
-                path_prefix: Some("/orders.v1.Orders/".into()),
-                replica_groups: Some(vec![ReplicaGroupDefinition { name: "default".into(), priority: 0 }]),
-                ..RouteDefinition::default()
-            }],
-            retries: Some(5),
-            ..ServiceDefinition::default()
-        },
-    )
-    .await?;
-let group = service.group_id("orders-grpc", "default").expect("registered").to_owned();
-// Registered as `PUT /services/orders/replicas/{replica_id}`.
-admin
-    .put_replica(
-        "orders",
+        // Written in the app's binary crate, so it is the app's version.
+        env!("CARGO_PKG_VERSION"),
+        &rules,
         &ReplicaDefinition {
             destination: ReplicaDestination::url("grpc://orders:50051/"),
             weight: 1,
-            group_ids: vec![group],
+            groups: vec!["default".into()],
         },
     )
     .await?;
+if registration.status != ReplicaStatus::Current {
+    // Registered, but this replica receives no new requests; `register` logged why.
+}
 ```
 
-`put_service` is idempotent. Repeating it with the same names keeps route and group IDs and replica memberships. It also replaces the complete route list, as Hero's reconciliation does.
+`examples/register.rs` in this crate is a runnable version.
+
+## Service Versions
+
+- **Pass the version on every registration.** Use `env!("CARGO_PKG_VERSION")` written in the app's binary crate, or any SemVer 2.0.0 version. Build metadata (`+…`) is ignored. A version that is not SemVer fails with `Error::InvalidVersion` before anything is sent. One process that registers two services can version them independently.
+- **Raise the version whenever the rules change.** The rules of a version are fixed when it is first registered. A build whose rules differ from the rules stored for its version is registered as `conflict` and receives no requests; when a rollout replaces every replica that way, the service answers `503`. Raising the version for code-only changes is optional, and stops new requests going to the old build.
+- **Statuses.** `register` returns a `Registration` for every status and never fails because of one:
+
+  | Status | Meaning | Logged |
+  |---|---|---|
+  | `Current` | Runs the current version with its stored rules. Receives new requests. | `info` |
+  | `Outdated` | Runs a lower version than the current one, for example an old instance restarting during a rollout. Receives no new requests; its version's rules are not served. | `warn`, naming the current version |
+  | `Conflict` | Its rules differ from the rules stored for its version, or its version was rejected or withdrawn. Receives no requests. | `error`, with the reason and "Raise the service version whenever the rules change" |
+
+  Logs go through the `log` facade; a `tracing` subscriber receives them through `tracing-log`. An app can also act on `Registration::status`, for example by failing its readiness probe on `Conflict`.
+- **The current version only moves forward on its own.** An old instance that restarts never brings its rules back. To undo a bad release, an operator calls `PUT /services/{service}/current-version` with `{"version": "…"}` on the admin API; every stored version above it is withdrawn, and the next higher version registered later advances again. `GET /services/{service}/versions` and `GET /services/{service}/versions/{version}` show the stored versions and rules.
+- **Rejected versions.** A route whose `caller_group_id` names a caller group that does not exist rejects the whole version: its replicas are `conflict` and the current version keeps serving. Create the caller group, then restart an instance of that version.
+
+## Rollout From SDK 0.1
+
+The gateway and `vanguard-sdk` 0.2 are released together; SDK 0.1 clients are not supported by the new admin API.
+
+1. Back up the database, then deploy the gateway. Its migration stores each existing service's routes, replica groups, plugins, and limits as version `0.0.0`, makes it current, and keeps routing unchanged, including routes that accept every listener.
+2. Deploy each app with SDK 0.2. Its first registration of a version above `0.0.0` becomes current and replaces the migrated rules, and instances still on `0.0.0` become `outdated`.
+3. Before that deploy, map `is_public` as below: every public route must list `Listener::ProxyTls`, because a route registered without listeners is internal only.
 
 ## `GatewayService`
 
 | Hero field | Vanguard |
 |---|---|
-| `name` | The service name passed to `put_service` and every other call. |
-| `url` | A replica: `ReplicaDestination::url(url)` in `put_replica`, registered under the client's replica ID with the IDs of the groups that serve the routes. `http`, `https`, `grpc`, and `grpcs` URLs are supported. To dial the registering host's own address instead, use `ReplicaDestination::DetectIp { port, protocol }`. |
-| `routes` | `ServiceDefinition::routes`, the complete list (see below). |
-| `retries` | `ServiceDefinition::retries` (Kong's default, 5, when `None`). Vanguard retries connection attempts only, never a request that was sent. |
+| `name` | The service name passed to `register` and every other call. |
+| `url` | The replica: `ReplicaDefinition { destination: ReplicaDestination::url(url), weight, groups }` in `register`, registered under the client's replica ID. `groups` names the replica groups the replica serves; each must be declared by a route. `http`, `https`, `grpc`, and `grpcs` URLs are supported. To dial the registering host's own address instead, use `ReplicaDestination::DetectIp { port, protocol }`. |
+| `routes` | `ServiceRules::routes`, the complete list (see below). |
+| `retries` | `ServiceRules::retries` (Kong's default, 5, when `None`). Vanguard retries connection attempts only, never a request that was sent. |
 | `connect_timeout`, `write_timeout`, `read_timeout` | `connect_timeout_ms`, `write_timeout_ms`, `read_timeout_ms` (default 60000). |
-| `enable_cors` | `add_plugin(service, None, &PluginDefinition::new("cors", config))` with the same configuration Hero sends to Kong (`origins`, `methods`, `headers`, `credentials`, …). Vanguard's `cors` plugin follows Kong 3.9.5. |
-| `request_headers` | `add_plugin(service, None, &PluginDefinition::new("request-transformer", json!({"add": {"headers": ["name:value", …]}})))`, the same configuration Hero sends to Kong. |
+| `enable_cors` | A `cors` plugin in `ServiceRules::plugins`: `PluginDefinition::new("cors", config)` with the same configuration Hero sends to Kong (`origins`, `methods`, `headers`, `credentials`, …). Vanguard's `cors` plugin follows Kong 3.9.5. Leaving it out of a version's rules removes it. |
+| `request_headers` | A `request-transformer` plugin in `ServiceRules::plugins`: `PluginDefinition::new("request-transformer", json!({"add": {"headers": ["name:value", …]}}))`, the same configuration Hero sends to Kong. |
 
 ## `GatewayRoute`
 
 | Hero field | Vanguard |
 |---|---|
-| `name` | `RouteDefinition::name`. |
+| `name` | `RouteDefinition::name`. Give each route `replica_groups`, and route-only plugins in `plugins`. |
 | `paths` built with `GatewayRouteExpression::start_with(p)` | `path_prefix: Some(p)`. |
 | `paths` built with `proto_namespace(ns)` | `path_prefix: Some(format!("/{ns}"))`. |
 | `paths` built with `proto_namespace_capture(prefix, ns)` and `strip_path = true` | `path_prefix: Some(format!("/{prefix}/{ns}/"))` with `strip_prefix: Some(format!("/{prefix}"))`. Like Kong, only the part before the capture is removed. |
@@ -78,8 +109,8 @@ admin
 | `headers` | `headers`, with exact values. A request matches when each listed header has one of its values. |
 | `strip_path` | `strip_path` (removes `path_prefix`; see `strip_prefix` above for captures). |
 | `preserve_host` | `preserve_host`. |
-| `is_public = false` | `listeners: vec![Listener::Proxy]`, the cleartext listener only. Hero adds `net.dst.port == 8000` to the Kong expression for the same effect. |
-| `is_public = true` | `listeners: vec![]` (every listener), or `vec![Listener::ProxyTls]` for HTTPS only. |
+| `is_public = false` | `listeners: vec![Listener::Proxy]`, or an empty list, the default: the internal cleartext listener (`8000`) only. Hero adds `net.dst.port == 8000` to the Kong expression for the same effect. |
+| `is_public = true` (Hero's default) | `listeners: vec![Listener::Proxy, Listener::ProxyTls]`. A route registered without listeners is internal only, so every public route must list `ProxyTls` (`8443`). |
 | `protocols` | Vanguard chooses the protocol from the request itself: HTTP/1.1 and HTTP/2 on both listeners, TLS on `8443`. `["https", "grpcs"]` corresponds to `listeners: vec![Listener::ProxyTls]`. |
 | `enable_grpc_web` | Not supported: Vanguard has no gRPC-Web plugin. |
 | `request_buffering`, `response_buffering` | Not needed: Vanguard always streams request and response bodies. |

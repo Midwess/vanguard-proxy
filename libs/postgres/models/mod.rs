@@ -14,5 +14,6 @@ pub mod replica_group_memberships;
 pub mod replica_groups;
 pub mod replicas;
 pub mod routes;
+pub mod service_versions;
 pub mod services;
 pub mod tls_certificates;

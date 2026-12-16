@@ -159,6 +159,7 @@ mod tests {
                 ip: None,
                 url: "http://10.0.0.1:80/".into(),
                 weight,
+                ..crate::fixtures::replica()
             });
             rows.memberships.push(replica_group_memberships::Model {
                 service_id: "service".into(),

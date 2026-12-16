@@ -24,6 +24,10 @@ pub enum Error {
         "invalid replica ID {0:?}: expected 1 to 128 characters of A-Z, a-z, 0-9, '.', '_', ':' or '-', other than \".\" and \"..\""
     )]
     InvalidReplicaId(String),
+    /// A service version that is not SemVer 2.0.0, or is longer than 128 bytes. Nothing
+    /// was sent.
+    #[error("invalid service version: {0}")]
+    InvalidVersion(String),
     #[error("admin request failed: {0}")]
     Transport(String),
     /// The admin API answered with an error; `message` is its explanation.
@@ -76,30 +80,59 @@ impl AdminClient {
         &self.replica_id
     }
 
-    /// Registers or replaces a service and all of its routes in one transaction.
-    pub async fn put_service(&self, name: &str, service: &ServiceDefinition) -> Result<Service> {
-        self.call(Method::PUT, &format!("/services/{name}"), Some(service))
-            .await
+    /// Registers this instance's replica of `service`, running `version`, with the version's
+    /// complete `rules`. Call it at every start, once per service the instance serves.
+    ///
+    /// `version` is the service version, SemVer 2.0.0 chosen by the app, normally
+    /// `env!("CARGO_PKG_VERSION")` written in the app's binary crate. Vanguard stores the
+    /// rules of a version the first time it sees them and never changes them, so raise the
+    /// version whenever the rules change. The highest version with matching rules becomes
+    /// the current version, whose rules Vanguard serves.
+    ///
+    /// Returns the replica's status. Only a `current` replica receives new requests. An
+    /// `outdated` or `conflict` replica is still registered, so neither is an error; this
+    /// method logs a warning or an error for them through `log`. A version that is not
+    /// SemVer fails with [`Error::InvalidVersion`] before anything is sent, and rules that
+    /// admin refuses fail with [`Error::Rejected`].
+    pub async fn register(
+        &self,
+        service: &str,
+        version: &str,
+        rules: &ServiceRules,
+        replica: &ReplicaDefinition,
+    ) -> Result<Registration> {
+        if !valid_version(version) {
+            return Err(Error::InvalidVersion(version.to_owned()));
+        }
+        #[derive(Serialize)]
+        struct Body<'a> {
+            version: &'a str,
+            rules: &'a ServiceRules,
+            replica: &'a ReplicaDefinition,
+        }
+        let registration: Registration = self
+            .call(
+                Method::PUT,
+                &format!("/services/{service}/replicas/{}", self.replica_id),
+                Some(&Body {
+                    version,
+                    rules,
+                    replica,
+                }),
+            )
+            .await?;
+        registration.log(service);
+        Ok(registration)
     }
 
     pub async fn get_service(&self, name: &str) -> Result<Option<Service>> {
         self.optional(&format!("/services/{name}")).await
     }
 
-    /// Removes the service with its routes, replicas, plugins, and middleware binding.
+    /// Removes the service with its routes, replicas, plugins, middleware binding, and every
+    /// stored version. The next registration of any version becomes current.
     pub async fn delete_service(&self, name: &str) -> Result<()> {
         self.delete(&format!("/services/{name}")).await
-    }
-
-    /// Registers or replaces this instance's replica of `service`, under the client's
-    /// replica ID.
-    pub async fn put_replica(&self, service: &str, replica: &ReplicaDefinition) -> Result<Value> {
-        self.call(
-            Method::PUT,
-            &format!("/services/{service}/replicas/{}", self.replica_id),
-            Some(replica),
-        )
-        .await
     }
 
     /// Removes this instance's replica of `service`.
@@ -118,20 +151,6 @@ impl AdminClient {
             StatusCode::NOT_FOUND => Ok(false),
             status => Err(rejected(status, &bytes)),
         }
-    }
-
-    /// Enables a built-in plugin for the whole service, or for one of its routes.
-    pub async fn add_plugin(
-        &self,
-        service: &str,
-        route: Option<&str>,
-        plugin: &PluginDefinition,
-    ) -> Result<Value> {
-        let path = match route {
-            Some(route) => format!("/services/{service}/routes/{route}/plugins"),
-            None => format!("/services/{service}/plugins"),
-        };
-        self.call(Method::POST, &path, Some(plugin)).await
     }
 
     /// Binds the service to a middleware callback. The response carries a signing secret
@@ -251,6 +270,11 @@ fn valid_replica_id(value: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b':' | b'-'))
 }
 
+/// SemVer 2.0.0 and at most 128 bytes. Admin applies the same rule.
+fn valid_version(value: &str) -> bool {
+    value.len() <= 128 && semver::Version::parse(value).is_ok()
+}
+
 fn rejected(status: StatusCode, body: &[u8]) -> Error {
     let message = serde_json::from_slice::<Value>(body)
         .ok()
@@ -259,12 +283,19 @@ fn rejected(status: StatusCode, body: &[u8]) -> Error {
     Error::Rejected { status, message }
 }
 
-/// A service and its complete route list.
+/// A service version's complete rules: its routes, service plugins, and upstream limits.
+/// The rules of a version never change once registered, so a build whose rules differ
+/// must use a higher version.
 #[derive(Clone, Debug, Default, Serialize)]
-pub struct ServiceDefinition {
+pub struct ServiceRules {
     pub routes: Vec<RouteDefinition>,
+    /// Plugins for every route; a route plugin of the same name replaces one on its route.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub plugins: Vec<PluginDefinition>,
+    /// Kong's default, 5, when `None`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub retries: Option<u16>,
+    /// 60000 when `None`, like the other timeouts.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub connect_timeout_ms: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -288,23 +319,27 @@ pub struct RouteDefinition {
     pub headers: std::collections::BTreeMap<String, Vec<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub caller_group_id: Option<String>,
-    /// `None` keeps the route's existing groups; an empty list removes them.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub replica_groups: Option<Vec<ReplicaGroupDefinition>>,
+    /// The route's replica groups. A replica joins every group named in its `groups`.
+    pub replica_groups: Vec<ReplicaGroupDefinition>,
+    /// Plugins for this route only; they replace service plugins of the same name.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub plugins: Vec<PluginDefinition>,
     pub strip_path: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub strip_prefix: Option<String>,
     pub preserve_host: bool,
-    /// Listeners the route accepts; empty accepts every listener.
+    /// Listeners the route accepts. Empty means the internal listener only; list
+    /// `ProxyTls` for a public route.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub listeners: Vec<Listener>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Listener {
-    /// Cleartext HTTP/1.1 and h2c (`8000`).
+    /// Cleartext HTTP/1.1 and h2c (`8000`), for internal callers.
     Proxy,
-    /// TLS (`8443`).
+    /// TLS (`8443`), the public listener.
     ProxyTls,
 }
 
@@ -321,8 +356,9 @@ pub struct ReplicaDefinition {
     #[serde(flatten)]
     pub destination: ReplicaDestination,
     pub weight: i32,
-    /// Replica group IDs from [`Service::group_id`].
-    pub group_ids: Vec<String>,
+    /// Replica group names. Each must be declared by a route in the registered rules; the
+    /// replica joins that group on every route that declares it.
+    pub groups: Vec<String>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -429,11 +465,61 @@ pub struct MiddlewareBinding {
     pub signing_secret: Option<SigningSecret>,
 }
 
-/// A registered service with the IDs its replicas reference.
+/// What admin recorded for one startup registration.
+#[derive(Clone, Debug, Deserialize)]
+pub struct Registration {
+    pub status: ReplicaStatus,
+    /// The registered version in its stored form, without build metadata.
+    pub version: String,
+    /// The version whose rules Vanguard serves; `None` only when a new service's first
+    /// version was rejected.
+    pub current_version: Option<String>,
+    /// Why the replica receives no new requests; absent for `current`.
+    pub reason: Option<String>,
+}
+
+impl Registration {
+    fn log(&self, service: &str) {
+        let version = &self.version;
+        let current = self.current_version.as_deref().unwrap_or("none");
+        match self.status {
+            ReplicaStatus::Current => {
+                log::info!("registered {service} {version}, the current version");
+            }
+            ReplicaStatus::Outdated => log::warn!(
+                "registered {service} {version} as outdated: version {current} is current, so this replica receives no new requests"
+            ),
+            ReplicaStatus::Conflict => log::error!(
+                "registered {service} {version} in conflict, so this replica receives no requests: {}. Raise the service version whenever the rules change",
+                self.reason
+                    .as_deref()
+                    .unwrap_or("its rules differ from the stored rules")
+            ),
+        }
+    }
+}
+
+/// Whether a registered replica receives new requests.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReplicaStatus {
+    /// It runs the current version with the stored rules, and receives new requests.
+    Current,
+    /// It runs a lower version than the current one, and receives no new requests.
+    Outdated,
+    /// Its rules differ from the rules stored for its version, or its version was rejected
+    /// or withdrawn. It receives no requests.
+    Conflict,
+}
+
+/// A registered service with its current version's routes.
 #[derive(Clone, Debug, Deserialize)]
 pub struct Service {
     pub id: String,
     pub name: String,
+    /// The version whose rules Vanguard serves.
+    pub current_version: Option<String>,
     pub routes: Vec<Route>,
 }
 
@@ -441,6 +527,7 @@ pub struct Service {
 pub struct Route {
     pub id: String,
     pub name: String,
+    pub listeners: Vec<Listener>,
     pub replica_groups: Vec<ReplicaGroup>,
 }
 
@@ -451,15 +538,75 @@ pub struct ReplicaGroup {
     pub priority: i32,
 }
 
-impl Service {
-    /// The ID of `group` on `route`, for [`ReplicaDefinition::group_ids`].
-    pub fn group_id(&self, route: &str, group: &str) -> Option<&str> {
-        self.routes
-            .iter()
-            .find(|candidate| candidate.name == route)?
-            .replica_groups
-            .iter()
-            .find(|candidate| candidate.name == group)
-            .map(|group| group.id.as_str())
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn a_route_without_listeners_leaves_them_to_the_internal_default() {
+        let route = RouteDefinition {
+            name: "orders".into(),
+            ..RouteDefinition::default()
+        };
+        let body = serde_json::to_value(&route).unwrap();
+        assert!(body.get("listeners").is_none(), "{body}");
+        assert_eq!(body["replica_groups"], json!([]));
+        let public = RouteDefinition {
+            listeners: vec![Listener::Proxy, Listener::ProxyTls],
+            ..route
+        };
+        assert_eq!(
+            serde_json::to_value(&public).unwrap()["listeners"],
+            json!(["proxy", "proxy_tls"])
+        );
+    }
+
+    #[test]
+    fn registrations_carry_their_status() {
+        let current: Registration = serde_json::from_value(
+            json!({"status": "current", "version": "1.5.0", "current_version": "1.5.0"}),
+        )
+        .unwrap();
+        assert_eq!(current.status, ReplicaStatus::Current);
+        assert_eq!(current.reason, None);
+        let outdated: Registration = serde_json::from_value(json!({
+            "status": "outdated", "version": "1.4.0", "current_version": "1.5.0",
+            "reason": "version 1.5.0 is current; this replica receives no new requests",
+        }))
+        .unwrap();
+        assert_eq!(outdated.status, ReplicaStatus::Outdated);
+        assert_eq!(outdated.current_version.as_deref(), Some("1.5.0"));
+        let conflict: Registration = serde_json::from_value(
+            json!({"status": "conflict", "version": "1.0.0", "current_version": null, "reason": "x"}),
+        )
+        .unwrap();
+        assert_eq!(conflict.status, ReplicaStatus::Conflict);
+        assert_eq!(conflict.current_version, None);
+        assert!(
+            serde_json::from_value::<Registration>(
+                json!({"status": "draining", "version": "1.0.0", "current_version": null})
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn versions_are_semver_of_at_most_128_bytes() {
+        for version in ["1.0.0", "1.4.0-rc.1", "1.4.0+build.7", "0.0.0"] {
+            assert!(valid_version(version), "{version}");
+        }
+        let longest = format!("1.0.0-{}", "a".repeat(122));
+        assert!(valid_version(&longest));
+        for version in [
+            "latest",
+            "1.2",
+            "v1.2.0",
+            "01.2.0",
+            "",
+            &format!("{longest}a"),
+        ] {
+            assert!(!valid_version(version), "{version}");
+        }
     }
 }

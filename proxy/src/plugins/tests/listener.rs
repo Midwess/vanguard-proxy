@@ -49,6 +49,7 @@ fn snapshot(live: SocketAddr, dead: SocketAddr) -> Result<Snapshot, Box<dyn Erro
             ip: None,
             url,
             weight: 1,
+            ..crate::fixtures::replica()
         });
     }
     let routes = LIVE_ROUTES

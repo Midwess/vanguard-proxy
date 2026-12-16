@@ -5,8 +5,10 @@ mod proxy_instances;
 mod replica_groups;
 mod replicas;
 mod routes;
+mod rules;
 mod services;
 pub(crate) mod tls;
+mod versions;
 
 use actix_web::{
     FromRequest, HttpRequest, HttpResponse, ResponseError, dev::Payload, error::JsonPayloadError,
@@ -68,6 +70,7 @@ pub(crate) fn configure(config: &mut web::ServiceConfig) {
     caller_groups::configure(config);
     middleware::configure(config);
     plugins::configure(config);
+    versions::configure(config);
     proxy_instances::configure(config);
     config.service(web::resource("/config/revision").route(web::get().to(revision)));
 }
@@ -88,6 +91,9 @@ pub(super) enum Error {
     NotFound(&'static str),
     #[error("{0}")]
     Conflict(&'static str),
+    /// A change refused because of state it conflicts with; the message gives the reason.
+    #[error("{0}")]
+    Rejected(String),
     #[error("{0}")]
     Forbidden(&'static str),
     #[error("request body is too large")]
@@ -105,7 +111,7 @@ impl ResponseError for Error {
         match self {
             Self::BadRequest(_) | Self::InvalidInput(_) => StatusCode::BAD_REQUEST,
             Self::NotFound(_) => StatusCode::NOT_FOUND,
-            Self::Conflict(_) => StatusCode::CONFLICT,
+            Self::Conflict(_) | Self::Rejected(_) => StatusCode::CONFLICT,
             Self::Forbidden(_) => StatusCode::FORBIDDEN,
             Self::TooLarge => StatusCode::PAYLOAD_TOO_LARGE,
             Self::Unavailable => StatusCode::SERVICE_UNAVAILABLE,

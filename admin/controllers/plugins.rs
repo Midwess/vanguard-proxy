@@ -1,43 +1,41 @@
-//! Built-in plugin collections scoped to a service or one of its routes.
+//! Built-in plugins, scoped to a service or one of its routes.
 //!
 //! Follows Kong's plugin entity shape (`service.id`, `route.id`, `config`, `enabled`).
-//! Configuration is validated by `vanguard-plugins` and stored normalized, so reads
-//! return every default.
+//! Plugins are part of a service version's rules: configuration is validated by
+//! `vanguard-plugins` at registration and stored normalized, so reads return every
+//! default. Only reads are served here.
 
-use super::{AdminState, Error, Page, ReplicaAttribution, Result, commit, id, routes, services};
+use super::{AdminState, Error, Page, Result, id, routes, services, unique};
 use actix_web::{HttpRequest, HttpResponse, web};
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, ConnectionTrait, EntityTrait, IntoActiveModel, QueryFilter, Set,
-    TransactionTrait,
 };
 use serde::Deserialize;
-use serde_json::{Map, Value, json};
+use serde_json::{Value, json};
+use std::collections::HashMap;
 use vanguard_plugins::{ConfigError, validate};
-use vanguard_postgres::{models::plugins, new_id};
+use vanguard_postgres::{
+    models::plugins,
+    new_id,
+    service_rules::{PluginRule, ServiceRules},
+};
 
 pub(super) fn configure(config: &mut web::ServiceConfig) {
     config
         .service(
-            web::resource("/services/{service}/plugins")
-                .route(web::get().to(list_for_service))
-                .route(web::post().to(create_for_service)),
+            web::resource("/services/{service}/plugins").route(web::get().to(list_for_service)),
         )
         .service(
             web::resource("/services/{service}/routes/{route}/plugins")
-                .route(web::get().to(list_for_route))
-                .route(web::post().to(create_for_route)),
+                .route(web::get().to(list_for_route)),
         )
-        .service(
-            web::resource("/plugins/{plugin}")
-                .route(web::get().to(get))
-                .route(web::patch().to(update))
-                .route(web::delete().to(delete)),
-        );
+        .service(web::resource("/plugins/{plugin}").route(web::get().to(get)));
 }
 
+/// A plugin in a startup registration's rules.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct PluginInput {
+pub(super) struct PluginInput {
     name: String,
     #[serde(default)]
     config: Value,
@@ -47,6 +45,82 @@ struct PluginInput {
 
 fn enabled_by_default() -> bool {
     true
+}
+
+/// Validates one scope's plugins and replaces each configuration with its normalized
+/// form. A plugin name may appear once per scope.
+pub(super) fn rules(inputs: Vec<PluginInput>) -> Result<Vec<PluginRule>> {
+    let rules = inputs
+        .into_iter()
+        .map(|input| {
+            let config = validate(&input.name, &input.config).map_err(config_error)?;
+            Ok(PluginRule {
+                name: config.name().as_str().to_owned(),
+                config: config.to_json(),
+                enabled: input.enabled,
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
+    unique(rules.iter().map(|rule| &rule.name), "duplicate plugin name")?;
+    Ok(rules)
+}
+
+/// Makes the service's plugins exactly those of `rules`. Plugins are matched by scope and
+/// name, so a kept plugin keeps its ID, and with it its rate-limit counters. `routes` maps
+/// each route name in `rules` to its ID.
+pub(super) async fn replace(
+    db: &impl ConnectionTrait,
+    service_id: &str,
+    rules: &ServiceRules,
+    routes: &HashMap<String, String>,
+) -> Result<()> {
+    let mut desired = HashMap::<(Option<String>, String), &PluginRule>::new();
+    for plugin in &rules.plugins {
+        desired.insert((None, plugin.name.clone()), plugin);
+    }
+    for route in &rules.routes {
+        let route_id = routes.get(&route.name).ok_or(Error::Storage)?;
+        for plugin in &route.plugins {
+            desired.insert((Some(route_id.clone()), plugin.name.clone()), plugin);
+        }
+    }
+
+    let mut removed = Vec::new();
+    for row in plugins::Entity::find()
+        .filter(plugins::Column::ServiceId.eq(service_id))
+        .all(db)
+        .await?
+    {
+        match desired.remove(&(row.route_id.clone(), row.name.clone())) {
+            Some(plugin) if row.config == plugin.config && row.enabled == plugin.enabled => {}
+            Some(plugin) => {
+                let mut row = row.into_active_model();
+                row.config = Set(plugin.config.clone());
+                row.enabled = Set(plugin.enabled);
+                row.update(db).await?;
+            }
+            None => removed.push(row.id),
+        }
+    }
+    if !removed.is_empty() {
+        plugins::Entity::delete_many()
+            .filter(plugins::Column::Id.is_in(removed))
+            .exec(db)
+            .await?;
+    }
+    for ((route_id, name), plugin) in desired {
+        plugins::Entity::insert(plugins::ActiveModel {
+            id: Set(new_id()),
+            service_id: Set(service_id.to_owned()),
+            route_id: Set(route_id),
+            name: Set(name),
+            config: Set(plugin.config.clone()),
+            enabled: Set(plugin.enabled),
+        })
+        .exec_without_returning(db)
+        .await?;
+    }
+    Ok(())
 }
 
 fn view(plugin: plugins::Model) -> Value {
@@ -121,52 +195,6 @@ async fn list_for_route(
     list(&state, &request, &page, &service, Some(&route)).await
 }
 
-async fn create(
-    state: &AdminState,
-    service: &str,
-    route: Option<&str>,
-    input: PluginInput,
-    attribution: &ReplicaAttribution,
-) -> Result<HttpResponse> {
-    // Validate before opening a transaction so a rejected body never touches the revision.
-    let config = validate(&input.name, &input.config).map_err(config_error)?;
-    let tx = state.db.begin().await?;
-    let service = services::lock(&tx, service).await?;
-    let route_id = route_id(&tx, &service.id, route).await?;
-    let plugin = plugins::Entity::insert(plugins::ActiveModel {
-        id: Set(new_id()),
-        service_id: Set(service.id),
-        route_id: Set(route_id),
-        name: Set(config.name().as_str().to_owned()),
-        config: Set(config.to_json()),
-        enabled: Set(input.enabled),
-    })
-    .exec_with_returning(&tx)
-    .await?;
-    commit(tx, "plugin", &plugin.id, attribution).await?;
-    Ok(HttpResponse::Created().json(view(plugin)))
-}
-
-async fn create_for_service(
-    state: web::Data<AdminState>,
-    path: web::Path<String>,
-    attribution: ReplicaAttribution,
-    body: web::Json<PluginInput>,
-) -> Result<HttpResponse> {
-    create(&state, &path, None, body.into_inner(), &attribution).await
-}
-
-async fn create_for_route(
-    state: web::Data<AdminState>,
-    path: web::Path<(String, String)>,
-    attribution: ReplicaAttribution,
-    body: web::Json<PluginInput>,
-) -> Result<HttpResponse> {
-    let (service, route) = path.into_inner();
-    let input = body.into_inner();
-    create(&state, &service, Some(&route), input, &attribution).await
-}
-
 async fn find(db: &impl ConnectionTrait, plugin: &str) -> Result<Option<plugins::Model>> {
     Ok(plugins::Entity::find_by_id(plugin.to_owned())
         .one(db)
@@ -179,78 +207,4 @@ async fn get(state: web::Data<AdminState>, path: web::Path<String>) -> Result<Ht
         .await?
         .ok_or(Error::NotFound("plugin"))?;
     Ok(HttpResponse::Ok().json(view(plugin)))
-}
-
-/// Applies a Kong-style partial update: `config` keys merge into the stored configuration,
-/// `enabled` replaces the flag, and every other field is rejected.
-fn merge(
-    plugin: &plugins::Model,
-    mut fields: Map<String, Value>,
-) -> Result<(vanguard_plugins::PluginConfig, bool)> {
-    let mut config = plugin.config.clone();
-    if let Some(changes) = fields.remove("config") {
-        let Value::Object(changes) = changes else {
-            return Err(Error::BadRequest("config must be an object"));
-        };
-        let stored = config.as_object_mut().ok_or(Error::Storage)?;
-        stored.extend(changes);
-    }
-    let enabled = match fields.remove("enabled") {
-        Some(Value::Bool(enabled)) => enabled,
-        Some(_) => return Err(Error::BadRequest("enabled must be a boolean")),
-        None => plugin.enabled,
-    };
-    if !fields.is_empty() {
-        return Err(Error::BadRequest("unknown or immutable field"));
-    }
-    let config = validate(&plugin.name, &config).map_err(config_error)?;
-    Ok((config, enabled))
-}
-
-async fn update(
-    state: web::Data<AdminState>,
-    path: web::Path<String>,
-    attribution: ReplicaAttribution,
-    body: web::Json<Map<String, Value>>,
-) -> Result<HttpResponse> {
-    id(&path)?;
-    let tx = state.db.begin().await?;
-    let owner = find(&tx, &path)
-        .await?
-        .ok_or(Error::NotFound("plugin"))?
-        .service_id;
-    // Serialize with other writes to the owning service, then read the plugin again.
-    services::lock(&tx, &owner).await?;
-    let plugin = find(&tx, &path).await?.ok_or(Error::NotFound("plugin"))?;
-    let (config, enabled) = merge(&plugin, body.into_inner())?;
-    let mut model = plugin.into_active_model();
-    model.config = Set(config.to_json());
-    model.enabled = Set(enabled);
-    let plugin = model.update(&tx).await?;
-    commit(tx, "plugin", &plugin.id, &attribution).await?;
-    Ok(HttpResponse::Ok().json(view(plugin)))
-}
-
-async fn delete(
-    state: web::Data<AdminState>,
-    path: web::Path<String>,
-    attribution: ReplicaAttribution,
-) -> Result<HttpResponse> {
-    id(&path)?;
-    let tx = state.db.begin().await?;
-    let Some(plugin) = find(&tx, &path).await? else {
-        tx.rollback().await?;
-        return Ok(HttpResponse::NoContent().finish());
-    };
-    services::lock(&tx, &plugin.service_id).await?;
-    let deleted = plugins::Entity::delete_by_id(plugin.id)
-        .exec(&tx)
-        .await?
-        .rows_affected;
-    if deleted == 0 {
-        tx.rollback().await?;
-    } else {
-        commit(tx, "plugin", &path, &attribution).await?;
-    }
-    Ok(HttpResponse::NoContent().finish())
 }

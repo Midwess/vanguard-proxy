@@ -1,6 +1,6 @@
 use super::{
-    AdminState, Error, Page, ReplicaAttribution, Result, commit, id, patch, replica_id, services,
-    unique,
+    AdminState, Error, Page, ReplicaAttribution, Result, commit, name, patch, replica_id,
+    rules::RulesInput, services, unique, versions,
 };
 use actix_web::{HttpRequest, HttpResponse, web};
 use sea_orm::{
@@ -8,9 +8,9 @@ use sea_orm::{
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::{collections::HashMap, net::IpAddr, num::NonZeroU16};
+use std::{net::IpAddr, num::NonZeroU16};
 use vanguard_postgres::{
-    models::{replica_group_memberships as memberships, replicas, services as service_model},
+    models::{replicas, services as service_model},
     replicas::{self as store, ReplicaAddress, ReplicaAddressError, ReplicaRegistration},
 };
 
@@ -20,7 +20,7 @@ pub(super) fn configure(config: &mut web::ServiceConfig) {
         .service(
             web::resource("/services/{service}/replicas/{replica}")
                 .route(web::get().to(get))
-                .route(web::put().to(put))
+                .route(web::put().to(register))
                 .route(web::patch().to(update))
                 .route(web::delete().to(delete)),
         )
@@ -31,6 +31,7 @@ pub(super) fn configure(config: &mut web::ServiceConfig) {
         );
 }
 
+/// A replica's destination, weight and replica groups (by name).
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ReplicaInput {
@@ -40,45 +41,45 @@ struct ReplicaInput {
     protocol: Option<String>,
     #[serde(default = "default_weight")]
     weight: i32,
-    group_ids: Vec<String>,
+    groups: Vec<String>,
 }
 
 fn default_weight() -> i32 {
     1
 }
 
-fn view(replica: replicas::Model, group_ids: Vec<String>) -> Value {
+/// A startup registration: the service version the replica runs, the version's complete
+/// rules, and the replica itself.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RegistrationInput {
+    version: String,
+    rules: RulesInput,
+    replica: ReplicaInput,
+}
+
+fn view(replica: replicas::Model) -> Value {
     let ip = replica.ip.map(|ip| ip.ip());
     let address = ReplicaAddress::from_stored(ip, &replica.url).ok();
     json!({"id": replica.id, "ip": ip.map(|ip| ip.to_string()), "url": replica.url,
         "port": address.as_ref().map(ReplicaAddress::port), "protocol": address.as_ref().map(ReplicaAddress::protocol),
-        "detect_ip": ip.is_some(), "weight": replica.weight, "group_ids": group_ids})
+        "detect_ip": ip.is_some(), "weight": replica.weight, "groups": replica.groups,
+        "version": replica.version, "status": replica.status, "rules_hash": replica.rules_hash})
 }
 
 async fn find(db: &impl ConnectionTrait, service_id: &str, replica: &str) -> Result<Value> {
-    let (model, group_ids) = load(db, service_id, replica).await?;
-    Ok(view(model, group_ids))
+    Ok(view(load(db, service_id, replica).await?))
 }
 
 async fn load(
     db: &impl ConnectionTrait,
     service_id: &str,
     replica: &str,
-) -> Result<(replicas::Model, Vec<String>)> {
-    let model = replicas::Entity::find_by_id((service_id.to_owned(), replica.to_owned()))
+) -> Result<replicas::Model> {
+    replicas::Entity::find_by_id((service_id.to_owned(), replica.to_owned()))
         .one(db)
         .await?
-        .ok_or(Error::NotFound("replica"))?;
-    let group_ids = memberships::Entity::find()
-        .filter(memberships::Column::ServiceId.eq(service_id))
-        .filter(memberships::Column::ReplicaId.eq(replica))
-        .order_by_asc(memberships::Column::ReplicaGroupId)
-        .all(db)
-        .await?
-        .into_iter()
-        .map(|row| row.replica_group_id)
-        .collect();
-    Ok((model, group_ids))
+        .ok_or(Error::NotFound("replica"))
 }
 
 async fn list(
@@ -96,34 +97,8 @@ async fn list(
         )?
         .all(&tx)
         .await?;
-    let mut groups = HashMap::<_, Vec<_>>::new();
-    if !replicas.is_empty() {
-        for row in memberships::Entity::find()
-            .filter(memberships::Column::ServiceId.eq(service.id))
-            .filter(
-                memberships::Column::ReplicaId
-                    .is_in(replicas.iter().map(|replica| replica.id.as_str())),
-            )
-            .order_by_asc(memberships::Column::ReplicaGroupId)
-            .all(&tx)
-            .await?
-        {
-            groups
-                .entry(row.replica_id)
-                .or_default()
-                .push(row.replica_group_id);
-        }
-    }
     tx.commit().await?;
-    Ok(page.response(
-        &req,
-        replicas,
-        |row| &row.id,
-        |replica| {
-            let group_ids = groups.remove(&replica.id).unwrap_or_default();
-            view(replica, group_ids)
-        },
-    ))
+    Ok(page.response(&req, replicas, |row| &row.id, view))
 }
 
 async fn get(
@@ -139,47 +114,87 @@ async fn get(
     Ok(HttpResponse::Ok().json(response))
 }
 
-// Replica-scoped writes declare `ReplicaAttribution` before the body, so a header naming
-// another replica answers 403 before the body is read.
-async fn put(
+/// Startup registration: one call per service at every start, applied in one transaction
+/// under the service row lock. Creates the service if it is missing.
+///
+/// Replica-scoped writes declare `ReplicaAttribution` before the body, so a header naming
+/// another replica answers 403 before the body is read.
+async fn register(
     state: web::Data<AdminState>,
     path: web::Path<(String, String)>,
     request: HttpRequest,
     attribution: ReplicaAttribution,
-    body: web::Json<ReplicaInput>,
+    body: web::Json<RegistrationInput>,
 ) -> Result<HttpResponse> {
     let (service, replica) = path.into_inner();
-    Ok(HttpResponse::Ok().json(
-        write(
-            &state,
-            &request,
-            &service,
-            &replica,
-            body.into_inner(),
-            &attribution,
-        )
-        .await?,
-    ))
+    name(&service)?;
+    replica_id(&replica)?;
+    attribution.require(&replica)?;
+    // Everything is validated before the transaction, so a refused body changes nothing.
+    let RegistrationInput {
+        version,
+        rules,
+        replica: input,
+    } = body.into_inner();
+    let version = versions::ServiceVersion::parse(&version)?;
+    let rules = rules.into_rules()?;
+    let hash = rules.hash();
+    let declared = rules.group_names();
+    if let Some(group) = input
+        .groups
+        .iter()
+        .find(|group| !declared.contains(group.as_str()))
+    {
+        return Err(Error::InvalidInput(format!(
+            "replica group {group} is not declared by any route"
+        )));
+    }
+    let address = address(&request, &input)?;
+    let stored_version = version.as_str();
+    let registration = registration(&replica, address, &input, &stored_version, hash.as_str())?;
+
+    let tx = state.db.begin().await?;
+    let service = services::lock_or_create(&tx, &service).await?;
+    let name = service.name.clone();
+    let registered = versions::register(&tx, service, version, &rules, &hash, registration).await?;
+    commit(tx, "replica", &replica, &attribution).await?;
+    registered.log(&name, &replica);
+    Ok(HttpResponse::Ok().json(registered.view()))
+}
+
+fn address(request: &HttpRequest, input: &ReplicaInput) -> Result<ReplicaAddress> {
+    ReplicaAddress::from_registration(
+        observed_ip(request)?,
+        input.detect_ip,
+        input.url.as_deref(),
+        input.port,
+        input.protocol.as_deref(),
+    )
+    .map_err(address_error)
 }
 
 fn registration<'a>(
     replica: &'a str,
     address: ReplicaAddress,
     input: &'a ReplicaInput,
+    version: &'a str,
+    rules_hash: &'a str,
 ) -> Result<ReplicaRegistration<'a>> {
     if input.weight <= 0 {
         return Err(Error::BadRequest("replica weight must be positive"));
     }
-    unique(input.group_ids.iter(), "duplicate replica group ID")?;
-    for group in &input.group_ids {
-        id(group)?;
+    unique(input.groups.iter(), "duplicate replica group name")?;
+    for group in &input.groups {
+        name(group)?;
     }
 
     Ok(ReplicaRegistration {
         id: replica_id(replica)?,
         address,
         weight: input.weight,
-        group_ids: &input.group_ids,
+        groups: &input.groups,
+        version,
+        rules_hash,
     })
 }
 
@@ -205,33 +220,9 @@ fn observed_ip(request: &HttpRequest) -> Result<IpAddr> {
         ))
 }
 
-async fn write(
-    state: &AdminState,
-    request: &HttpRequest,
-    service: &str,
-    replica: &str,
-    input: ReplicaInput,
-    attribution: &ReplicaAttribution,
-) -> Result<Value> {
-    replica_id(replica)?;
-    attribution.require(replica)?;
-    let address = ReplicaAddress::from_registration(
-        observed_ip(request)?,
-        input.detect_ip,
-        input.url.as_deref(),
-        input.port,
-        input.protocol.as_deref(),
-    )
-    .map_err(address_error)?;
-    let registration = registration(replica, address, &input)?;
-    let tx = state.db.begin().await?;
-    let service = services::lock(&tx, service).await?;
-    store::register(&tx, &service.id, registration).await?;
-    let response = find(&tx, &service.id, replica).await?;
-    commit(tx, "replica", replica, attribution).await?;
-    Ok(response)
-}
-
+/// Changes replica fields: destination, weight and groups (by name). The version and
+/// rules hash come only from startup registration, so `version` is refused. Group names
+/// are checked for syntax only; names the current version does not declare join nothing.
 async fn update(
     state: web::Data<AdminState>,
     path: web::Path<(String, String)>,
@@ -251,7 +242,7 @@ async fn update(
     }
     let tx = state.db.begin().await?;
     let service = services::lock(&tx, &service).await?;
-    let (existing, group_ids) = load(&tx, &service.id, &replica).await?;
+    let existing = load(&tx, &service.id, &replica).await?;
     let ip = existing.ip.map(|ip| ip.ip());
     let stored = ReplicaAddress::from_stored(ip, &existing.url).map_err(|_| Error::Storage)?;
     let detected = ip.is_some();
@@ -265,7 +256,7 @@ async fn update(
         json!({"detect_ip":detect_ip,"url":(!detected && !detect_ip).then_some(existing.url),
             "port":(detected && detect_ip).then(|| stored.port()),
             "protocol":(detected && detect_ip).then(|| stored.protocol()),
-            "weight":existing.weight,"group_ids":group_ids}),
+            "weight":existing.weight,"groups":existing.groups}),
         fields,
     )?;
     let address = if replace_endpoint {
@@ -289,7 +280,19 @@ async fn update(
     } else {
         stored
     };
-    store::register(&tx, &service.id, registration(&replica, address, &input)?).await?;
+    store::register(
+        &tx,
+        &service.id,
+        registration(
+            &replica,
+            address,
+            &input,
+            &existing.version,
+            &existing.rules_hash,
+        )?,
+    )
+    .await?;
+    store::rebuild_memberships(&tx, &service.id, Some(&replica)).await?;
     let response = find(&tx, &service.id, &replica).await?;
     commit(tx, "replica", &replica, &attribution).await?;
     Ok(HttpResponse::Ok().json(response))
@@ -331,25 +334,12 @@ async fn registrations(
         tx.rollback().await?;
         return Err(Error::NotFound("replica"));
     }
-    let mut groups = HashMap::<_, Vec<_>>::new();
-    for row in memberships::Entity::find()
-        .filter(memberships::Column::ReplicaId.eq(&replica))
-        .order_by_asc(memberships::Column::ReplicaGroupId)
-        .all(&tx)
-        .await?
-    {
-        groups
-            .entry(row.service_id)
-            .or_default()
-            .push(row.replica_group_id);
-    }
     tx.commit().await?;
     let registrations = rows
         .into_iter()
         .map(|(model, service)| {
             let service = service.ok_or(Error::Storage)?;
-            let group_ids = groups.remove(&model.service_id).unwrap_or_default();
-            let mut registration = view(model, group_ids);
+            let mut registration = view(model);
             registration["service"] = json!(service.name);
             registration["service_id"] = json!(service.id);
             Ok(registration)

@@ -11,13 +11,14 @@ use hyper::{
 use ipnetwork::IpNetwork;
 use std::{
     cmp::Reverse,
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, HashSet},
     io,
     net::IpAddr,
     sync::Arc,
 };
 use vanguard_postgres::{
     models::{replica_group_memberships, replica_groups, replicas, routes, services},
+    replicas::ReplicaStatus,
     routing::SnapshotRows,
 };
 
@@ -454,7 +455,11 @@ fn matches_host(expected: &Authority, actual: &str) -> bool {
 /// Each route's priority tiers, by route ID.
 type RouteTiers = HashMap<String, Box<[Tier]>>;
 
-/// Parses every replica and groups each route's replicas into priority tiers.
+/// Parses every `current` replica and groups each route's replicas into priority tiers.
+///
+/// Replicas with another status receive no new requests: they are skipped before their
+/// destinations are parsed, and so are their memberships, so they never make the snapshot
+/// invalid. A membership of an unknown replica still does.
 fn compile_tiers(
     rows: &mut [replicas::Model],
     groups: &[replica_groups::Model],
@@ -463,21 +468,25 @@ fn compile_tiers(
     // Sorted so a tier lists its replicas in a stable order.
     rows.sort_unstable_by(|a, b| (&a.service_id, &a.id).cmp(&(&b.service_id, &b.id)));
     let mut indices = HashMap::with_capacity(rows.len());
+    let mut excluded = HashSet::new();
     let mut replicas = Vec::with_capacity(rows.len());
-    for (position, row) in rows.iter().enumerate() {
+    for row in rows.iter() {
+        let key = (row.service_id.as_str(), row.id.as_str());
+        if ReplicaStatus::parse(&row.status) != Some(ReplicaStatus::Current) {
+            excluded.insert(key);
+            continue;
+        }
         let weight = u32::try_from(row.weight)
             .ok()
             .filter(|weight| *weight > 0)
             .ok_or_else(|| invalid("replica weight must be positive"))?;
+        let index = ReplicaIndex::new(replicas.len())?;
         replicas.push(Replica {
             id: row.id.as_str().into(),
             weight,
             destination: Destination::parse(&row.url, row.ip)?,
         });
-        indices.insert(
-            (row.service_id.as_str(), row.id.as_str()),
-            ReplicaIndex::new(position)?,
-        );
+        indices.insert(key, index);
     }
 
     let groups: HashMap<&str, (&str, i32)> = groups
@@ -486,11 +495,15 @@ fn compile_tiers(
         .collect();
     let mut by_route: HashMap<&str, BTreeMap<Reverse<i32>, Vec<ReplicaIndex>>> = HashMap::new();
     for member in memberships {
+        let key = (member.service_id.as_str(), member.replica_id.as_str());
+        if excluded.contains(&key) {
+            continue;
+        }
         let &(route, priority) = groups
             .get(member.replica_group_id.as_str())
             .ok_or_else(|| invalid("membership references a missing replica group"))?;
         let replica = *indices
-            .get(&(member.service_id.as_str(), member.replica_id.as_str()))
+            .get(&key)
             .ok_or_else(|| invalid("membership references a missing replica"))?;
         by_route
             .entry(route)

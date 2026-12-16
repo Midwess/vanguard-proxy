@@ -12,5 +12,6 @@ pub use super::replica_group_memberships::Entity as ReplicaGroupMemberships;
 pub use super::replica_groups::Entity as ReplicaGroups;
 pub use super::replicas::Entity as Replicas;
 pub use super::routes::Entity as Routes;
+pub use super::service_versions::Entity as ServiceVersions;
 pub use super::services::Entity as Services;
 pub use super::tls_certificates::Entity as TlsCertificates;

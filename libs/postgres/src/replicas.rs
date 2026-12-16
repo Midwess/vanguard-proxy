@@ -1,10 +1,9 @@
 //! Persistence for service-scoped replica registration.
 
-use crate::models::{replica_group_memberships, replicas};
-use sea_orm::sea_query::OnConflict;
+use crate::models::{replica_group_memberships, replica_groups, replicas};
 use sea_orm::{
-    ColumnTrait, ConnectionTrait, DbErr, EntityTrait, QueryFilter, Set, TransactionSession,
-    TransactionTrait,
+    ColumnTrait, ConnectionTrait, DbErr, EntityTrait, NotSet, QueryFilter, Set,
+    sea_query::{Expr, ExprTrait, OnConflict, Query, extension::postgres::PgFunc},
 };
 use std::{
     net::{IpAddr, SocketAddr},
@@ -110,63 +109,139 @@ fn supported_protocol(protocol: &str) -> bool {
     matches!(protocol, "http" | "https" | "grpc" | "grpcs")
 }
 
+/// Whether a replica receives new requests. Admin recomputes it in the transaction of every
+/// change that can affect it; the proxy compiles only `current` replicas.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReplicaStatus {
+    /// Runs the current version with its stored rules.
+    Current,
+    /// Runs a lower version with that version's stored rules.
+    Outdated,
+    /// Its rules differ from the rules stored for its version, or its version was
+    /// rejected or withdrawn.
+    Conflict,
+}
+
+impl ReplicaStatus {
+    pub const ALL: [ReplicaStatus; 3] = [Self::Current, Self::Outdated, Self::Conflict];
+
+    /// The stored and reported name.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Current => "current",
+            Self::Outdated => "outdated",
+            Self::Conflict => "conflict",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|status| status.as_str() == value)
+    }
+}
+
 /// The complete desired state for one replica in a service.
 pub struct ReplicaRegistration<'a> {
     /// The client-chosen replica ID. Admin validates its format before calling the store.
     pub id: &'a str,
     pub address: ReplicaAddress,
     pub weight: i32,
-    pub group_ids: &'a [String],
+    /// Replica group names; [`rebuild_memberships`] joins them to the current groups.
+    pub groups: &'a [String],
+    /// The service version the replica runs, in its stored form.
+    pub version: &'a str,
+    /// The hash of the rules the replica registered with.
+    pub rules_hash: &'a str,
 }
 
-/// Replaces the address, weight, and memberships for this service and replica ID.
+/// Creates or replaces the replica's address, weight, groups, version and rules hash.
+///
+/// Leaves memberships to [`rebuild_memberships`] and the status to the caller, which
+/// recomputes it in the same transaction; a new row starts as `current`.
 pub async fn register(
-    db: &impl TransactionTrait,
+    db: &impl ConnectionTrait,
     service_id: &str,
     registration: ReplicaRegistration<'_>,
 ) -> Result<(), DbErr> {
-    let id = registration.id;
-    let tx = db.begin().await?;
+    use replicas::Column;
     replicas::Entity::insert(replicas::ActiveModel {
         service_id: Set(service_id.to_owned()),
-        id: Set(id.to_owned()),
+        id: Set(registration.id.to_owned()),
         ip: Set(registration.address.ip.map(Into::into)),
         url: Set(registration.address.url.into()),
         weight: Set(registration.weight),
+        version: Set(registration.version.to_owned()),
+        groups: Set(registration.groups.to_vec()),
+        rules_hash: Set(registration.rules_hash.to_owned()),
+        status: NotSet,
     })
     .on_conflict(
-        OnConflict::columns([replicas::Column::ServiceId, replicas::Column::Id])
+        OnConflict::columns([Column::ServiceId, Column::Id])
             .update_columns([
-                replicas::Column::Ip,
-                replicas::Column::Url,
-                replicas::Column::Weight,
+                Column::Ip,
+                Column::Url,
+                Column::Weight,
+                Column::Version,
+                Column::Groups,
+                Column::RulesHash,
             ])
             .to_owned(),
     )
-    .exec_without_returning(&tx)
+    .exec_without_returning(db)
     .await?;
+    Ok(())
+}
 
-    replica_group_memberships::Entity::delete_many()
-        .filter(replica_group_memberships::Column::ServiceId.eq(service_id))
-        .filter(replica_group_memberships::Column::ReplicaId.eq(id))
-        .exec(&tx)
-        .await?;
-    if !registration.group_ids.is_empty() {
-        let memberships =
-            registration
-                .group_ids
-                .iter()
-                .map(|group_id| replica_group_memberships::ActiveModel {
-                    service_id: Set(service_id.to_owned()),
-                    replica_id: Set(id.to_owned()),
-                    replica_group_id: Set(group_id.clone()),
-                });
-        replica_group_memberships::Entity::insert_many(memberships)
-            .exec_without_returning(&tx)
-            .await?;
+/// Recreates memberships from replica group names: each replica joins every group of the
+/// service, on any route, whose name it lists. Covers one replica, or every replica of
+/// the service. Names that no current group has are ignored, and status is not
+/// considered; the proxy skips replicas that are not `current`.
+pub async fn rebuild_memberships(
+    db: &impl ConnectionTrait,
+    service_id: &str,
+    replica: Option<&str>,
+) -> Result<(), DbErr> {
+    use replica_group_memberships::Column as Membership;
+    let mut removed = replica_group_memberships::Entity::delete_many()
+        .filter(Membership::ServiceId.eq(service_id));
+    if let Some(replica) = replica {
+        removed = removed.filter(Membership::ReplicaId.eq(replica));
     }
+    removed.exec(db).await?;
 
-    tx.commit().await
+    let mut members = Query::select()
+        .column((replicas::Entity, replicas::Column::ServiceId))
+        .column((replicas::Entity, replicas::Column::Id))
+        .column((replica_groups::Entity, replica_groups::Column::Id))
+        .from(replicas::Entity)
+        .inner_join(
+            replica_groups::Entity,
+            Expr::col((replica_groups::Entity, replica_groups::Column::ServiceId))
+                .equals((replicas::Entity, replicas::Column::ServiceId))
+                .and(
+                    Expr::col((replica_groups::Entity, replica_groups::Column::Name)).eq(
+                        PgFunc::any(Expr::col((replicas::Entity, replicas::Column::Groups))),
+                    ),
+                ),
+        )
+        .and_where(Expr::col((replicas::Entity, replicas::Column::ServiceId)).eq(service_id))
+        .to_owned();
+    if let Some(replica) = replica {
+        members.and_where(Expr::col((replicas::Entity, replicas::Column::Id)).eq(replica));
+    }
+    let insert = Query::insert()
+        .into_table(replica_group_memberships::Entity)
+        .columns([
+            Membership::ServiceId,
+            Membership::ReplicaId,
+            Membership::ReplicaGroupId,
+        ])
+        .select_from(members)
+        .map_err(|error| DbErr::Custom(error.to_string()))?
+        .to_owned();
+    db.execute(&insert).await?;
+    Ok(())
 }
 
 /// Removes one replica and its group memberships, returning whether it existed.

@@ -1,5 +1,6 @@
-//! Configuration through PostgreSQL end to end: admin writes, revision notifications,
-//! every worker adopting them, and a restart from what was persisted.
+//! Configuration through PostgreSQL end to end: startup registrations of versioned
+//! rules, revision notifications, every worker adopting the current version, an operator
+//! moving it back, and a restart from what was persisted.
 
 use super::{Gateway, ProxyConfig, routing::Reload, tests::exchange_raw};
 use crate::upstream::testing::{Speaks, TestUpstream};
@@ -8,8 +9,8 @@ use tokio::{net::TcpListener, sync::oneshot, task::LocalSet, time::timeout};
 use tokio_util::sync::CancellationToken;
 use vanguard_config::DatabaseConfig;
 use vanguard_sdk::{
-    AdminClient, ReplicaDefinition, ReplicaDestination, ReplicaGroupDefinition, RouteDefinition,
-    ServiceDefinition,
+    AdminClient, Registration, ReplicaDefinition, ReplicaDestination, ReplicaGroupDefinition,
+    ReplicaStatus, RouteDefinition, ServiceRules,
 };
 
 type TestResult = Result<(), Box<dyn Error>>;
@@ -18,16 +19,17 @@ type TestResult = Result<(), Box<dyn Error>>;
 const SAMPLES: usize = 60;
 
 struct Fixture {
-    /// Registers the fixture's one replica under the client's replica ID.
-    admin: AdminClient,
+    admin_addr: SocketAddr,
+    id: String,
     service: String,
     host: String,
 }
 
 impl Fixture {
-    /// The service: `/app` forwards to the replica; anything else on the host is answered
-    /// `503` by a catch-all route, so no request of this test goes unmatched.
-    fn definition(&self) -> ServiceDefinition {
+    /// The rules of every version: `/app` forwards to the replicas in group `g`; anything
+    /// else on the host is answered `503` by a catch-all route, so no request of this test
+    /// goes unmatched. Both routes are internal, which is the listener the gateway serves.
+    fn rules(&self) -> ServiceRules {
         let route = |name: &str, prefix: &str, priority: i32, groups| RouteDefinition {
             name: name.into(),
             host: Some(self.host.clone()),
@@ -36,41 +38,66 @@ impl Fixture {
             replica_groups: groups,
             ..RouteDefinition::default()
         };
-        ServiceDefinition {
+        ServiceRules {
             routes: vec![
                 route(
                     "app",
                     "/app",
                     10,
-                    Some(vec![ReplicaGroupDefinition {
+                    vec![ReplicaGroupDefinition {
                         name: "g".into(),
                         priority: 0,
-                    }]),
+                    }],
                 ),
-                route("rest", "/", 0, Some(Vec::new())),
+                route("rest", "/", 0, Vec::new()),
             ],
             retries: Some(0),
-            ..ServiceDefinition::default()
+            ..ServiceRules::default()
         }
     }
 
-    async fn point_replica_at(&self, url: String) -> Result<(), Box<dyn Error>> {
-        let service = self
-            .admin
-            .get_service(&self.service)
-            .await?
-            .ok_or("service registered")?;
-        let group = service.group_id("app", "g").ok_or("group registered")?;
-        self.admin
-            .put_replica(
+    /// The client of replica `replica` (`a` or `b`).
+    fn client(&self, replica: &str) -> Result<AdminClient, Box<dyn Error>> {
+        Ok(AdminClient::new(
+            &format!("http://{}", self.admin_addr),
+            &format!("e2e-{}-{replica}:0", self.id),
+        )?)
+    }
+
+    /// Registers replica `replica` at `version`, forwarding to `url`.
+    async fn register(
+        &self,
+        replica: &str,
+        version: &str,
+        url: String,
+    ) -> Result<Registration, Box<dyn Error>> {
+        Ok(self
+            .client(replica)?
+            .register(
                 &self.service,
+                version,
+                &self.rules(),
                 &ReplicaDefinition {
                     destination: ReplicaDestination::url(url),
                     weight: 1,
-                    group_ids: vec![group.to_owned()],
+                    groups: vec!["g".into()],
                 },
             )
-            .await?;
+            .await?)
+    }
+
+    /// The operator call that moves the current version.
+    async fn move_to(&self, version: &str) -> TestResult {
+        let body = format!(r#"{{"version":"{version}"}}"#);
+        let request = format!(
+            "PUT /services/{}/current-version HTTP/1.1\r\nHost: admin\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            self.service,
+            body.len()
+        );
+        let reply = exchange_raw(self.admin_addr, &request).await?;
+        if !reply.starts_with("HTTP/1.1 200") {
+            return Err(format!("move to {version} refused: {reply}").into());
+        }
         Ok(())
     }
 
@@ -138,7 +165,7 @@ async fn gateway(
 
 #[tokio::test]
 #[ignore = "requires a migrated PostgreSQL instance; set DATABASE_URL"]
-async fn workers_follow_registrations_rollbacks_and_restarts() -> TestResult {
+async fn workers_follow_the_current_version_moves_and_restarts() -> TestResult {
     LocalSet::new()
         .run_until(async {
             let a = TestUpstream::start(Speaks::Http1, Duration::ZERO).await;
@@ -150,41 +177,58 @@ async fn workers_follow_registrations_rollbacks_and_restarts() -> TestResult {
                 tokio::task::spawn_local(vanguard_admin::serve(admin_listener, admin_stop.clone()));
             let id = ulid::Ulid::generate().to_string().to_lowercase();
             let fixture = Fixture {
-                admin: AdminClient::new(&format!("http://{admin_addr}"), &format!("e2e-{id}:0"))?,
+                admin_addr,
                 service: format!("e2e-{id}"),
                 host: format!("e2e-{id}.test"),
+                id,
             };
+            let at_a = format!("http://{}/a", a.addr);
+            let at_b = format!("http://{}/b", b.addr);
 
             // Registered before any gateway runs: the first one starts from it.
-            let first = fixture
-                .admin
-                .put_service(&fixture.service, &fixture.definition())
-                .await?;
-            fixture
-                .point_replica_at(format!("http://{}/a", a.addr))
-                .await?;
+            let first = fixture.register("a", "1.0.0", at_a.clone()).await?;
+            assert_eq!(first.status, ReplicaStatus::Current);
+            let routes = |service: vanguard_sdk::Service| -> Vec<String> {
+                service.routes.into_iter().map(|route| route.id).collect()
+            };
+            let reader = fixture.client("a")?;
+            let ids = routes(
+                reader
+                    .get_service(&fixture.service)
+                    .await?
+                    .ok_or("registered")?,
+            );
 
             let (stop, stopped) = oneshot::channel();
             let (proxy, serving) = gateway(stopped).await?;
             let checks = async {
                 fixture.converged(proxy, "/a/app").await?;
 
-                // Repeating the registration keeps IDs and memberships.
-                let again = fixture
-                    .admin
-                    .put_service(&fixture.service, &fixture.definition())
-                    .await?;
-                assert_eq!(again.group_id("app", "g"), first.group_id("app", "g"));
+                // Repeating the registration keeps route IDs and memberships.
+                let again = fixture.register("a", "1.0.0", at_a.clone()).await?;
+                assert_eq!(again.status, ReplicaStatus::Current);
+                let service = reader
+                    .get_service(&fixture.service)
+                    .await?
+                    .ok_or("registered")?;
+                assert_eq!(routes(service), ids);
                 fixture.converged(proxy, "/a/app").await?;
 
-                // A new destination reaches every worker, and so does rolling it back.
-                fixture
-                    .point_replica_at(format!("http://{}/b", b.addr))
-                    .await?;
+                // A higher version takes new requests; the older replica gets none.
+                let v2 = fixture.register("b", "2.0.0", at_b.clone()).await?;
+                assert_eq!(v2.status, ReplicaStatus::Current);
                 fixture.converged(proxy, "/b/app").await?;
-                fixture
-                    .point_replica_at(format!("http://{}/a", a.addr))
-                    .await?;
+
+                // The older replica restarting stays outdated, and traffic stays on v2.
+                let restarted = fixture.register("a", "1.0.0", at_a.clone()).await?;
+                assert_eq!(restarted.status, ReplicaStatus::Outdated);
+                fixture.converged(proxy, "/b/app").await?;
+
+                // An operator moves back: traffic returns to the v1 replica.
+                fixture.move_to("1.0.0").await?;
+                fixture.converged(proxy, "/a/app").await?;
+                let withdrawn = fixture.register("b", "2.0.0", at_b.clone()).await?;
+                assert_eq!(withdrawn.status, ReplicaStatus::Conflict);
                 fixture.converged(proxy, "/a/app").await?;
                 let _ = stop.send(());
                 Ok::<_, Box<dyn Error>>(())
@@ -193,7 +237,7 @@ async fn workers_follow_registrations_rollbacks_and_restarts() -> TestResult {
             served?;
             checked?;
 
-            // A restarted gateway serves the persisted configuration at once.
+            // A restarted gateway serves the persisted current version at once.
             let (stop, stopped) = oneshot::channel();
             let (proxy, serving) = gateway(stopped).await?;
             let checks = async {
@@ -206,7 +250,7 @@ async fn workers_follow_registrations_rollbacks_and_restarts() -> TestResult {
             served?;
             checked?;
 
-            fixture.admin.delete_service(&fixture.service).await?;
+            reader.delete_service(&fixture.service).await?;
             admin_stop.cancel();
             admin_task.await??;
             Ok(())

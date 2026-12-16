@@ -232,6 +232,7 @@ mod tests {
                 ip: None,
                 url: (*url).into(),
                 weight: 1,
+                ..crate::fixtures::replica()
             });
             rows.memberships.push(replica_group_memberships::Model {
                 service_id: "service".into(),
