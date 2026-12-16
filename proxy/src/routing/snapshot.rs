@@ -168,7 +168,7 @@ impl Snapshot {
             let service = *service_indices
                 .get(version.service_id.as_str())
                 .ok_or_else(|| invalid("service version references a missing service"))?;
-            middleware_rules[service] = serde_json::from_value(version.rules.clone())
+            middleware_rules[service] = serde::Deserialize::deserialize(&version.rules)
                 .map_err(|_| invalid("invalid stored service rules"))?;
         }
         let mut named_middleware = Vec::new();
