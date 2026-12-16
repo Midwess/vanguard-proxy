@@ -35,6 +35,9 @@ pub enum Error {
     Rejected { status: StatusCode, message: String },
     #[error("unexpected admin response: {0}")]
     Response(String),
+    /// A published gateway signing key this SDK cannot verify with.
+    #[error("invalid gateway signing key: {0}")]
+    InvalidSigningKey(String),
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
@@ -110,7 +113,7 @@ impl AdminClient {
             rules: &'a ServiceRules,
             replica: &'a ReplicaDefinition,
         }
-        let registration: Registration = self
+        let mut registration: Registration = self
             .call(
                 Method::PUT,
                 &format!("/services/{service}/replicas/{}", self.replica_id),
@@ -121,8 +124,27 @@ impl AdminClient {
                 }),
             )
             .await?;
+        registration.service = service.to_owned();
+        registration.replica_id = self.replica_id.to_string();
+        registration.provided_middleware = rules
+            .provided_middleware
+            .iter()
+            .map(|middleware| middleware.name.clone())
+            .collect();
         registration.log(service);
         Ok(registration)
+    }
+
+    /// The gateway's public signing keys that are not retired, by generation
+    /// (`GET /signing-keys`). [`crate::GatewayVerifier`] fetches them again itself when a
+    /// request names a generation it does not know.
+    pub async fn signing_keys(&self) -> Result<Vec<GatewayPublicKey>> {
+        #[derive(Deserialize)]
+        struct Keys {
+            data: Vec<GatewayPublicKey>,
+        }
+        let keys: Keys = self.call(Method::GET, "/signing-keys", None::<&()>).await?;
+        Ok(keys.data)
     }
 
     pub async fn get_service(&self, name: &str) -> Result<Option<Service>> {
@@ -425,7 +447,8 @@ impl PluginDefinition {
     }
 }
 
-/// What admin recorded for one startup registration.
+/// What admin recorded for one startup registration. Build a
+/// [`crate::GatewayVerifier`] from it.
 #[derive(Clone, Debug, Deserialize)]
 pub struct Registration {
     pub status: ReplicaStatus,
@@ -436,9 +459,47 @@ pub struct Registration {
     pub current_version: Option<String>,
     /// Why the replica receives no new requests; absent for `current`.
     pub reason: Option<String>,
+    /// The gateway's public signing keys, as `GET /signing-keys` lists them.
+    #[serde(default)]
+    pub signing_keys: Vec<GatewayPublicKey>,
+    // Filled by `register` from its arguments, for the verifier.
+    #[serde(skip)]
+    pub(crate) service: String,
+    #[serde(skip)]
+    pub(crate) replica_id: String,
+    #[serde(skip)]
+    pub(crate) provided_middleware: Vec<String>,
+}
+
+/// A gateway public key, from `GET /signing-keys` or the registration response.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+pub struct GatewayPublicKey {
+    /// The key generation, the signature's `k`.
+    pub generation: u32,
+    /// `ed25519`.
+    pub algorithm: String,
+    /// base64url without padding: 43 characters for ed25519.
+    pub public_key: String,
+    /// RFC 3339.
+    pub created_at: String,
 }
 
 impl Registration {
+    /// The registered service.
+    pub fn service(&self) -> &str {
+        &self.service
+    }
+
+    /// The replica ID of the client that registered.
+    pub fn replica_id(&self) -> &str {
+        &self.replica_id
+    }
+
+    /// The names of the named middleware the registered rules provide.
+    pub fn provided_middleware(&self) -> &[String] {
+        &self.provided_middleware
+    }
+
     fn log(&self, service: &str) {
         let version = &self.version;
         let current = self.current_version.as_deref().unwrap_or("none");
@@ -567,6 +628,28 @@ mod tests {
         .unwrap();
         assert_eq!(current.status, ReplicaStatus::Current);
         assert_eq!(current.reason, None);
+        assert!(
+            current.signing_keys.is_empty(),
+            "absent before gateway signing"
+        );
+        let keyed: Registration = serde_json::from_value(json!({
+            "status": "current", "version": "1.5.0", "current_version": "1.5.0",
+            "signing_keys": [{"generation": 1, "algorithm": "ed25519",
+                "public_key": "11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo",
+                "created_at": "2026-12-16T09:00:00+00:00"}],
+        }))
+        .unwrap();
+        assert_eq!(
+            keyed.signing_keys,
+            [GatewayPublicKey {
+                generation: 1,
+                algorithm: "ed25519".into(),
+                public_key: "11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo".into(),
+                created_at: "2026-12-16T09:00:00+00:00".into(),
+            }]
+        );
+        // Filled only by `register`.
+        assert_eq!((keyed.service(), keyed.replica_id()), ("", ""));
         let outdated: Registration = serde_json::from_value(json!({
             "status": "outdated", "version": "1.4.0", "current_version": "1.5.0",
             "reason": "version 1.5.0 is current; this replica receives no new requests",

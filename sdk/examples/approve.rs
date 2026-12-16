@@ -1,13 +1,16 @@
 //! A middleware provider that approves every request, as small as the SDK allows.
 //!
 //! ```sh
-//! VANGUARD_CALLBACK_ADDR=127.0.0.1:19100 cargo run --release -p vanguard-sdk --example approve
+//! VANGUARD_ADMIN_URL=http://127.0.0.1:8001 VANGUARD_CALLBACK_ADDR=127.0.0.1:19100 \
+//!     cargo run --release -p vanguard-sdk --example approve
 //! ```
 //!
-//! It serves the named middleware `approve` at its default path,
-//! `/_vanguard/middleware/approve`. Register it with a replica at `VANGUARD_CALLBACK_ADDR`
-//! whose rules provide `NamedMiddleware::new("approve", groups)`, and list `approve` in a
-//! consumer's middleware chain.
+//! At startup it registers replica `VANGUARD_REPLICA_ID` (default `approve-example:0`) of
+//! service `VANGUARD_SERVICE` (default `approver`) at `http://VANGUARD_CALLBACK_ADDR/`,
+//! providing the named middleware listed in `VANGUARD_PROVIDED` (default `approve`), each
+//! at its default path `/_vanguard/middleware/{name}`. It builds the gateway verifier from
+//! that registration, so every callback is checked before the layer runs. List the names
+//! in a consumer's middleware chain.
 
 use axum::{
     Router,
@@ -17,7 +20,10 @@ use axum::{
 };
 use std::env;
 use tower::ServiceBuilder;
-use vanguard_sdk::{NamedMiddleware, ReplicaGroupDefinition, middleware::callback};
+use vanguard_sdk::{
+    AdminClient, GatewayVerifier, NamedMiddleware, ReplicaDefinition, ReplicaDestination,
+    ReplicaGroupDefinition, ServiceRules, middleware::callback,
+};
 
 async fn approve(request: Request, next: Next) -> Response {
     next.run(request).await
@@ -25,18 +31,48 @@ async fn approve(request: Request, next: Next) -> Response {
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let addr = env::var("VANGUARD_CALLBACK_ADDR").unwrap_or_else(|_| "127.0.0.1:19100".into());
-    let declared = NamedMiddleware::new(
-        "approve",
-        vec![ReplicaGroupDefinition {
-            name: "default".into(),
-            priority: 0,
-        }],
-    );
-    let router = Router::new().nest(
-        &declared.path,
-        callback(ServiceBuilder::new().layer(middleware::from_fn(approve))),
-    );
+    let variable = |name: &str, default: &str| env::var(name).unwrap_or_else(|_| default.into());
+    let addr = variable("VANGUARD_CALLBACK_ADDR", "127.0.0.1:19100");
+    let admin = AdminClient::new(
+        &variable("VANGUARD_ADMIN_URL", "http://127.0.0.1:8001"),
+        &variable("VANGUARD_REPLICA_ID", "approve-example:0"),
+    )?;
+    let groups = vec![ReplicaGroupDefinition {
+        name: "default".into(),
+        priority: 0,
+    }];
+    let provided: Vec<NamedMiddleware> = variable("VANGUARD_PROVIDED", "approve")
+        .split(',')
+        .map(|name| NamedMiddleware::new(name.trim(), groups.clone()))
+        .collect();
+    let rules = ServiceRules {
+        provided_middleware: provided.clone(),
+        ..ServiceRules::default()
+    };
+    let replica = ReplicaDefinition {
+        destination: ReplicaDestination::url(format!("http://{addr}/")),
+        weight: 1,
+        groups: vec!["default".into()],
+    };
+    let registration = admin
+        .register(
+            &variable("VANGUARD_SERVICE", "approver"),
+            env!("CARGO_PKG_VERSION"),
+            &rules,
+            &replica,
+        )
+        .await?;
+    let verifier = GatewayVerifier::new(&admin, &registration)?;
+    let mut router = Router::new();
+    for declared in &provided {
+        router = router.nest(
+            &declared.path,
+            callback(
+                &verifier,
+                ServiceBuilder::new().layer(middleware::from_fn(approve)),
+            ),
+        );
+    }
     let listener = tokio::net::TcpListener::bind(&addr).await?;
     axum::serve(listener, router).await?;
     Ok(())

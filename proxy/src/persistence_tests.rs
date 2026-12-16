@@ -257,3 +257,110 @@ async fn workers_follow_the_current_version_moves_and_restarts() -> TestResult {
         })
         .await
 }
+
+/// The migrated signing key end to end: the SDK's registration carries it, a verifier
+/// built from that registration guards the app, and a request a gateway following
+/// PostgreSQL forwards verifies.
+#[tokio::test]
+#[ignore = "requires a migrated PostgreSQL instance; set DATABASE_URL"]
+async fn a_forward_verifies_with_the_verifier_built_from_the_registration() -> TestResult {
+    use axum::{Extension, Router, routing::get};
+    use vanguard_sdk::{GatewayVerifier, VerifiedGatewayRequest};
+
+    LocalSet::new()
+        .run_until(async {
+            let admin_listener = TcpListener::bind("127.0.0.1:0").await?;
+            let admin_addr = admin_listener.local_addr()?;
+            let admin_stop = CancellationToken::new();
+            let admin_task =
+                tokio::task::spawn_local(vanguard_admin::serve(admin_listener, admin_stop.clone()));
+            let id = ulid::Ulid::generate().to_string().to_lowercase();
+            let fixture = Fixture {
+                admin_addr,
+                service: format!("e2e-{id}"),
+                host: format!("e2e-{id}.test"),
+                id,
+            };
+
+            // The app registers at startup, then serves with the verifier from the result.
+            let app_listener = TcpListener::bind("127.0.0.1:0").await?;
+            let app_addr = app_listener.local_addr()?;
+            let registration = fixture
+                .register("signed", "1.0.0", format!("http://{app_addr}/"))
+                .await?;
+            assert_eq!(registration.status, ReplicaStatus::Current);
+            assert!(!registration.signing_keys.is_empty(), "the migrated key");
+            let verifier = GatewayVerifier::new(&fixture.client("signed")?, &registration)?;
+            let app = Router::new()
+                .route(
+                    "/app",
+                    get(
+                        |Extension(verified): Extension<VerifiedGatewayRequest>| async move {
+                            serde_json::json!({
+                                "service": verified.service,
+                                "version": verified.version,
+                                "route": verified.route(),
+                                "key_generation": verified.key_generation,
+                            })
+                            .to_string()
+                        },
+                    ),
+                )
+                .layer(verifier.layer());
+            tokio::spawn(async move { axum::serve(app_listener, app).await });
+
+            let (stop, stopped) = oneshot::channel();
+            let (proxy, serving) = gateway(stopped).await?;
+            let checks = async {
+                let request = format!(
+                    "GET /app HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n\r\n",
+                    fixture.host
+                );
+                let reply = timeout(Duration::from_secs(10), async {
+                    loop {
+                        let reply = exchange_raw(proxy, &request).await.unwrap_or_default();
+                        if reply.starts_with("HTTP/1.1 200") {
+                            return reply;
+                        }
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                    }
+                })
+                .await
+                .map_err(|_| "the signed forward never verified")?;
+                let body = reply.split_once("\r\n\r\n").map_or("", |(_, body)| body);
+                let start = body.find('{').ok_or("a JSON body")?;
+                let end = body.rfind('}').ok_or("a JSON body")?;
+                let seen: serde_json::Value = serde_json::from_str(&body[start..=end])?;
+                assert_eq!(seen["service"], fixture.service.as_str());
+                assert_eq!(seen["version"], "1.0.0");
+                assert_eq!(seen["route"], "app");
+                let generation = seen["key_generation"].as_u64().ok_or("a generation")?;
+                assert!(
+                    registration
+                        .signing_keys
+                        .iter()
+                        .any(|key| u64::from(key.generation) == generation),
+                    "{generation}"
+                );
+                // The same app refuses a request that did not come through Vanguard.
+                let direct =
+                    format!("GET /app HTTP/1.1\r\nHost: {app_addr}\r\nConnection: close\r\n\r\n");
+                let reply = exchange_raw(app_addr, &direct).await?;
+                assert!(reply.starts_with("HTTP/1.1 401"), "{reply}");
+                let _ = stop.send(());
+                Ok::<_, Box<dyn Error>>(())
+            };
+            let (served, checked) = tokio::join!(serving, checks);
+            served?;
+            checked?;
+
+            fixture
+                .client("signed")?
+                .delete_service(&fixture.service)
+                .await?;
+            admin_stop.cancel();
+            admin_task.await??;
+            Ok(())
+        })
+        .await
+}

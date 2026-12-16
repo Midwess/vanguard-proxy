@@ -1,5 +1,7 @@
 //! Startup registration: one call per service at every start, with the app's version,
-//! the version's complete rules, and this instance's replica.
+//! the version's complete rules, and this instance's replica. The registration also
+//! carries Vanguard's public signing keys: build the verifier from it and install its
+//! layer on the routes Vanguard serves.
 //!
 //! ```sh
 //! VANGUARD_ADMIN_URL=http://127.0.0.1:8001 RAILWAY_REPLICA_ID=orders-1 \
@@ -9,8 +11,9 @@
 use serde_json::json;
 use std::env;
 use vanguard_sdk::{
-    AdminClient, Listener, PluginDefinition, Protocol, ReplicaDefinition, ReplicaDestination,
-    ReplicaGroupDefinition, ReplicaStatus, RouteDefinition, ServiceRules,
+    AdminClient, GatewayVerifier, Listener, PluginDefinition, Protocol, ReplicaDefinition,
+    ReplicaDestination, ReplicaGroupDefinition, ReplicaStatus, RouteDefinition, ServiceRules,
+    VerifiedGatewayRequest,
 };
 
 /// The rules of this build. Change them only together with the version.
@@ -81,7 +84,33 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     );
     if registration.status != ReplicaStatus::Current {
         // Registered, but not receiving new requests; `register` logged why.
-        println!("{}", registration.reason.unwrap_or_default());
+        println!("{}", registration.reason.clone().unwrap_or_default());
     }
+    // Only requests Vanguard signed for this replica of this version reach the handlers;
+    // the rest get `401`. Health checks belong outside the layer.
+    let verifier = GatewayVerifier::new(&admin, &registration)?;
+    let _app: axum::Router = axum::Router::new()
+        .route("/orders", axum::routing::get(orders))
+        .layer(verifier.layer())
+        .route("/healthz", axum::routing::get(|| async { "ok" }));
     Ok(())
+}
+
+/// Reads the verified signature: the route, the client, and Vanguard's request ID for
+/// joining logs. Trust `x-user-id` only if middleware set it.
+async fn orders(
+    axum::Extension(verified): axum::Extension<VerifiedGatewayRequest>,
+    headers: axum::http::HeaderMap,
+) -> String {
+    let user = headers
+        .get("x-user-id")
+        .filter(|_| verified.is_signed_header(&axum::http::HeaderName::from_static("x-user-id")))
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or("anonymous");
+    format!(
+        "route {:?} for {} (request {}) as {user}",
+        verified.route(),
+        verified.client_ip,
+        verified.request_id
+    )
 }

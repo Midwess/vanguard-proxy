@@ -40,6 +40,9 @@ pub(crate) struct Setup {
     pub trusted_proxies: vanguard_config::TrustedProxies,
     /// The snapshot's active key row; the fixture key by default.
     pub signing_key: Option<vanguard_postgres::models::signing_keys::Model>,
+    /// Named middleware the service itself provides (stored declarations), served by its
+    /// replica in group `default`.
+    pub provides: Vec<serde_json::Value>,
 }
 
 impl Setup {
@@ -60,6 +63,7 @@ impl Setup {
             providers: Vec::new(),
             trusted_proxies: Default::default(),
             signing_key: Some(crate::fixtures::signing_key_row()),
+            provides: Vec::new(),
         }
     }
 
@@ -99,6 +103,7 @@ impl Setup {
                 json!({
                     "middleware": self.chain,
                     "routes": [{"name": "route", "middleware": self.route_chain}],
+                    "provided_middleware": self.provides,
                 }),
             )],
             signing_key: self.signing_key,
@@ -121,6 +126,8 @@ impl Setup {
                 ip: self.ip,
                 url: self.url,
                 weight: 1,
+                // Serves the middleware the service provides, if any.
+                groups: vec!["default".into()],
                 ..crate::fixtures::replica()
             });
             rows.memberships.push(replica_group_memberships::Model {

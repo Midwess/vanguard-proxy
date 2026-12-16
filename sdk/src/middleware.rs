@@ -6,17 +6,21 @@
 //! `/_vanguard/`.
 //!
 //! Compose layers with Tower's `ServiceBuilder` (for example `axum::middleware::from_fn`
-//! and `from_fn_with_state`) and pass them to [`callback`]. For each callback the SDK
-//! rebuilds the client's request from its metadata (no body), runs the layers in their
-//! normal order, and ends with [`Approve`]:
+//! and `from_fn_with_state`) and pass them to [`callback`] with the service's
+//! [`GatewayVerifier`]. Every callback's gateway signature is checked first, body included,
+//! and must name a middleware this service provides; anything else answers `401` and no
+//! layer runs. For each verified callback the SDK rebuilds the client's request from its
+//! metadata (no body), runs the layers in their normal order, and ends with [`Approve`]:
 //!
 //! - If the response that comes back is the one [`Approve`] produced, possibly with
 //!   headers added by layers, Vanguard forwards the request with the request headers as
 //!   the layers left them (`set` and `remove` edits) and adds those response headers.
 //! - Any other response, even a `2xx`, is returned to the client instead of forwarding.
 //!
-//! Layers can read [`GatewayContext`] with `Extension<GatewayContext>`.
+//! Layers can read [`GatewayContext`] with `Extension<GatewayContext>`, and the verified
+//! signature with `Extension<VerifiedGatewayRequest>`.
 
+use crate::signature::{GatewayVerifier, VerifiedGatewayRequest, log_refusal};
 use axum::{
     Router,
     body::{Body, to_bytes},
@@ -41,7 +45,7 @@ const MAX_CALLBACK_BYTES: usize = 64 * 1024;
 /// Short-circuit bodies larger than this are cut, matching Vanguard's decision limit.
 const MAX_RESPONSE_BYTES: usize = 48 * 1024;
 /// Headers Vanguard keeps for itself; never sent as edits.
-const RESERVED: [&str; 9] = [
+const RESERVED: [&str; 10] = [
     "host",
     "connection",
     "content-length",
@@ -51,6 +55,7 @@ const RESERVED: [&str; 9] = [
     "trailer",
     "transfer-encoding",
     "upgrade",
+    "vanguard-signature",
 ];
 
 /// Gateway metadata about the request, read from the callback body, for layers to read.
@@ -96,7 +101,8 @@ impl Service<Request> for Approve {
 
 /// A router with Vanguard's callback at `/`. Nest it at the named middleware's path,
 /// `/_vanguard/middleware/{name}` by default, on the app's normal private listener.
-pub fn callback<L>(layers: L) -> Router
+/// `verifier` checks every callback before any layer runs.
+pub fn callback<L>(verifier: &GatewayVerifier, layers: L) -> Router
 where
     L: Layer<Approve>,
     L::Service:
@@ -104,30 +110,43 @@ where
     <L::Service as Service<Request>>::Future: Send + 'static,
 {
     let chain = layers.layer(Approve);
+    let verifier = verifier.clone();
     Router::new().route(
         "/",
-        post(move |request: Request| answer(chain.clone(), request)),
+        post(move |request: Request| answer(chain.clone(), verifier.clone(), request)),
     )
 }
 
-async fn answer<S>(chain: S, request: Request) -> Response
+async fn answer<S>(chain: S, verifier: GatewayVerifier, request: Request) -> Response
 where
     S: Service<Request, Response = Response, Error = Infallible>,
 {
-    let (_parts, body) = request.into_parts();
+    let (parts, body) = request.into_parts();
     let Ok(body) = to_bytes(body, MAX_CALLBACK_BYTES).await else {
         return StatusCode::PAYLOAD_TOO_LARGE.into_response();
     };
-    // The one check before any layer runs. The gateway signature (gateway-signing) is
-    // verified here against the request's parts and body, and its `m` must name a
-    // middleware this service provides; a failure answers 401 without running the layers.
-    // Until then, callbacks are trusted through the private network alone.
+    // The one check before any layer runs: the gateway signature over the request and its
+    // body, naming a middleware this service provides.
+    let verified = match verifier.verify_callback(&parts, &body).await {
+        Ok(verified) => verified,
+        Err(error) => {
+            log_refusal(&error, &parts);
+            return StatusCode::UNAUTHORIZED.into_response();
+        }
+    };
     let Ok(metadata) = serde_json::from_slice::<Metadata>(&body) else {
         return StatusCode::BAD_REQUEST.into_response();
     };
-    let Some((request, original)) = metadata.into_request() else {
+    // The signed `m` and the body's name agree, or the callback is not what was signed for.
+    if verified.middleware() != Some(metadata.middleware.as_str()) {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
+    let Some((mut request, original)) = metadata.into_request() else {
         return StatusCode::BAD_REQUEST.into_response();
     };
+    request
+        .extensions_mut()
+        .insert::<VerifiedGatewayRequest>(verified);
     let Ok(response) = chain.oneshot(request).await;
     let decision = decide(&original, response).await;
     (

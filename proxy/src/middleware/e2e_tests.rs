@@ -26,8 +26,9 @@ use tokio_util::sync::CancellationToken;
 use tower::ServiceBuilder;
 use vanguard_config::DatabaseConfig;
 use vanguard_sdk::{
-    AdminClient, NamedMiddleware, ReplicaDefinition, ReplicaDestination, ReplicaGroupDefinition,
-    ReplicaStatus, RouteDefinition, ServiceRules, middleware::callback,
+    AdminClient, GatewayVerifier, NamedMiddleware, Registration, ReplicaDefinition,
+    ReplicaDestination, ReplicaGroupDefinition, ReplicaStatus, RouteDefinition, ServiceRules,
+    middleware::callback,
 };
 
 type TestResult = Result<(), Box<dyn Error>>;
@@ -49,10 +50,38 @@ struct ProviderReplica {
     served: tokio::task::JoinHandle<()>,
 }
 
+/// Where a provider replica registers: its service, replica name, version and rules.
+struct Registering<'a> {
+    fixture: &'a Fixture,
+    service: &'a str,
+    version: &'a str,
+    rules: &'a ServiceRules,
+}
+
 impl ProviderReplica {
-    /// `label` is recorded in `calls` on every callback. `auth` replicas set `x-user-id`
-    /// and a cookie; other replicas record the `x-user-id` they see and mark the response.
-    async fn start(declared: &NamedMiddleware, label: &'static str, calls: &Calls) -> Self {
+    /// Registers replica `label` as an SDK app does at startup, builds its gateway verifier
+    /// from the registration, and serves `declared` with it. `label` is recorded in `calls`
+    /// on every callback. `auth` replicas set `x-user-id` and a cookie; other replicas
+    /// record the `x-user-id` they see and mark the response.
+    async fn start(
+        declared: &NamedMiddleware,
+        label: &'static str,
+        calls: &Calls,
+        at: Registering<'_>,
+    ) -> Result<(Self, ReplicaStatus), Box<dyn Error>> {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let (admin, registration) = at
+            .fixture
+            .registration(
+                at.service,
+                label,
+                at.version,
+                at.rules,
+                format!("http://{addr}/"),
+            )
+            .await?;
+        let verifier = GatewayVerifier::new(&admin, &registration)?;
         let calls = Arc::clone(calls);
         let auth = label.starts_with("auth");
         let layer = middleware::from_fn(move |mut request: Request, next: Next| {
@@ -86,9 +115,10 @@ impl ProviderReplica {
         });
         let app = Router::new()
             .route("/login", axum::routing::get(|| async { "login" }))
-            .nest(&declared.path, callback(ServiceBuilder::new().layer(layer)));
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
+            .nest(
+                &declared.path,
+                callback(&verifier, ServiceBuilder::new().layer(layer)),
+            );
         let (stop, stopped) = oneshot::channel::<()>();
         let served = tokio::spawn(async move {
             axum::serve(listener, app)
@@ -98,11 +128,14 @@ impl ProviderReplica {
                 .await
                 .unwrap();
         });
-        Self {
-            addr,
-            stop: Some(stop),
-            served,
-        }
+        Ok((
+            Self {
+                addr,
+                stop: Some(stop),
+                served,
+            },
+            registration.status,
+        ))
     }
 
     fn url(&self) -> String {
@@ -160,8 +193,23 @@ impl Fixture {
         rules: &ServiceRules,
         url: String,
     ) -> Result<ReplicaStatus, Box<dyn Error>> {
-        let registration = self
-            .client(replica)?
+        let (_, registration) = self
+            .registration(service, replica, version, rules, url)
+            .await?;
+        Ok(registration.status)
+    }
+
+    /// Registers `replica` and returns its client with the registration.
+    async fn registration(
+        &self,
+        service: &str,
+        replica: &str,
+        version: &str,
+        rules: &ServiceRules,
+        url: String,
+    ) -> Result<(AdminClient, Registration), Box<dyn Error>> {
+        let client = self.client(replica)?;
+        let registration = client
             .register(
                 service,
                 version,
@@ -173,7 +221,7 @@ impl Fixture {
                 },
             )
             .await?;
-        Ok(registration.status)
+        Ok((client, registration))
     }
 }
 
@@ -298,34 +346,35 @@ async fn a_chain_of_two_sdk_providers_through_the_real_listener() -> TestResult 
                 provided_middleware: vec![declared.clone()],
                 ..ServiceRules::default()
             };
-            let auth_a = ProviderReplica::start(&auth_declared, "auth-a", &calls).await;
-            let auth_b = ProviderReplica::start(&auth_declared, "auth-b", &calls).await;
-            let audit_replica = ProviderReplica::start(&audit_declared, "audit", &calls).await;
-            for (replica, server) in [("auth-a", &auth_a), ("auth-b", &auth_b)] {
-                let status = fixture
-                    .register(
-                        &identity,
-                        replica,
-                        "1.0.0",
-                        &identity_rules(&auth_declared),
-                        server.url(),
-                    )
-                    .await?;
-                assert_eq!(status, ReplicaStatus::Current);
-            }
+            let identity_v1 = identity_rules(&auth_declared);
+            let at_identity = || Registering {
+                fixture: &fixture,
+                service: &identity,
+                version: "1.0.0",
+                rules: &identity_v1,
+            };
+            let (auth_a, status) =
+                ProviderReplica::start(&auth_declared, "auth-a", &calls, at_identity()).await?;
+            assert_eq!(status, ReplicaStatus::Current);
+            let (auth_b, status) =
+                ProviderReplica::start(&auth_declared, "auth-b", &calls, at_identity()).await?;
+            assert_eq!(status, ReplicaStatus::Current);
             let audit_rules = ServiceRules {
                 provided_middleware: vec![audit_declared.clone()],
                 ..ServiceRules::default()
             };
-            let status = fixture
-                .register(
-                    &audit_service,
-                    "audit",
-                    "1.0.0",
-                    &audit_rules,
-                    audit_replica.url(),
-                )
-                .await?;
+            let (audit_replica, status) = ProviderReplica::start(
+                &audit_declared,
+                "audit",
+                &calls,
+                Registering {
+                    fixture: &fixture,
+                    service: &audit_service,
+                    version: "1.0.0",
+                    rules: &audit_rules,
+                },
+            )
+            .await?;
             assert_eq!(status, ReplicaStatus::Current);
             let orders_rules = ServiceRules {
                 routes: vec![fixture.route(fixture.host("orders"), "/app")],
@@ -427,16 +476,19 @@ async fn a_chain_of_two_sdk_providers_through_the_real_listener() -> TestResult 
 
                 // A new provider version takes the name with it: callbacks follow its
                 // current replicas.
-                let auth_c = ProviderReplica::start(&auth_declared, "auth-c", &calls).await;
-                let status = fixture
-                    .register(
-                        &identity,
-                        "auth-c",
-                        "2.0.0",
-                        &identity_rules(&auth_declared),
-                        auth_c.url(),
-                    )
-                    .await?;
+                let identity_v2 = identity_rules(&auth_declared);
+                let (auth_c, status) = ProviderReplica::start(
+                    &auth_declared,
+                    "auth-c",
+                    &calls,
+                    Registering {
+                        fixture: &fixture,
+                        service: &identity,
+                        version: "2.0.0",
+                        rules: &identity_v2,
+                    },
+                )
+                .await?;
                 assert_eq!(status, ReplicaStatus::Current);
                 converged(proxy, &orders_host, "callbacks go to 2.0.0", |reply| {
                     reply.status == 200

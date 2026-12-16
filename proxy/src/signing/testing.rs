@@ -125,3 +125,79 @@ pub fn verify_described(description: &Value) -> Signed {
         None,
     )
 }
+
+/// The fixture key as admin publishes it.
+pub fn published_key() -> Value {
+    serde_json::json!({
+        "generation": 1,
+        "algorithm": "ed25519",
+        "public_key": crate::fixtures::SIGNING_PUBLIC_KEY_BASE64,
+        "created_at": "2026-12-16T09:00:00+00:00",
+    })
+}
+
+/// A `vanguard-sdk` verifier for `replica` of `service` at `version`, providing
+/// `provides`, built the way an app builds it: from its startup registration. A stand-in
+/// admin answers the registration and `GET /signing-keys` with the fixture key.
+pub async fn sdk_verifier(
+    service: &str,
+    version: &str,
+    replica: &str,
+    provides: &[&str],
+) -> vanguard_sdk::GatewayVerifier {
+    use axum::{
+        Router,
+        routing::{get, put},
+    };
+    let keys = || {
+        (
+            [("content-type", "application/json")],
+            serde_json::json!({"data": [published_key()]}).to_string(),
+        )
+    };
+    let version_stored = version.to_owned();
+    let registered = move || {
+        let version = version_stored.clone();
+        async move {
+            (
+                [("content-type", "application/json")],
+                serde_json::json!({
+                    "status": "current",
+                    "version": version,
+                    "current_version": version,
+                    "signing_keys": [published_key()],
+                })
+                .to_string(),
+            )
+        }
+    };
+    let app = Router::new()
+        .route("/services/{service}/replicas/{replica}", put(registered))
+        .route("/signing-keys", get(move || async move { keys() }));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let admin = vanguard_sdk::AdminClient::new(&url, replica).unwrap();
+    let group = vanguard_sdk::ReplicaGroupDefinition {
+        name: "default".into(),
+        priority: 0,
+    };
+    let rules = vanguard_sdk::ServiceRules {
+        provided_middleware: provides
+            .iter()
+            .map(|name| vanguard_sdk::NamedMiddleware::new(*name, vec![group.clone()]))
+            .collect(),
+        ..vanguard_sdk::ServiceRules::default()
+    };
+    let definition = vanguard_sdk::ReplicaDefinition {
+        destination: vanguard_sdk::ReplicaDestination::url("http://127.0.0.1:9/"),
+        weight: 1,
+        groups: vec!["default".into()],
+    };
+    let registration = admin
+        .register(service, version, &rules, &definition)
+        .await
+        .unwrap();
+    vanguard_sdk::GatewayVerifier::new(&admin, &registration).unwrap()
+}

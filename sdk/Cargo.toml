@@ -16,7 +16,9 @@ include = ["src/**", "Cargo.toml", "HERO.md"]
 tonic = ["dep:tonic"]
 
 [dependencies]
-axum = { version = "0.8", default-features = false }
+# `original-uri`: the verifier reads the path the replica received inside nested routers.
+axum = { version = "0.8", default-features = false, features = ["original-uri"] }
+base64 = "0.22"
 fastrand = "2"
 tokio = { version = "1", default-features = false, features = ["sync", "time"] }
 tonic = { version = "0.13", default-features = false, features = ["channel"], optional = true }
@@ -25,6 +27,7 @@ hyper = { version = "1", default-features = false, features = ["client", "http1"
 hyper-util = { version = "0.1", default-features = false, features = ["client-legacy", "http1", "tokio"] }
 log = "0.4"
 serde = { version = "1", features = ["derive"] }
+# ed25519 verification and the callback body's SHA-256.
 ring = "0.17"
 semver = "1.0.28"
 serde_json = "1"
@@ -33,6 +36,7 @@ tower = { version = "0.5", default-features = false, features = ["util"] }
 
 [dev-dependencies]
 axum = { version = "0.8", default-features = false, features = ["http1", "http2", "tokio"] }
+bytes = "1"
 http = "1"
 tokio = { version = "1", default-features = false, features = ["io-util", "macros", "net", "rt", "rt-multi-thread", "time"] }
 tokio-util = { version = "0.7", default-features = false, features = ["rt"] }

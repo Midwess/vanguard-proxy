@@ -3943,6 +3943,8 @@ name = "vanguard-sdk"
 version = "0.2.0"
 dependencies = [
  "axum",
+ "base64 0.22.1",
+ "bytes",
  "fastrand",
  "http 1.6.0",
  "http-body-util",
