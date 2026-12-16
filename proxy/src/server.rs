@@ -193,6 +193,10 @@ impl Gateway {
         } else {
             log::info!(event = "gateway.start", proxy_addr:% = proxy, workers = self.workers; "proxy listener bound (admin disabled)");
         }
+        // Unset `VANGUARD_PROXY_WORKERS` follows this count; without a cgroup CPU quota a
+        // container reports the host's CPUs.
+        let available = std::thread::available_parallelism().map_or(0, usize::from);
+        log::debug!(event = "gateway.workers", workers = self.workers, available_parallelism = available; "proxy worker count");
         if let Some(https) = self.https_addr()? {
             log::info!(event = "gateway.https_start", https_addr:% = https; "HTTPS listener bound");
         }
