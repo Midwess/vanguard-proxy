@@ -10,6 +10,9 @@
 //!   `cluster` are rejected.
 //! - Vanguard has no consumers or credentials, so `consumer` (the default) and
 //!   `credential` limit by client IP, which is Kong's fallback when no consumer is known.
+//!   The client IP is the resolved one (Kong's `get_forwarded_ip()`): the socket peer, or
+//!   the address a proxy in `VANGUARD_TRUSTED_IPS` forwarded. The `header`, `path` and
+//!   `service` fallbacks use it too.
 //! - Limits are positive integers.
 
 use serde::{Deserialize, Serialize};

@@ -100,7 +100,7 @@ The SDK's `AdminClient` takes the instance's replica ID at construction, validat
 
 `GET /replicas/{replica_id}` lists every registration of an instance across services, ordered by service name, each as the per-service replica view (with its `version` and `status`) plus `service` and `service_id`. `DELETE /replicas/{replica_id}` removes the instance from every service in one transaction: it locks the hosting services in ascending ID order in one statement, so concurrent instance removals cannot deadlock, and advances the revision once. Both answer `404` when the replica ID has no registrations. The SDK's `deregister()` sends the delete during graceful shutdown; there is no lease, so an operator removes a crashed instance's registrations the same way.
 
-Each replica owns a complete destination URL. By default, Vanguard detects the replica's IP from the registration connection and builds the destination from that IP and the required `port` field. An optional `protocol` selects `http` (default), `https`, `grpc`, or `grpcs`. To register a URL directly, send `{"detect_ip": false, "url": "https://replica.internal:8443/"}` instead of separate `port` and `protocol` fields. `PATCH` preserves the destination unless address settings change; switching from URL mode to IP detection requires a port. Start fresh health state when a replica destination changes.
+Each replica owns a complete destination URL. By default, Vanguard detects the replica's IP from the registration connection and builds the destination from that IP and the required `port` field. Detection uses the admin connection's socket peer: admin is internal and not behind the trusted balancers, so `VANGUARD_TRUSTED_IPS` (Client IP) does not apply to it. An optional `protocol` selects `http` (default), `https`, `grpc`, or `grpcs`. To register a URL directly, send `{"detect_ip": false, "url": "https://replica.internal:8443/"}` instead of separate `port` and `protocol` fields. `PATCH` preserves the destination unless address settings change; switching from URL mode to IP detection requires a port. Start fresh health state when a replica destination changes.
 
 The destination migration copies the old service URL to each existing IP-detected replica and retains its dial IP. It leaves existing explicit replica URLs unchanged. Back up before applying: distinct replica destinations cannot be reconstructed as a single service URL on rollback.
 
@@ -122,7 +122,7 @@ Service rules change only through startup registration and the operator move of 
 
 The service views include `current_version`. `GET /services/{service}/versions` lists each stored version's `version`, `rules_hash`, `withdrawn`, and `current`, paged by version text; `GET /services/{service}/versions/{version}` adds its `rules`. `PUT /services/{service}/current-version` with `{"version"}` makes a stored version current and answers with the service view: `404` for a missing service or version, `409` with the reason when the target's rules fail the global-state check.
 
-Middleware is declared in service rules, so there is no middleware endpoint: the former binding endpoints, `/services/{service}/middleware` and `POST /services/{service}/middleware/secret`, answer `404` like any unknown path. A route whose `path_prefix` starts with `/_vanguard` answers `400` (Reserved Path). Define caller-group membership with the caller group's `networks` array, and replica membership with the replica's `groups` names. Replica registration currently takes the socket peer address directly; forwarded-header trust configuration is future work.
+Middleware is declared in service rules, so there is no middleware endpoint: the former binding endpoints, `/services/{service}/middleware` and `POST /services/{service}/middleware/secret`, answer `404` like any unknown path. A route whose `path_prefix` starts with `/_vanguard` answers `400` (Reserved Path). Define caller-group membership with the caller group's `networks` array, and replica membership with the replica's `groups` names. Replica registration takes the admin connection's socket peer address (Replica Registration); forwarded headers are trusted only on the proxy listeners (Client IP).
 
 ### Local PostgreSQL
 
@@ -161,12 +161,39 @@ On Railway the admin service runs one replica and the proxy service runs many, a
 
 ## Caller Groups and Load Balancing
 
-1. Resolve the client IP from the socket peer. Read a forwarded client IP only from a configured trusted proxy using its expected forwarding format. Classify the IP into a configured caller group by the longest matching IPv4 or IPv6 CIDR. One CIDR belongs to one group. An unmatched IP can use a route without a caller-group predicate. There is no geographic lookup.
+1. Resolve the client IP once per request (Client IP, below): the socket peer, or the address that trusted proxies forwarded in `X-Forwarded-For`. Classify the client IP into a configured caller group by the longest matching IPv4 or IPv6 CIDR. One CIDR belongs to one group. An unmatched IP can use a route without a caller-group predicate. There is no geographic lookup.
 2. Match the caller group and host together when both are specified. Check routes by descending priority and use the route ULID as a deterministic tiebreaker. For example, `office` and `partners` can both call `orders.internal` and match routes for the same service with different replica groups. Host-independent routes can still match by other predicates and be reached through the gateway's IP address.
 3. Treat replica groups at the same priority as one tier for the matched route. Start with the highest priority and use weighted round-robin over its healthy replicas, with a default weight of one. Count each replica once per tier even if it is in more than one group at that priority. For a URL-backed replica, balance across its healthy resolved IPs without multiplying its configured weight.
 4. Skip unhealthy IPs and replicas. Use a lower-priority group only when no eligible replicas or addresses remain in the preferred tier. Return `503` if every tier is unavailable. Keep replica health in memory, per worker: three consecutive connection failures or timeouts mark an address unhealthy, and a TCP probe every 5 s (1 s timeout) restores it after two successes. Retry only connection attempts that sent no request bytes, up to the service's `retries`. Fall back before sending request bytes upstream; never replay a streamed request or move an established gRPC stream.
 
 The [Kong Upstream reference](https://developer.konghq.com/gateway/entities/upstream/) distinguishes balancing among healthy targets from failover once all regular targets are unavailable. Vanguard uses that behavior with explicit priority tiers instead of a single backup flag.
+
+### Client IP
+
+`VANGUARD_TRUSTED_IPS` lists the proxies trusted to report the client address in `X-Forwarded-For`, like Kong's `trusted_ips`:
+
+- It is a comma-separated list of IPv4 and IPv6 addresses and CIDR blocks, read once at startup; a change needs a restart. Spaces, tabs and empty entries are ignored, duplicates are allowed, and host bits after a prefix are ignored.
+- An entry that is not an address or CIDR block (a host name, Kong's `unix:`, a prefix out of range), or an IPv6 entry in IPv4-mapped form, stops startup with an error naming it.
+- It is empty by default: Vanguard trusts nobody, and the client IP is the TCP peer.
+- A non-empty list is logged once at startup as `proxy.trusted_proxies`. The event is a warning when a network has prefix length 0 (`0.0.0.0/0` or `::/0`), because every client of that family can then choose its client IP.
+
+The [client IP](proxy/src/client_ip.rs) is resolved once per request, at ingress, from the headers as received, before any header is removed or changed (so an `X-Forwarded-For` listed in `Connection` still counts):
+
+1. The peer and every forwarded address are compared and reported in canonical form: an IPv4-mapped IPv6 address is its IPv4 address.
+2. When the peer is not trusted, it is the client, and `X-Forwarded-For` is not read.
+3. When the peer is trusted, `X-Forwarded-For` is walked from right to left, last header line first, skipping trusted addresses. The first untrusted address is the client. When every address is trusted, the leftmost is, because the hop to its right vouched for it. An absent or empty header leaves the peer.
+4. Elements are separated by commas; spaces and tabs around them are trimmed and empty elements skipped. A usable element is an IP address, `IPv4:port` or `[IPv6]:port`.
+5. The walk stops without guessing at an element it cannot use (a name, `unknown`, an inner space, a zone ID, non-UTF-8 bytes, more than 64 bytes) and after 16 elements, counting empty ones. It then keeps the last address it accepted: the peer or the last trusted hop. It never returns an address to the left of one it could not use, so a misbehaving hop yields a balancer's address, never one the client chose. One request makes it read at most 1,040 header bytes.
+
+That one value feeds caller-group matching, `ip-restriction`, `rate-limiting`, the middleware callback's `client_ip`, and the gateway signature's `c=`. Every `request.complete` logs `client_ip` and `peer`. Vanguard adds, removes and rewrites no forwarding header: a client's `X-Forwarded-For`, `X-Real-IP`, `Forwarded` and other `X-Forwarded-*` headers reach the replica as sent (hop-by-hop removal aside), so apps must not trust them. Vanguard never reads `X-Real-IP` or `Forwarded`.
+
+Compared with Kong 3.9.5 with `real_ip_header = X-Forwarded-For` and `real_ip_recursive = on` (the realip module of nginx 1.25.3), the walk is the same, with these differences: the header and recursion are fixed; only commas separate elements (nginx also splits on spaces, so `a b` reads as two addresses there and as one unusable element here); the walk is bounded; `unix:` entries and PROXY protocol are not supported; an IPv4-mapped trusted entry is rejected instead of never matching; and Kong appends to `X-Forwarded-For` and sets `X-Real-IP` upstream, while Vanguard sets nothing.
+
+Deployment:
+
+- Trust only the balancers directly in front of Vanguard, and only balancers that append to or overwrite `X-Forwarded-For`. A range that also holds clients or private-network services lets any of them choose a client IP, and with it a caller group, an `ip-restriction` decision or a rate-limit key.
+- A TCP passthrough in front of Vanguard (an L4 balancer or a TCP proxy) cannot add a header, so the client IP is the passthrough's address. Only PROXY protocol would fix that, and it is not supported.
+- On Railway, keep the list empty: its edge's source addresses are not a published, stable range, and what is known comes from forum replies ([open problem](research/hard-problems/railway-edge-client-ip.md)).
 
 ## Request Pipeline
 
@@ -174,7 +201,7 @@ Hyper handles connection setup and HTTP decoding. The [request pipeline](proxy/s
 
 | Phase (SEC event) | Responsibility |
 | --- | --- |
-| `Route` | Match the decoded head and peer against the in-memory snapshot. Answer `404` if no route matches. |
+| `Route` | Match the decoded head, client IP and listener against the in-memory snapshot. Answer `404` if no route matches. |
 | `Access` | Run enabled built-in plugins in Kong priority order, then the route's middleware chain, one callback per named middleware in order. A handler that answers returns `Flow::Stop`, which ends the phase before later handlers start. |
 | `Balance` | Select a healthy replica and address; retry failed connections before any request byte is sent. |
 | Forward | Refuse a final upstream path under the reserved path (`404`). Stream the request and response with backpressure; preserve gRPC trailers and cancellation. |
@@ -285,7 +312,7 @@ The gateway's [process logger](proxy/src/logging.rs) writes the same logfmt line
 
 Follow the useful parts of [Kong's access logs](https://developer.konghq.com/plugins/file-log/#log-format-definitions): one completion event per request, request IDs, route and service identity, the selected upstream, and separate latency measurements for the gateway and upstream. Keep the fields compact:
 
-- **Correlation and outcome:** Emit `request.complete` with a gateway-owned request ID, the `correlation-id` value when that plugin set one, protocol, method, route, service, caller group, replica priority tier and ID when known, HTTP status, and final gRPC status when available. The outcome is one of `upstream`, `gateway`, `timeout`, `upstream_error`, or `client_gone`. The request ID reaches middleware in the callback; headers carry IDs to clients and upstreams only through `correlation-id`. Distinguish an upstream response from a gateway response, middleware rejection, timeout, or disconnect. A dropped stream still records a terminal outcome.
+- **Correlation and outcome:** Emit `request.complete` with a gateway-owned request ID, the `correlation-id` value when that plugin set one, protocol, method, the client IP and the TCP peer (`client_ip` and `peer`, equal unless a trusted proxy forwarded the client's address), route, service, caller group, replica priority tier and ID when known, HTTP status, and final gRPC status when available. The outcome is one of `upstream`, `gateway`, `timeout`, `upstream_error`, or `client_gone`. The request ID reaches middleware in the callback; headers carry IDs to clients and upstreams only through `correlation-id`. Distinguish an upstream response from a gateway response, middleware rejection, timeout, or disconnect. A dropped stream still records a terminal outcome.
 - **Gateway timing:** Measure `gateway_us` from the point the proxy receives the parsed request head to the start of the first upstream attempt. Include route matching, middleware, and upstream selection; record `middleware_us` separately when invoked. For locally answered requests, stop at local response readiness and omit upstream timings.
 - **Upstream and stream timing:** Measure `upstream_ttfb_us` from the start of the final upstream attempt to receipt of upstream response headers; it can include connection setup and request upload, so it is not backend compute time. Record `response_stream_us` from response-header readiness to the last chunk or trailers handed off to the downstream transport, or termination. Record `total_us` from request-head receipt to that same terminal point. Use a monotonic clock; omit phases that did not occur.
 - **Operational events:** Log startup and listener bindings, migration outcomes, admin updates and snapshot revisions, upstream health changes and priority-tier fallback, and middleware failures. Use stable error categories. Log retry details only where retries are supported. Keep detailed events filterable by target.

@@ -5,9 +5,18 @@
 //! `allow`; rejections answer `status` (default `403`) with `message` (default
 //! `IP address not allowed: <address>`) in Kong's error body.
 //!
+//! The client address is the request's resolved client IP, as in Kong with the realip
+//! module: the socket peer, or, when the peer is in `VANGUARD_TRUSTED_IPS`, the address
+//! that trusted proxies forwarded in `X-Forwarded-For`, walked from the right with
+//! recursion on (Kong's `real_ip_recursive = on`). The message names that address.
+//!
 //! Intentional differences:
-//! - The client address is the socket peer. Kong can use a forwarded address from trusted
-//!   proxies; Vanguard does not trust forwarded headers yet.
+//! - The forwarded header is always `X-Forwarded-For` and recursion is always on; Kong
+//!   makes both configurable (`real_ip_header`, default `X-Real-IP`, and
+//!   `real_ip_recursive`, default `off`).
+//! - Only commas separate `X-Forwarded-For` elements (nginx also splits on spaces), and
+//!   the walk examines at most 16 elements of at most 64 bytes; an element it cannot use
+//!   stops the walk at the last trusted address.
 //! - `status` must be an HTTP status between 100 and 599.
 
 use ipnetwork::IpNetwork;

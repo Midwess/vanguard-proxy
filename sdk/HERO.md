@@ -157,6 +157,12 @@ A consumer lists the names it wants, in order, in `ServiceRules::middleware` (at
 
 **Deployment rule.** Admin and every service behind Vanguard, providers included, must have no public domain and no public port: they are reachable only on the private network or through Vanguard. Vanguard never forwards a client request to a path under `/_vanguard/`, where callbacks are served, but the network still protects the traffic itself, which is plaintext behind Vanguard.
 
+## Client Addresses
+
+Kong set `X-Forwarded-For` (appending its peer) and `X-Real-IP` on every upstream request. Vanguard sets neither, and changes no forwarding header: an app receives `X-Forwarded-For`, `X-Real-IP` and `Forwarded` exactly as the client and any balancer sent them, so their values are client-controlled. Hero reads none of them today; keep it that way.
+
+The client IP to trust is the one Vanguard determined: the TCP peer, or, when the peer is a balancer listed in the gateway's `VANGUARD_TRUSTED_IPS`, the client address that balancer forwarded. A middleware callback carries it as `client_ip`, and every request and callback carries it as `c=` in the gateway signature: read it from the verified `Vanguard-Signature`, never from a header.
+
 ## Reaching the Gateway
 
 Hero calls one Kong URL. On Railway, reach Vanguard through the proxy directory instead, so calls stay in the caller's region and skip stopped instances:
