@@ -125,6 +125,18 @@ mod key_refetch {
     }
 }
 
+#[tokio::test]
+async fn build_metadata_is_not_part_of_the_signed_version() {
+    // Admin stores `1.8.0+build.7` as `1.8.0`, the version Vanguard signs.
+    let admin = SigningAdmin::start(vec![TestSigner::rfc8032().published()]).await;
+    let verifier = admin
+        .verifier("orders", "1.8.0+build.7", "orders-7f9c", &[])
+        .await;
+    let request = signed_get(&TestSigner::rfc8032(), "/orders/admin", 0);
+    let verified = verifier.verify(&request.into_parts().0).await.unwrap();
+    assert_eq!(verified.version, "1.8.0");
+}
+
 mod layer {
     use super::*;
 

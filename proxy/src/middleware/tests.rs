@@ -199,6 +199,8 @@ mod chain {
                     256 * 1024,
                     "the body streamed upstream"
                 );
+                // The signature covers the head only: no body line for a forward.
+                crate::signing::testing::verify_described(&reply.body);
 
                 let received = callback.received.borrow();
                 assert_eq!(received.len(), 1);
