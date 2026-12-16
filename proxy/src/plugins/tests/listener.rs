@@ -254,7 +254,8 @@ async fn probe(proxy: SocketAddr, upstream: SocketAddr) -> TestResult {
         "Kong's error body"
     );
 
-    // ip-restriction sees the socket peer; cors (priority 2000) still decorates the 403.
+    // ip-restriction sees the socket peer, as no proxy is trusted here; cors (priority 2000)
+    // still decorates the 403.
     let denied = client
         .send(get("/denied").header("origin", "https://app.example"))
         .await?;

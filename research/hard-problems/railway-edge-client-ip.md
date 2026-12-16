@@ -8,7 +8,7 @@
 
 - Railway's official [Specs & Limits](https://docs.railway.com/networking/public-networking/specs-and-limits.md) page (read 2026-12-17) lists the request headers the edge sets: `X-Real-IP` "for identifying client's remote IP", `X-Forwarded-Proto` (always `https`) and `X-Forwarded-Host`. It does not mention `X-Forwarded-For`, does not say whether client copies are replaced, and lists no edge source addresses or ranges.
 - [Edge Networking](https://docs.railway.com/networking/edge-networking) describes the edge proxy terminating TLS and adding headers, without addresses.
-- Requests to `*.railway.internal` skip the edge. Any service in the environment can then send any forwarding header, so a trust list must never cover private-network callers.
+- Internal callers reach Vanguard over the private network (`design.md`, Deployment Rule) and can send any forwarding header, so a trust list must never cover the addresses they connect from.
 - Vanguard reads only `X-Forwarded-For`, never `X-Real-IP` (`trusted-client-ip` design, Decision 8 and Kong differences).
 
 ## Unverified (forum replies, some conflicting)

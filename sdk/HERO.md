@@ -161,7 +161,7 @@ A consumer lists the names it wants, in order, in `ServiceRules::middleware` (at
 
 Kong set `X-Forwarded-For` (appending its peer) and `X-Real-IP` on every upstream request. Vanguard sets neither, and changes no forwarding header: an app receives `X-Forwarded-For`, `X-Real-IP` and `Forwarded` exactly as the client and any balancer sent them, so their values are client-controlled. Hero reads none of them today; keep it that way.
 
-The client IP to trust is the one Vanguard determined: the TCP peer, or, when the peer is a balancer listed in the gateway's `VANGUARD_TRUSTED_IPS`, the client address that balancer forwarded. A middleware callback carries it as `client_ip`, and every request and callback carries it as `c=` in the gateway signature: read it from the verified `Vanguard-Signature`, never from a header.
+The client IP to trust is the one Vanguard determined: the TCP peer, or, when the peer is a balancer listed in the gateway's `VANGUARD_TRUSTED_IPS`, the client address that balancer forwarded. A middleware callback carries it as `client_ip`, and with gateway signing (part of this release) every request and callback carries it as `c=` in the gateway signature: read it from the verified `Vanguard-Signature`, never from a header.
 
 ## Reaching the Gateway
 
