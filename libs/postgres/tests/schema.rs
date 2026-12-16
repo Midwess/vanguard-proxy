@@ -415,3 +415,28 @@ async fn deregister_removes_one_replica_id_from_the_given_services() -> Result<(
     tx.rollback().await?;
     Ok(())
 }
+
+#[tokio::test]
+#[ignore = "requires a migrated PostgreSQL instance; set DATABASE_URL"]
+async fn middleware_bindings_are_gone_after_the_migration() -> Result<(), Box<dyn Error>> {
+    use sea_orm_migration::{MigratorTrait, SchemaManager};
+    use vanguard_postgres::migrations::Migrator;
+
+    env::var("DATABASE_URL")?;
+    let db = connect(&DatabaseConfig::from_env()?).await?;
+    let applied: Vec<String> = Migrator::get_applied_migrations(&db)
+        .await?
+        .iter()
+        .map(|migration| migration.name().to_owned())
+        .collect();
+    assert!(
+        applied.contains(&"m20261216_000003_drop_middleware_bindings".to_owned()),
+        "{applied:?}"
+    );
+    assert!(
+        !SchemaManager::new(&db)
+            .has_table("middleware_bindings")
+            .await?
+    );
+    Ok(())
+}

@@ -15,7 +15,6 @@ base64 = "0.22"
 bytes = "1"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 fastrand = "2"
-getrandom = "0.3"
 http-body-util = "0.1"
 hyper = { version = "1", default-features = false, features = ["client", "http1"] }
 hyper-rustls = { version = "0.27", default-features = false, features = ["http1", "ring", "tls12"] }
@@ -33,7 +32,6 @@ thiserror = "2"
 tokio = { version = "1", default-features = false, features = ["macros", "net", "sync", "time"] }
 tokio-util = { version = "0.7", default-features = false, features = ["rt"] }
 ulid = "3"
-url = "2"
 webpki-roots = "1"
 x509-parser = "0.18"
 vanguard-config = { path = "../libs/config" }

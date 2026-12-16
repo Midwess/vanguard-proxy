@@ -324,3 +324,30 @@ async fn a_name_only_an_outdated_version_declares_is_free() -> TestResult {
     })
     .await
 }
+
+#[tokio::test]
+#[ignore = "requires a migrated PostgreSQL instance; set DATABASE_URL"]
+async fn the_binding_endpoints_are_gone() -> TestResult {
+    with_admin(async |admin| {
+        let service = admin.service().await;
+        let binding = json!({"callback_url": "http://auth.internal:9000/", "timeout_ms": 500});
+        for (method, path, body) in [
+            (Method::GET, "middleware", None),
+            (Method::PUT, "middleware", Some(binding.clone())),
+            (
+                Method::PATCH,
+                "middleware",
+                Some(json!({"timeout_ms": 600})),
+            ),
+            (Method::DELETE, "middleware", None),
+            (Method::POST, "middleware/secret", None),
+        ] {
+            let (status, body) = admin
+                .call(method.clone(), &format!("/services/{service}/{path}"), body)
+                .await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{method} {path}: {body}");
+            assert_eq!(body, json!({"message": "not found"}));
+        }
+    })
+    .await
+}

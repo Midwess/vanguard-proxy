@@ -1,5 +1,4 @@
 mod caller_groups;
-mod middleware;
 mod plugins;
 mod proxy_instances;
 mod replica_groups;
@@ -24,7 +23,6 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::json;
 use std::{collections::HashSet, future::Ready, hash::Hash};
 use ulid::Ulid;
-use url::Url;
 
 pub(crate) struct AdminState {
     pub(crate) db: DatabaseConnection,
@@ -68,7 +66,6 @@ pub(crate) fn configure(config: &mut web::ServiceConfig) {
     replica_groups::configure(config);
     replicas::configure(config);
     caller_groups::configure(config);
-    middleware::configure(config);
     plugins::configure(config);
     versions::configure(config);
     proxy_instances::configure(config);
@@ -294,23 +291,6 @@ fn id(value: &str) -> Result<Ulid> {
         return Err(Error::BadRequest("expected a canonical ULID"));
     }
     Ok(id)
-}
-
-fn endpoint(value: &str, schemes: &[&str]) -> Result<String> {
-    let invalid =
-        Error::BadRequest("expected a supported endpoint URL without credentials or a fragment");
-    let url = Url::parse(value).map_err(|_| invalid)?;
-    if !schemes.contains(&url.scheme())
-        || url.host().is_none()
-        || !url.username().is_empty()
-        || url.password().is_some()
-        || url.fragment().is_some()
-    {
-        return Err(Error::BadRequest(
-            "expected a supported endpoint URL without credentials or a fragment",
-        ));
-    }
-    Ok(url.into())
 }
 
 fn unique<T: Eq + Hash>(values: impl IntoIterator<Item = T>, message: &'static str) -> Result<()> {

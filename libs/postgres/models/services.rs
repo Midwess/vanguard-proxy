@@ -18,8 +18,6 @@ pub struct Model {
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
 pub enum Relation {
-    #[sea_orm(has_one = "super::middleware_bindings::Entity")]
-    MiddlewareBindings,
     #[sea_orm(has_many = "super::plugins::Entity")]
     Plugins,
     #[sea_orm(has_many = "super::replicas::Entity")]
@@ -34,12 +32,6 @@ pub enum Relation {
         on_delete = "NoAction"
     )]
     ServiceVersions,
-}
-
-impl Related<super::middleware_bindings::Entity> for Entity {
-    fn to() -> RelationDef {
-        Relation::MiddlewareBindings.def()
-    }
 }
 
 impl Related<super::plugins::Entity> for Entity {
