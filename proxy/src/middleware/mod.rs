@@ -191,6 +191,8 @@ pub async fn response(
 }
 
 #[cfg(test)]
+mod e2e_tests;
+#[cfg(test)]
 mod sdk_tests;
 #[cfg(test)]
 pub(crate) mod testing;
