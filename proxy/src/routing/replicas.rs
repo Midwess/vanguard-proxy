@@ -133,7 +133,7 @@ impl Destination {
 /// One registered replica of a service.
 #[derive(Debug)]
 pub struct Replica {
-    /// The caller-supplied replica ULID.
+    /// The client-chosen replica ID: the same app instance has the same ID in every service.
     pub id: Box<str>,
     pub weight: u32,
     pub destination: Destination,
