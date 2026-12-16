@@ -47,6 +47,8 @@ struct Options {
     tls: Option<(TlsConnector, ServerName<'static>)>,
     /// A new connection, and TLS handshake, for every HTTP/1.1 request.
     reconnect: bool,
+    /// Opens `connections`, sends one request on each, then keeps them idle this long.
+    hold: Option<Duration>,
 }
 
 #[derive(Default)]
@@ -95,7 +97,7 @@ async fn main() {
 
 const USAGE: &str = "usage: vanguard-loadgen --url URL [--method GET] [--connections 32] [--streams 1] \
 [--duration 10] [--warmup 2] [--http2] [--body-bytes 0] [--header 'name: value']... \
-[--ca CA.pem] [--connect HOST:PORT] [--reconnect]";
+[--ca CA.pem] [--connect HOST:PORT] [--reconnect] [--hold SECONDS]";
 
 fn parse(mut args: impl Iterator<Item = String>) -> Result<Options, String> {
     let mut url = None;
@@ -112,6 +114,7 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Options, String> {
         connect: String::new(),
         tls: None,
         reconnect: false,
+        hold: None,
     };
     let mut ca = None;
     let mut connect = None;
@@ -139,6 +142,7 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Options, String> {
             "--ca" => ca = Some(value()?),
             "--connect" => connect = Some(value()?),
             "--reconnect" => options.reconnect = true,
+            "--hold" => options.hold = Some(Duration::from_secs(number(&value()?)? as u64)),
             other => return Err(format!("unknown flag {other}")),
         }
     }
@@ -192,6 +196,9 @@ fn number(value: &str) -> Result<usize, String> {
 }
 
 async fn run(options: Options) -> Result<(), BoxError> {
+    if let Some(hold) = options.hold {
+        return hold_idle(&options, hold).await;
+    }
     let options = std::sync::Arc::new(options);
     let start = Instant::now();
     let record_from = start + options.warmup;
@@ -210,6 +217,41 @@ async fn run(options: Options) -> Result<(), BoxError> {
     Ok(())
 }
 
+/// Idle keep-alive connections: each sends one request and reads the whole response, then
+/// stays open without traffic. Prints `held=N` once every connection has answered, so a
+/// script can sample the server's memory, and closes them all after `hold`.
+async fn hold_idle(options: &Options, hold: Duration) -> Result<(), BoxError> {
+    use std::io::Write;
+    let request = RequestTemplate::new(options);
+    // The senders keep their connections open until dropped.
+    let (mut h1_open, mut h2_open) = (Vec::new(), Vec::new());
+    let mut statuses = BTreeMap::<u16, u64>::new();
+    for _ in 0..options.connections {
+        let io = TokioIo::new(open_stream(options).await?);
+        let status = if options.http2 {
+            let (mut sender, connection) = http2::handshake(TokioExecutor::new(), io).await?;
+            tokio::spawn(connection);
+            let status = request.send_h2(&mut sender).await?;
+            h2_open.push(sender);
+            status
+        } else {
+            let (mut sender, connection) = http1::handshake(io).await?;
+            tokio::spawn(connection);
+            let status = request.send_h1(&mut sender).await?;
+            h1_open.push(sender);
+            status
+        };
+        *statuses.entry(status.as_u16()).or_default() += 1;
+    }
+    let statuses: Vec<String> = statuses.iter().map(|(s, n)| format!("{s}={n}")).collect();
+    let held = h1_open.len() + h2_open.len();
+    println!("held={held} statuses {}", statuses.join(" "));
+    std::io::stdout().flush()?;
+    tokio::time::sleep(hold).await;
+    drop((h1_open, h2_open));
+    Ok(())
+}
+
 /// `ring`, like the gateway, offering X25519 first but listing P-256 and P-384 too, the
 /// way OpenSSL and browser clients do.
 #[allow(deprecated)]
@@ -225,7 +267,7 @@ fn ring_provider() -> Arc<rustls::crypto::CryptoProvider> {
 trait Stream: AsyncRead + AsyncWrite + Unpin + Send {}
 impl<T: AsyncRead + AsyncWrite + Unpin + Send> Stream for T {}
 
-async fn open(options: &Options) -> Result<Box<dyn Stream>, BoxError> {
+async fn open_stream(options: &Options) -> Result<Box<dyn Stream>, BoxError> {
     let stream = TcpStream::connect(&options.connect).await?;
     stream.set_nodelay(true)?;
     Ok(match &options.tls {
@@ -244,7 +286,7 @@ async fn drive_connection(
     while Instant::now() < deadline {
         // With `--reconnect`, connecting and the TLS handshake count in the latency.
         let opened = Instant::now();
-        let stream = match open(options).await {
+        let stream = match open_stream(options).await {
             Ok(stream) => stream,
             Err(_) => {
                 samples.errors += 1;
