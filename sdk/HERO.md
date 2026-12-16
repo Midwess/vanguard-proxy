@@ -79,6 +79,8 @@ The gateway and `vanguard-sdk` 0.2 are released together; SDK 0.1 clients are no
 2. Then deploy each app with SDK 0.2. Its first registration of a version above `0.0.0` becomes current and replaces the migrated rules, and instances still on `0.0.0` become `outdated`. An app that verifies gateway signatures before every gateway instance is on the new release refuses the requests an old instance sends unsigned (`401`).
 3. Before that deploy, map `is_public` as below: every public route must list `Listener::ProxyTls`, because a route registered without listeners is internal only.
 
+The gateway image now starts one proxy worker per CPU the container gets (at most 32) instead of one. A container without a CPU quota gets every host CPU, so set `VANGUARD_PROXY_WORKERS` on the gateway service to the cores it should use. `VANGUARD_PROXY_WORKERS=1` keeps the single-core memory footprint, and is the setting for exact per-instance `rate-limiting` limits: with `policy: local` each worker counts on its own, so an instance allows up to `workers × limit` per window. Hero configures no `rate-limiting` today.
+
 ## `GatewayService`
 
 | Hero field | Vanguard |

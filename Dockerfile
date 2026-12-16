@@ -57,6 +57,9 @@ FROM gcr.io/distroless/cc-${DISTROLESS}:nonroot
 COPY --from=builder /build/target/release/vanguard-proxy /build/target/release/migrate /usr/local/bin/
 # The gateway defaults to loopback; a container must listen on every interface. "[::]"
 # accepts IPv4 as well and suits Railway's IPv6 private network.
+# It starts one proxy worker per CPU the container gets (at most 32). Without a CPU quota
+# that is every host CPU: set VANGUARD_PROXY_WORKERS to override it; 1 keeps the
+# single-core footprint and exact per-instance local rate limits.
 ENV VANGUARD_PROXY_ADDR="[::]:8000" \
     VANGUARD_ADMIN_ADDR="[::]:8001" \
     VANGUARD_TLS_ADDR="[::]:8443"

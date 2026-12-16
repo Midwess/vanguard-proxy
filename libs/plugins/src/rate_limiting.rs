@@ -7,7 +7,11 @@
 //!
 //! Intentional differences:
 //! - Only the `local` policy exists, and it counts per gateway worker; `redis` and
-//!   `cluster` are rejected.
+//!   `cluster` are rejected. Kong counts per node. A gateway starts one worker per CPU
+//!   unless `VANGUARD_PROXY_WORKERS` says otherwise, so one instance allows up to
+//!   `workers x limit` requests per window, depending on how a client's connections
+//!   spread over the workers. Set `VANGUARD_PROXY_WORKERS=1` for exact per-instance
+//!   limits (`research/hard-problems/rate-limiting-across-workers.md`).
 //! - Vanguard has no consumers or credentials, so `consumer` (the default) and
 //!   `credential` limit by client IP, which is Kong's fallback when no consumer is known.
 //!   The client IP is the resolved one (Kong's `get_forwarded_ip()`): the socket peer, or
