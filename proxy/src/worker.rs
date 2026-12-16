@@ -14,6 +14,16 @@ use tokio::{
     task::LocalSet,
 };
 use tokio_util::sync::CancellationToken;
+use vanguard_config::TrustedProxies;
+
+/// Immutable settings every worker shares.
+#[derive(Clone)]
+pub struct WorkerSettings {
+    /// Trust for `https` and `grpcs` replicas.
+    pub upstream_tls: Arc<UpstreamTls>,
+    /// Proxies whose `X-Forwarded-For` names the client (`VANGUARD_TRUSTED_IPS`).
+    pub trusted_proxies: Arc<TrustedProxies>,
+}
 
 /// Configuration each worker follows: routing snapshots and resolved replica addresses.
 #[derive(Clone)]
@@ -47,7 +57,7 @@ impl Workers {
         &mut self,
         socket: StdListener,
         https: Option<HttpsListener>,
-        upstream_tls: Arc<UpstreamTls>,
+        settings: WorkerSettings,
         count: usize,
         updates: Updates,
         stop: &CancellationToken,
@@ -62,7 +72,7 @@ impl Workers {
         for index in 0..count {
             let socket = socket.try_clone()?;
             let https = https.as_ref().map(HttpsListener::try_clone).transpose()?;
-            let upstream_tls = Arc::clone(&upstream_tls);
+            let settings = settings.clone();
             let updates = updates.clone();
             let stop = stop.clone();
             let limit = budget / count + usize::from(index < budget % count);
@@ -70,7 +80,7 @@ impl Workers {
             thread::Builder::new()
                 .name(format!("vanguard-proxy-{index}"))
                 .spawn(move || {
-                    let result = run(socket, https, upstream_tls, updates, stop, limit);
+                    let result = run(socket, https, settings, updates, stop, limit);
                     let _ = done.send(result);
                 })?;
             self.exits.push(result);
@@ -100,7 +110,7 @@ impl Workers {
 fn run(
     socket: StdListener,
     https: Option<HttpsListener>,
-    upstream_tls: Arc<UpstreamTls>,
+    settings: WorkerSettings,
     mut updates: Updates,
     stop: CancellationToken,
     limit: usize,
@@ -116,8 +126,12 @@ fn run(
         };
         let router = Router::new(Arc::clone(&updates.snapshots.borrow_and_update()));
         router.replace_addresses(Arc::clone(&updates.addresses.borrow_and_update()));
-        router.replace_upstream_tls(upstream_tls);
-        let pipeline = Rc::new(RequestPipeline::new(router.clone()).map_err(io::Error::other)?);
+        router.replace_upstream_tls(settings.upstream_tls);
+        let pipeline = Rc::new(
+            RequestPipeline::new(router.clone())
+                .map_err(io::Error::other)?
+                .with_trusted_proxies(settings.trusted_proxies),
+        );
         log::debug!(event = "proxy.worker_started", worker = thread::current().name().unwrap_or("proxy"), connection_limit = limit; "proxy worker started");
         let cleartext = http::serve(
             socket,

@@ -8,7 +8,7 @@ use super::exchange::{
 use hyper::Version;
 use log::kv::{self, Key, Value};
 use sec::Read;
-use std::time::Instant;
+use std::{net::IpAddr, time::Instant};
 
 /// Client-supplied correlation IDs are logged up to this many bytes.
 const MAX_CORRELATION_ID: usize = 128;
@@ -52,6 +52,8 @@ pub async fn complete(
         correlation_id,
         protocol: protocol(head.version()),
         method: head.method().as_str(),
+        client_ip: head.client_ip(),
+        peer: head.peer(),
         route,
         status: response.status.as_u16(),
         grpc_status: termination.grpc_status(),
@@ -67,6 +69,10 @@ struct CompletionRecord<'a> {
     correlation_id: Option<&'a str>,
     protocol: &'static str,
     method: &'a str,
+    /// The resolved client IP and the TCP peer, both canonical; equal unless a trusted
+    /// proxy forwarded the client's address.
+    client_ip: IpAddr,
+    peer: IpAddr,
     route: Option<RouteFields<'a>>,
     status: u16,
     grpc_status: Option<u32>,
@@ -96,6 +102,8 @@ impl kv::Source for CompletionRecord<'_> {
         }
         visitor.visit_pair(Key::from("protocol"), Value::from(self.protocol))?;
         visitor.visit_pair(Key::from("method"), Value::from(self.method))?;
+        visitor.visit_pair(Key::from("client_ip"), Value::from_display(&self.client_ip))?;
+        visitor.visit_pair(Key::from("peer"), Value::from_display(&self.peer))?;
         if let Some(route) = &self.route {
             if let Some(group) = route.caller_group {
                 visitor.visit_pair(Key::from("caller_group"), Value::from(group))?;

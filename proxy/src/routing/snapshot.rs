@@ -304,10 +304,12 @@ impl Snapshot {
         self.routes.len()
     }
 
+    /// The first route matching the request on `listener`. Caller groups match
+    /// `client_ip`, the request's resolved client IP.
     pub fn select(
         self: &Arc<Self>,
         request: &request::Parts,
-        peer: IpAddr,
+        client_ip: IpAddr,
         listener: Listener,
     ) -> Option<SelectedRoute> {
         let host = request.uri.authority().map(Authority::as_str).or_else(|| {
@@ -316,11 +318,11 @@ impl Snapshot {
                 .get(header::HOST)
                 .and_then(|host| host.to_str().ok())
         });
-        let peer = peer.to_canonical();
+        let client_ip = client_ip.to_canonical();
         let caller_group = self
             .networks
             .iter()
-            .find(|(network, _)| network.contains(peer))
+            .find(|(network, _)| network.contains(client_ip))
             .map(|(_, group)| *group);
         let index = self.routes.iter().position(|route| {
             route.listeners & listener.bit() != 0 && route.matches(request, host, caller_group)

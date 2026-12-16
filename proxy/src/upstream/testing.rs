@@ -141,8 +141,10 @@ async fn describe(request: Request<hyper::body::Incoming>) -> Response<Described
         .await
         .map(|b| b.to_bytes())
         .unwrap_or_default();
-    // Repeated headers are reported joined with ", ".
+    // Repeated headers are reported joined with ", " in `headers`, and line by line, in
+    // the order received, in `header_lines`.
     let mut headers = serde_json::Map::new();
+    let mut header_lines = serde_json::Map::new();
     for name in head.headers.keys() {
         let values: Vec<&str> = head
             .headers
@@ -151,12 +153,14 @@ async fn describe(request: Request<hyper::body::Incoming>) -> Response<Described
             .map(|value| value.to_str().unwrap_or("<binary>"))
             .collect();
         headers.insert(name.as_str().to_owned(), values.join(", ").into());
+        header_lines.insert(name.as_str().to_owned(), values.into());
     }
     let description = serde_json::json!({
         "method": head.method.as_str(),
         "uri": head.uri.to_string(),
         "version": format!("{:?}", head.version),
         "headers": headers,
+        "header_lines": header_lines,
         "body_bytes": body.len(),
     });
     let mut frames = vec![Ok(Frame::data(Bytes::from(description.to_string())))];

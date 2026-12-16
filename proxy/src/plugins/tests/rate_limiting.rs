@@ -1,7 +1,7 @@
 //! Adapted from Kong 3.9.5 `spec/03-plugins/23-rate-limiting/04-access_spec.lua`, with a
 //! fixed clock so window boundaries cannot make results flaky.
 
-use super::{PluginRow, gateway};
+use super::{PluginRow, gateway, gateway_trusting};
 use crate::{
     pipeline::{RequestPipeline, exchange::Client},
     plugins::rate_limiting::RateCounters,
@@ -23,6 +23,13 @@ struct Reply {
 
 fn limited(rows: Vec<PluginRow<'_>>) -> Rc<RequestPipeline> {
     let gateway = gateway(rows);
+    set_clock(&gateway, NOW_MS);
+    gateway
+}
+
+/// Like `limited`, trusting balancers in `10.0.0.0/8` to forward the client IP.
+fn limited_behind_balancers(rows: Vec<PluginRow<'_>>) -> Rc<RequestPipeline> {
+    let gateway = gateway_trusting(rows, "10.0.0.0/8");
     set_clock(&gateway, NOW_MS);
     gateway
 }
@@ -239,6 +246,61 @@ async fn a_configuration_reload_keeps_the_counters() {
     call(&gateway, "/a", "192.0.2.1", &[]).await;
     assert_eq!(
         call(&gateway, "/a", "192.0.2.1", &[]).await.status,
+        StatusCode::TOO_MANY_REQUESTS
+    );
+}
+
+#[tokio::test]
+async fn clients_behind_one_trusted_balancer_have_their_own_counters() {
+    for config in [
+        json!({"minute": 1}),
+        // The header fallback is the client IP too.
+        json!({"minute": 1, "limit_by": "header", "header_name": "x-api-key"}),
+    ] {
+        let gateway = limited_behind_balancers(on_route(config.clone()));
+        let first = [("x-forwarded-for", "203.0.113.7")];
+        let second = [("x-forwarded-for", "203.0.113.8")];
+        assert_eq!(
+            call(&gateway, "/a", "10.0.0.5", &first).await.status,
+            StatusCode::OK,
+            "{config}"
+        );
+        assert_eq!(
+            call(&gateway, "/a", "10.0.0.5", &second).await.status,
+            StatusCode::OK,
+            "{config}"
+        );
+        assert_eq!(
+            call(&gateway, "/a", "10.0.0.5", &first).await.status,
+            StatusCode::TOO_MANY_REQUESTS,
+            "{config}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn spoofed_addresses_from_an_untrusted_peer_share_its_counter() {
+    let gateway = limited_behind_balancers(on_route(json!({"minute": 1})));
+    assert_eq!(
+        call(
+            &gateway,
+            "/a",
+            "198.51.100.9",
+            &[("x-forwarded-for", "203.0.113.7")]
+        )
+        .await
+        .status,
+        StatusCode::OK
+    );
+    assert_eq!(
+        call(
+            &gateway,
+            "/a",
+            "198.51.100.9",
+            &[("x-forwarded-for", "203.0.113.8")]
+        )
+        .await
+        .status,
         StatusCode::TOO_MANY_REQUESTS
     );
 }

@@ -5,7 +5,7 @@ use super::testing::{Provider, declaration};
 use crate::{
     pipeline::log::take_records,
     upstream::{
-        forward_tests::{Setup, base, get, send},
+        forward_tests::{Setup, base, get, send, send_from},
         testing::{Speaks, TestUpstream},
     },
 };
@@ -183,6 +183,45 @@ mod chain {
 
                 let record = take_records().pop().expect("a completion record");
                 assert!(record.contains_key("middleware_us"), "{record:?}");
+            })
+            .await;
+    }
+
+    #[tokio::test]
+    async fn every_callback_carries_the_resolved_client_ip() {
+        LocalSet::new()
+            .run_until(async {
+                let upstream = TestUpstream::start(Speaks::Http1, Duration::ZERO).await;
+                let audit = Callback::approving().await;
+                let auth = Callback::approving().await;
+                let gateway = Setup {
+                    trusted_proxies: vanguard_config::TrustedProxies::parse("10.0.0.0/8").unwrap(),
+                    ..Setup::to(base(&upstream, "http")).with_chain(
+                        &["auth", "audit"],
+                        vec![
+                            Provider::new("audit-svc", "audit", [audit.url()]),
+                            Provider::new("identity", "auth", [auth.url()]),
+                        ],
+                    )
+                }
+                .gateway();
+                // A dual-stack listener reports the IPv4 balancer as a mapped address.
+                let balancer = crate::pipeline::exchange::Client::from(
+                    "::ffff:10.0.0.5".parse::<std::net::IpAddr>().unwrap(),
+                );
+                let request = Request::builder()
+                    .uri("/r")
+                    .header("host", "client.example")
+                    .header("x-forwarded-for", "198.51.100.9, ::ffff:203.0.113.7")
+                    .body(Bytes::new())
+                    .unwrap();
+                let reply = send_from(&gateway, request, balancer).await;
+                assert_eq!(reply.status, StatusCode::OK, "{:?}", reply.body);
+                for callback in [&auth, &audit] {
+                    let received = callback.received.borrow();
+                    assert_eq!(received.len(), 1);
+                    assert_eq!(received[0].body["client_ip"], "203.0.113.7");
+                }
             })
             .await;
     }

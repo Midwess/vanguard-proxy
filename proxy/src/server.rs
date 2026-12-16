@@ -2,6 +2,9 @@
 
 mod body;
 mod calendar;
+mod client_ip;
+#[cfg(test)]
+mod client_ip_tests;
 #[cfg(test)]
 mod conformance;
 #[cfg(test)]
@@ -90,6 +93,8 @@ struct Gateway {
     https: Option<Https>,
     /// Trust for `https` and `grpcs` replicas, shared by every worker.
     upstream_tls: Arc<upstream::tls::UpstreamTls>,
+    /// Proxies whose `X-Forwarded-For` names the client, shared by every worker.
+    trusted_proxies: Arc<vanguard_config::TrustedProxies>,
     /// This instance's row in the proxy instance registry, when it registers.
     registry: Option<Registry>,
     workers: usize,
@@ -128,6 +133,7 @@ impl Gateway {
         Ok(Self {
             https,
             upstream_tls,
+            trusted_proxies: Arc::new(config.trusted_proxies.clone()),
             proxy: bind("proxy", config.proxy_addr).await?.into_std()?,
             admin: match config.admin_addr {
                 Some(addr) => Some(bind("admin", addr).await?),
@@ -189,6 +195,7 @@ impl Gateway {
         if let Some(https) = self.https_addr()? {
             log::info!(event = "gateway.https_start", https_addr:% = https; "HTTPS listener bound");
         }
+        log_trusted_proxies(&self.trusted_proxies);
         // Workers read the TLS configuration per connection; reloads replace it here.
         let (certificate_reloads, https) = match self.https {
             Some(Https {
@@ -234,7 +241,10 @@ impl Gateway {
                 if let Err(error) = workers.start(
                     self.proxy,
                     https,
-                    self.upstream_tls,
+                    worker::WorkerSettings {
+                        upstream_tls: self.upstream_tls,
+                        trusted_proxies: self.trusted_proxies,
+                    },
                     self.workers,
                     worker::Updates {
                         snapshots: updates,
@@ -311,6 +321,25 @@ impl Gateway {
 
         log::info!(event = "gateway.stop"; "gateway listeners stopped");
         Ok(())
+    }
+}
+
+/// Names the trusted proxies once at startup; nothing for the default empty list. A
+/// network with prefix length 0 lets every client of its family choose its client IP.
+fn log_trusted_proxies(trusted: &vanguard_config::TrustedProxies) {
+    if trusted.is_empty() {
+        return;
+    }
+    let networks = trusted
+        .networks()
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join(",");
+    if trusted.trusts_a_whole_family() {
+        log::warn!(event = "proxy.trusted_proxies", networks:% = networks; "a trusted network covers a whole address family; any client in it can choose its client IP");
+    } else {
+        log::info!(event = "proxy.trusted_proxies", networks:% = networks; "taking the client IP from X-Forwarded-For sent by these proxies");
     }
 }
 

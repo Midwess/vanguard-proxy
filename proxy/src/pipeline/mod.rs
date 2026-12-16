@@ -5,6 +5,8 @@
 
 pub(crate) mod balance;
 #[cfg(test)]
+mod client_ip_tests;
+#[cfg(test)]
 mod dispatch_timing;
 pub(crate) mod exchange;
 pub(crate) mod log;
@@ -19,6 +21,7 @@ pub use phase::Phase;
 
 use crate::{
     body::{Completion, OpenExchange, RequestBody, ResponseBody},
+    client_ip,
     routing::Router,
     tunnel::UpstreamUpgrade,
     upstream::{
@@ -38,6 +41,7 @@ use http_body_util::Full;
 use hyper::{Method, Request, Response, StatusCode};
 use sec::{Components, Orchestrator};
 use std::{cell::RefCell, mem, rc::Rc, sync::Arc, time::Instant};
+use vanguard_config::TrustedProxies;
 
 /// The built-in schedule. Handler order within a phase follows Kong plugin priorities.
 /// Tests substitute their own `Balance` handler to observe the upstream request.
@@ -90,10 +94,13 @@ pub struct RequestPipeline {
     schedule: Orchestrator,
     router: Router,
     ids: RequestIds,
+    /// Shared by every worker; empty unless `VANGUARD_TRUSTED_IPS` is set.
+    trusted_proxies: Arc<TrustedProxies>,
 }
 
 impl RequestPipeline {
-    /// Compiles the built-in schedule once per worker.
+    /// Compiles the built-in schedule once per worker. Trusts no proxy until
+    /// [`Self::with_trusted_proxies`].
     pub fn new(router: Router) -> sec::Result<Self> {
         let schedule = Orchestrator::new(self::schedule!(balance::select))?;
         Ok(Self::with_schedule(router, schedule))
@@ -104,6 +111,15 @@ impl RequestPipeline {
             schedule,
             router,
             ids: RequestIds::new(),
+            trusted_proxies: Arc::default(),
+        }
+    }
+
+    /// Takes the client IP from `X-Forwarded-For` when the TCP peer is one of these.
+    pub fn with_trusted_proxies(self, trusted_proxies: Arc<TrustedProxies>) -> Self {
+        Self {
+            trusted_proxies,
+            ..self
         }
     }
 
@@ -123,10 +139,16 @@ impl RequestPipeline {
     ) -> impl Future<Output = Response<Body>> + use<B> {
         let received = Instant::now();
         let (parts, body) = request.into_parts();
+        // Ingress order: the client IP comes first, from the headers exactly as received.
+        // Hop-by-hop headers are addressed to Vanguard, so an `X-Forwarded-For` the client
+        // lists in `Connection` still counts here. Anything that removes or changes request
+        // headers at ingress (gateway-signing's `Connection` and signature strip) must run
+        // after this line; `pipeline::client_ip_tests` pins the order.
+        let client_ip = client_ip::resolve(client.peer, &parts.headers, &self.trusted_proxies);
         let head_only = parts.method == Method::HEAD;
         let mut components = Components::default();
         components.insert_bundle((
-            RequestHead::new(parts, client, self.ids.next()),
+            RequestHead::new(parts, client, client_ip, self.ids.next()),
             MatchedRoute::default(),
             LocalResponse::default(),
             ResponseHead::default(),

@@ -23,12 +23,15 @@ use std::{
 /// logging.
 pub struct RequestHead {
     pub parts: request::Parts,
-    pub peer: IpAddr,
     pub listener: Listener,
     /// Changes plugins made to the upstream request beyond its method and headers.
     pub rewrite: UpstreamRewrite,
     /// The gateway's own ID for this request, for logs.
     pub id: RequestId,
+    /// Canonical; resolved once at ingress (`crate::client_ip`). Handlers only read it.
+    client_ip: IpAddr,
+    /// The TCP peer, canonical. Logged next to the client IP.
+    peer: IpAddr,
     method: Method,
     version: Version,
 }
@@ -82,7 +85,8 @@ pub struct UpstreamRewrite {
     pub host: Option<HeaderValue>,
 }
 
-/// Where a request came from: the client's address and the listener that accepted it.
+/// The TCP connection a request arrived on: its peer address and the listener that
+/// accepted it. The peer is the client IP only when it is not a trusted proxy.
 #[derive(Clone, Copy, Debug)]
 pub struct Client {
     pub peer: IpAddr,
@@ -100,18 +104,32 @@ impl From<IpAddr> for Client {
 }
 
 impl RequestHead {
-    pub fn new(parts: request::Parts, client: Client, id: RequestId) -> Self {
+    /// `client_ip` is the address `crate::client_ip::resolve` found for this request.
+    pub fn new(parts: request::Parts, client: Client, client_ip: IpAddr, id: RequestId) -> Self {
         let method = parts.method.clone();
         let version = parts.version;
         Self {
             parts,
-            peer: client.peer,
             listener: client.listener,
             rewrite: UpstreamRewrite::default(),
             id,
+            client_ip: client_ip.to_canonical(),
+            peer: client.peer.to_canonical(),
             method,
             version,
         }
+    }
+
+    /// The client IP every handler uses: caller groups, `ip-restriction`,
+    /// `rate-limiting`, the callback payload, logs and the gateway signature. The TCP
+    /// peer, unless the peer is a trusted proxy that forwarded the client's address.
+    pub fn client_ip(&self) -> IpAddr {
+        self.client_ip
+    }
+
+    /// The TCP peer, for logs only.
+    pub fn peer(&self) -> IpAddr {
+        self.peer
     }
 
     pub fn method(&self) -> &Method {

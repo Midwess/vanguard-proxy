@@ -195,22 +195,23 @@ pub async fn access(
     let Some(config) = matched.plugins().rate_limiting() else {
         return Ok(Flow::Continue);
     };
-    let peer = || Cow::Owned(head.peer.to_canonical().to_string());
+    // The resolved client IP, as Kong's `get_forwarded_ip()` fallback.
+    let client_ip = || Cow::Owned(head.client_ip().to_string());
     let identifier: Cow<'_, str> = match config.limit_by {
-        LimitBy::Ip | LimitBy::Consumer | LimitBy::Credential => peer(),
+        LimitBy::Ip | LimitBy::Consumer | LimitBy::Credential => client_ip(),
         LimitBy::Service => match matched.get() {
             Some(route) => Cow::Owned(route.matched().service.id.clone()),
-            None => peer(),
+            None => client_ip(),
         },
         LimitBy::Header => config
             .header_name
             .as_ref()
             .and_then(|name| head.headers().get(name))
             .and_then(|value| value.to_str().ok())
-            .map_or_else(peer, |value| Cow::Owned(value.to_owned())),
+            .map_or_else(client_ip, |value| Cow::Owned(value.to_owned())),
         LimitBy::Path => match &config.path {
             Some(path) if head.parts.uri.path() == &**path => Cow::Owned(path.to_string()),
-            _ => peer(),
+            _ => client_ip(),
         },
     };
 

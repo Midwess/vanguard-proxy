@@ -36,6 +36,8 @@ pub(crate) struct Setup {
     pub route_chain: Option<Vec<String>>,
     /// Middleware provider services.
     pub providers: Vec<crate::middleware::testing::Provider>,
+    /// Proxies whose `X-Forwarded-For` names the client; nobody by default.
+    pub trusted_proxies: vanguard_config::TrustedProxies,
 }
 
 impl Setup {
@@ -54,6 +56,7 @@ impl Setup {
             chain: Vec::new(),
             route_chain: None,
             providers: Vec::new(),
+            trusted_proxies: Default::default(),
         }
     }
 
@@ -126,7 +129,11 @@ impl Setup {
         if let Some(upstream_tls) = self.upstream_tls {
             router.replace_upstream_tls(upstream_tls);
         }
-        Rc::new(RequestPipeline::new(router).unwrap())
+        Rc::new(
+            RequestPipeline::new(router)
+                .unwrap()
+                .with_trusted_proxies(Arc::new(self.trusted_proxies)),
+        )
     }
 }
 
@@ -137,7 +144,16 @@ pub(crate) struct Reply {
 }
 
 pub(crate) async fn send(gateway: &Rc<RequestPipeline>, request: Request<Bytes>) -> Reply {
-    let response = gateway.handle(request, crate::fixtures::client()).await;
+    send_from(gateway, request, crate::fixtures::client()).await
+}
+
+/// Like [`send`], from a chosen TCP peer and listener.
+pub(crate) async fn send_from(
+    gateway: &Rc<RequestPipeline>,
+    request: Request<Bytes>,
+    client: crate::pipeline::exchange::Client,
+) -> Reply {
+    let response = gateway.handle(request, client).await;
     let status = response.status();
     let headers = response.headers().clone();
     let bytes = response.into_body().collect().await.unwrap().to_bytes();

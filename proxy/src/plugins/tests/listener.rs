@@ -1,8 +1,9 @@
 //! Each plugin through the real listener: a gateway bound to an ephemeral port, real TCP
 //! clients, and a local upstream. Complements the handler-level cases adapted from Kong
 //! 3.9.5 with what only the socket path shows: the client address the listener reports,
-//! answers sent before a body is read, streamed upstream bodies, h2 clients, and CORS on
-//! responses the gateway generates for upstream failures.
+//! the client IP a trusted proxy forwards, answers sent before a body is read, streamed
+//! upstream bodies, h2 clients, and CORS on responses the gateway generates for upstream
+//! failures.
 
 use crate::{
     Gateway, ProxyConfig,
@@ -16,6 +17,7 @@ use hyper_util::rt::{TokioExecutor, TokioIo};
 use serde_json::{Value, json};
 use std::{error::Error, net::SocketAddr, time::Duration};
 use tokio::{net::TcpStream, task::LocalSet, time::timeout};
+use vanguard_config::TrustedProxies;
 use vanguard_postgres::{
     models::{plugins, replica_group_memberships, replica_groups, replicas, routes, services},
     routing::SnapshotRows,
@@ -372,6 +374,146 @@ async fn plugins_work_through_the_real_listener() -> TestResult {
                 )
             })
             .await??;
+            Ok(())
+        })
+        .await
+}
+
+/// Routes `/office-web` (an HTTP/1.1 replica) and `/office.Rpc/` (an h2c gRPC replica),
+/// each allowing only clients in `203.0.113.0/24`.
+fn office_snapshot(web: SocketAddr, rpc: SocketAddr) -> Result<Snapshot, Box<dyn Error>> {
+    let mut rows = SnapshotRows {
+        revision: 1,
+        ..Default::default()
+    };
+    for (service, url, prefix) in [
+        ("web", format!("http://{web}/"), "/office-web"),
+        ("rpc", format!("grpc://{rpc}/"), "/office.Rpc/"),
+    ] {
+        rows.services.push(services::Model {
+            id: service.into(),
+            name: service.into(),
+            retries: 0,
+            ..crate::fixtures::service()
+        });
+        rows.replicas.push(replicas::Model {
+            service_id: service.into(),
+            id: format!("{service}-replica"),
+            ip: None,
+            url,
+            weight: 1,
+            ..crate::fixtures::replica()
+        });
+        rows.routes.push(routes::Model {
+            id: service.into(),
+            service_id: service.into(),
+            name: format!("office-{service}"),
+            path_prefix: Some(prefix.into()),
+            ..crate::fixtures::route()
+        });
+        rows.replica_groups.push(replica_groups::Model {
+            id: format!("{service}-group"),
+            service_id: service.into(),
+            route_id: service.into(),
+            name: service.into(),
+            priority: 0,
+        });
+        rows.memberships.push(replica_group_memberships::Model {
+            service_id: service.into(),
+            replica_id: format!("{service}-replica"),
+            replica_group_id: format!("{service}-group"),
+        });
+        rows.plugins.push(plugins::Model {
+            id: format!("{service}-ip-restriction"),
+            service_id: service.into(),
+            route_id: None,
+            name: "ip-restriction".into(),
+            config: json!({"allow": ["203.0.113.0/24"]}),
+            enabled: true,
+        });
+    }
+    Ok(Snapshot::compile(rows)?)
+}
+
+/// An HTTP/1.1 request and an h2c gRPC call from `127.0.0.1`, both forwarding
+/// `203.0.113.7`; their statuses.
+async fn forwarded_from_loopback(proxy: SocketAddr) -> Result<[StatusCode; 2], Box<dyn Error>> {
+    let mut client = Client::connect(proxy).await?;
+    let web = client
+        .send(get("/office-web").header("x-forwarded-for", "203.0.113.7"))
+        .await?;
+    let (mut h2, connection) = conn::http2::handshake(
+        TokioExecutor::new(),
+        TokioIo::new(TcpStream::connect(proxy).await?),
+    )
+    .await?;
+    tokio::task::spawn_local(connection);
+    let call = h2
+        .send_request(
+            Request::post("http://gateway.test/office.Rpc/Call")
+                .header("content-type", "application/grpc")
+                .header("te", "trailers")
+                .header("x-want-trailers", "1")
+                .header("x-forwarded-for", "203.0.113.7")
+                .body(Empty::<Bytes>::new())?,
+        )
+        .await?;
+    let rpc = call.status();
+    if rpc == StatusCode::OK {
+        let collected = call.into_body().collect().await?;
+        assert_eq!(
+            collected
+                .trailers()
+                .map(|trailers| trailers["grpc-status"].clone()),
+            Some("0".parse()?),
+            "the gRPC call reached its replica"
+        );
+    }
+    Ok([web.status, rpc])
+}
+
+#[tokio::test]
+async fn a_trusted_proxy_forwards_the_client_ip_through_the_real_listener() -> TestResult {
+    LocalSet::new()
+        .run_until(async {
+            let web = TestUpstream::start(Speaks::Http1, Duration::ZERO).await;
+            let rpc = TestUpstream::start(Speaks::H2c, Duration::ZERO).await;
+            for (list, expected) in [
+                ("127.0.0.1", StatusCode::OK),
+                // Nobody trusted: the client IP is the loopback peer, which is not allowed.
+                ("", StatusCode::FORBIDDEN),
+            ] {
+                let config = ProxyConfig {
+                    proxy_addr: ([127, 0, 0, 1], 0).into(),
+                    admin_addr: None,
+                    trusted_proxies: TrustedProxies::parse(list)?,
+                    ..ProxyConfig::default()
+                };
+                let gateway = Gateway::bind(&config).await?;
+                let proxy = gateway.proxy_addr()?;
+                let snapshot = office_snapshot(web.addr, rpc.addr)?;
+                let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+                let (_, statuses) = timeout(Duration::from_secs(10), async {
+                    tokio::try_join!(
+                        async {
+                            gateway
+                                .serve(snapshot, Default::default(), None, async {
+                                    let _ = stopped.await;
+                                    Ok(())
+                                })
+                                .await?;
+                            Ok::<(), Box<dyn Error>>(())
+                        },
+                        async {
+                            let result = forwarded_from_loopback(proxy).await;
+                            let _ = stop.send(());
+                            result
+                        },
+                    )
+                })
+                .await??;
+                assert_eq!(statuses, [expected; 2], "trusting [{list}]");
+            }
             Ok(())
         })
         .await

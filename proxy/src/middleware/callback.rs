@@ -101,7 +101,7 @@ impl<'a> CallbackRequest<'a> {
             authority,
             path: parts.uri.path_and_query().map_or("/", |path| path.as_str()),
             headers,
-            client_ip: head.peer,
+            client_ip: head.client_ip(),
             service: route.service.name.as_str(),
             route: route.route,
             request_id: head.id.to_string(),
