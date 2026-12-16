@@ -18,10 +18,10 @@ type TestResult = Result<(), Box<dyn Error>>;
 const SAMPLES: usize = 60;
 
 struct Fixture {
+    /// Registers the fixture's one replica under the client's replica ID.
     admin: AdminClient,
     service: String,
     host: String,
-    replica: String,
 }
 
 impl Fixture {
@@ -64,7 +64,6 @@ impl Fixture {
         self.admin
             .put_replica(
                 &self.service,
-                &self.replica,
                 &ReplicaDefinition {
                     destination: ReplicaDestination::url(url),
                     weight: 1,
@@ -151,10 +150,9 @@ async fn workers_follow_registrations_rollbacks_and_restarts() -> TestResult {
                 tokio::task::spawn_local(vanguard_admin::serve(admin_listener, admin_stop.clone()));
             let id = ulid::Ulid::generate().to_string().to_lowercase();
             let fixture = Fixture {
-                admin: AdminClient::new(&format!("http://{admin_addr}"))?,
+                admin: AdminClient::new(&format!("http://{admin_addr}"), &format!("e2e-{id}:0"))?,
                 service: format!("e2e-{id}"),
                 host: format!("e2e-{id}.test"),
-                replica: ulid::Ulid::generate().to_string(),
             };
 
             // Registered before any gateway runs: the first one starts from it.

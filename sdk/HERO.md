@@ -4,7 +4,9 @@ This guide maps each `GatewayService` and `GatewayRoute` field that Hero's Kong 
 
 ## Model
 
-Kong attaches the upstream URL to the service. Vanguard keeps the service and its routes in one definition (`put_service`), and registers replicas separately (`put_replica`). Each route forwards to the replicas in its replica groups, so give every route a group, then register the replica in the groups of the routes it serves:
+Kong attaches the upstream URL to the service. Vanguard keeps the service and its routes in one definition (`put_service`), and registers replicas separately (`put_replica`). Each route forwards to the replicas in its replica groups, so give every route a group, then register the replica in the groups of the routes it serves.
+
+Each app instance builds one `AdminClient` with its replica ID: 1 to 128 characters of `[A-Za-z0-9._:-]`, other than `.` and `..`. On Railway, use `RAILWAY_REPLICA_ID`; elsewhere a pod name or a ULID generated at startup works. The client registers the instance under that ID in every service, so one instance has one ID everywhere, and it sends the ID as `Vanguard-Replica-Id` on every admin request:
 
 ```rust
 use vanguard_sdk::{
@@ -12,7 +14,9 @@ use vanguard_sdk::{
     ServiceDefinition,
 };
 
-let admin = AdminClient::new("http://vanguard-admin:8001")?;
+let replica_id = std::env::var("RAILWAY_REPLICA_ID")?;
+// Fails with `Error::InvalidReplicaId` before sending anything if the ID is not usable.
+let admin = AdminClient::new("http://vanguard-admin:8001", &replica_id)?;
 let service = admin
     .put_service(
         "orders",
@@ -29,12 +33,10 @@ let service = admin
     )
     .await?;
 let group = service.group_id("orders-grpc", "default").expect("registered").to_owned();
-// A ULID that stays the same for this replica across restarts.
-let replica_ulid = "01JBEXAMPLEREPLICA00000000";
+// Registered as `PUT /services/orders/replicas/{replica_id}`.
 admin
     .put_replica(
         "orders",
-        &replica_ulid,
         &ReplicaDefinition {
             destination: ReplicaDestination::url("grpc://orders:50051/"),
             weight: 1,
@@ -51,7 +53,7 @@ admin
 | Hero field | Vanguard |
 |---|---|
 | `name` | The service name passed to `put_service` and every other call. |
-| `url` | A replica: `ReplicaDestination::url(url)` in `put_replica`, with a stable replica ULID and the IDs of the groups that serve the routes. `http`, `https`, `grpc`, and `grpcs` URLs are supported. To dial the registering host's own address instead, use `ReplicaDestination::DetectIp { port, protocol }`. |
+| `url` | A replica: `ReplicaDestination::url(url)` in `put_replica`, registered under the client's replica ID with the IDs of the groups that serve the routes. `http`, `https`, `grpc`, and `grpcs` URLs are supported. To dial the registering host's own address instead, use `ReplicaDestination::DetectIp { port, protocol }`. |
 | `routes` | `ServiceDefinition::routes`, the complete list (see below). |
 | `retries` | `ServiceDefinition::retries` (Kong's default, 5, when `None`). Vanguard retries connection attempts only, never a request that was sent. |
 | `connect_timeout`, `write_timeout`, `read_timeout` | `connect_timeout_ms`, `write_timeout_ms`, `read_timeout_ms` (default 60000). |
@@ -81,6 +83,17 @@ admin
 | `protocols` | Vanguard chooses the protocol from the request itself: HTTP/1.1 and HTTP/2 on both listeners, TLS on `8443`. `["https", "grpcs"]` corresponds to `listeners: vec![Listener::ProxyTls]`. |
 | `enable_grpc_web` | Not supported: Vanguard has no gRPC-Web plugin. |
 | `request_buffering`, `response_buffering` | Not needed: Vanguard always streams request and response bodies. |
+
+## Graceful Shutdown
+
+Hero leaves its Kong registration in place when an instance stops. With Vanguard, call `deregister()` while shutting down, after the instance stops accepting requests. It removes the instance's replica from every service in one change, so proxies stop sending it requests:
+
+```rust
+// `true` when registrations were removed, `false` when none were left.
+admin.deregister().await?;
+```
+
+An instance that crashes keeps its registrations. An operator lists them with `GET /replicas/{replica_id}` on the admin API and removes them with `DELETE /replicas/{replica_id}`.
 
 ## Middleware
 

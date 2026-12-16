@@ -12,20 +12,26 @@ use vanguard_sdk::{
 
 type TestResult = Result<(), Box<dyn Error>>;
 
-async fn with_admin(test: impl AsyncFnOnce(AdminClient) -> TestResult) -> TestResult {
+/// Serves the admin API and passes its URL to `test`.
+async fn with_admin_url(test: impl AsyncFnOnce(&str) -> TestResult) -> TestResult {
     env::var("DATABASE_URL")?;
     let listener = TcpListener::bind("127.0.0.1:0").await?;
-    let client = AdminClient::new(&format!("http://{}", listener.local_addr()?))?;
+    let url = format!("http://{}", listener.local_addr()?);
     let stop = CancellationToken::new();
     LocalSet::new()
         .run_until(async {
             let serving = tokio::task::spawn_local(vanguard_admin::serve(listener, stop.clone()));
-            let result = test(client).await;
+            let result = test(&url).await;
             stop.cancel();
             serving.await??;
             result
         })
         .await
+}
+
+/// Like [`with_admin_url`], with a client for a fresh app instance.
+async fn with_admin(test: impl AsyncFnOnce(AdminClient) -> TestResult) -> TestResult {
+    with_admin_url(async |url| test(AdminClient::new(url, &unique("web"))?).await).await
 }
 
 fn unique(prefix: &str) -> String {
@@ -65,11 +71,9 @@ async fn registers_a_service_end_to_end_without_admin_requests() -> TestResult {
         let again = admin.put_service(&name, &definition).await?;
         assert_eq!(again.group_id("checkout", "primary"), Some(group.as_str()));
 
-        let replica = ulid::Ulid::generate().to_string();
         let registered = admin
             .put_replica(
                 &name,
-                &replica,
                 &ReplicaDefinition {
                     destination: ReplicaDestination::url("https://replica.internal:8443/"),
                     weight: 3,
@@ -78,6 +82,7 @@ async fn registers_a_service_end_to_end_without_admin_requests() -> TestResult {
             )
             .await?;
         assert_eq!(registered["url"], "https://replica.internal:8443/");
+        assert_eq!(registered["id"], admin.replica_id());
 
         let plugin = admin
             .add_plugin(
@@ -149,6 +154,72 @@ async fn admin_rejections_carry_the_admin_message() -> TestResult {
                 assert!(!message.is_empty());
             }
             other => panic!("unexpected error: {other}"),
+        }
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+#[ignore = "requires a migrated PostgreSQL instance; set DATABASE_URL"]
+async fn admin_accepts_the_sdk_boundary_replica_ids() -> TestResult {
+    with_admin_url(async |url| {
+        let service = unique("orders");
+        let admin = AdminClient::new(url, &unique("web"))?;
+        admin
+            .put_service(&service, &ServiceDefinition::default())
+            .await?;
+        let base = unique("pod");
+        let longest = format!("{base}:{}", "a".repeat(127 - base.len()));
+        assert_eq!(longest.len(), 128);
+        for id in [longest.as_str(), "web-7f9c4:0", "..."] {
+            let instance = AdminClient::new(url, id)?;
+            let registered = instance
+                .put_replica(
+                    &service,
+                    &ReplicaDefinition {
+                        destination: ReplicaDestination::url("http://orders.internal:8080/"),
+                        weight: 1,
+                        group_ids: Vec::new(),
+                    },
+                )
+                .await?;
+            assert_eq!(registered["id"], id);
+            instance.delete_replica(&service).await?;
+        }
+        admin.delete_service(&service).await?;
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+#[ignore = "requires a migrated PostgreSQL instance; set DATABASE_URL"]
+async fn deregister_removes_the_instance_from_every_service() -> TestResult {
+    with_admin(async |admin| {
+        let services = [unique("orders"), unique("billing")];
+        for service in &services {
+            admin
+                .put_service(service, &ServiceDefinition::default())
+                .await?;
+            admin
+                .put_replica(
+                    service,
+                    &ReplicaDefinition {
+                        destination: ReplicaDestination::url("http://app.internal:8080/"),
+                        weight: 1,
+                        group_ids: Vec::new(),
+                    },
+                )
+                .await?;
+        }
+
+        assert!(admin.deregister().await?);
+        assert!(!admin.deregister().await?);
+        for service in &services {
+            // The services stay; only the instance's replicas went.
+            assert!(admin.get_service(service).await?.is_some());
+            admin.delete_service(service).await?;
         }
         Ok(())
     })

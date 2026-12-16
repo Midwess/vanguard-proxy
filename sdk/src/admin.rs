@@ -1,7 +1,11 @@
 //! A typed client for Vanguard's private admin API. Callers never write admin requests.
 
 use http_body_util::{BodyExt, Full};
-use hyper::{Method, Request, StatusCode, Uri, body::Bytes, header::CONTENT_TYPE};
+use hyper::{
+    Method, Request, StatusCode, Uri,
+    body::Bytes,
+    header::{CONTENT_TYPE, HeaderValue},
+};
 use hyper_util::{
     client::legacy::{Client, connect::HttpConnector},
     rt::TokioExecutor,
@@ -9,10 +13,17 @@ use hyper_util::{
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::Value;
 
+/// The request header that carries the client's replica ID.
+pub const REPLICA_ID_HEADER: &str = "vanguard-replica-id";
+
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
     #[error("invalid admin URL: {0}")]
     InvalidUrl(String),
+    #[error(
+        "invalid replica ID {0:?}: expected 1 to 128 characters of A-Z, a-z, 0-9, '.', '_', ':' or '-', other than \".\" and \"..\""
+    )]
+    InvalidReplicaId(String),
     #[error("admin request failed: {0}")]
     Transport(String),
     /// The admin API answered with an error; `message` is its explanation.
@@ -24,26 +35,45 @@ pub enum Error {
 
 pub type Result<T> = std::result::Result<T, Error>;
 
-/// A connection to the admin API, such as `http://vanguard-admin:8001`.
+/// A connection to the admin API, such as `http://vanguard-admin:8001`, on behalf of one
+/// app instance.
 #[derive(Clone)]
 pub struct AdminClient {
     base: String,
+    replica_id: Box<str>,
+    /// Built once from the validated ID; cloning shares its bytes.
+    replica_header: HeaderValue,
     client: Client<HttpConnector, Full<Bytes>>,
 }
 
 impl AdminClient {
-    pub fn new(base_url: &str) -> Result<Self> {
-        let base = base_url.trim_end_matches('/').to_owned();
+    /// `replica_id` names this app instance under every service it registers, for example
+    /// `RAILWAY_REPLICA_ID` or the pod name: 1 to 128 characters of `[A-Za-z0-9._:-]`,
+    /// other than `.` and `..`. It is validated here, after the URL; nothing is sent.
+    pub fn new(admin_url: &str, replica_id: &str) -> Result<Self> {
+        let base = admin_url.trim_end_matches('/').to_owned();
         let uri: Uri = base
             .parse()
-            .map_err(|_| Error::InvalidUrl(base_url.to_owned()))?;
+            .map_err(|_| Error::InvalidUrl(admin_url.to_owned()))?;
         if uri.scheme_str() != Some("http") || uri.authority().is_none() {
-            return Err(Error::InvalidUrl(base_url.to_owned()));
+            return Err(Error::InvalidUrl(admin_url.to_owned()));
         }
+        let invalid = || Error::InvalidReplicaId(replica_id.to_owned());
+        if !valid_replica_id(replica_id) {
+            return Err(invalid());
+        }
+        let replica_header = HeaderValue::from_str(replica_id).map_err(|_| invalid())?;
         Ok(Self {
             base,
+            replica_id: replica_id.into(),
+            replica_header,
             client: Client::builder(TokioExecutor::new()).build_http(),
         })
+    }
+
+    /// The replica ID this client registers and identifies itself with.
+    pub fn replica_id(&self) -> &str {
+        &self.replica_id
     }
 
     /// Registers or replaces a service and all of its routes in one transaction.
@@ -61,24 +91,33 @@ impl AdminClient {
         self.delete(&format!("/services/{name}")).await
     }
 
-    /// Registers or replaces a replica under its stable ID.
-    pub async fn put_replica(
-        &self,
-        service: &str,
-        replica_id: &str,
-        replica: &ReplicaDefinition,
-    ) -> Result<Value> {
+    /// Registers or replaces this instance's replica of `service`, under the client's
+    /// replica ID.
+    pub async fn put_replica(&self, service: &str, replica: &ReplicaDefinition) -> Result<Value> {
         self.call(
             Method::PUT,
-            &format!("/services/{service}/replicas/{replica_id}"),
+            &format!("/services/{service}/replicas/{}", self.replica_id),
             Some(replica),
         )
         .await
     }
 
-    pub async fn delete_replica(&self, service: &str, replica_id: &str) -> Result<()> {
-        self.delete(&format!("/services/{service}/replicas/{replica_id}"))
+    /// Removes this instance's replica of `service`.
+    pub async fn delete_replica(&self, service: &str) -> Result<()> {
+        self.delete(&format!("/services/{service}/replicas/{}", self.replica_id))
             .await
+    }
+
+    /// Removes this instance from every service it is registered under. Call it during
+    /// graceful shutdown. `Ok(false)` when admin had no registration for this replica ID.
+    pub async fn deregister(&self) -> Result<bool> {
+        let path = format!("/replicas/{}", self.replica_id);
+        let (status, bytes) = self.send(Method::DELETE, &path, None::<&()>).await?;
+        match status {
+            StatusCode::NO_CONTENT => Ok(true),
+            StatusCode::NOT_FOUND => Ok(false),
+            status => Err(rejected(status, &bytes)),
+        }
     }
 
     /// Enables a built-in plugin for the whole service, or for one of its routes.
@@ -172,7 +211,8 @@ impl AdminClient {
     ) -> Result<(StatusCode, Bytes)> {
         let mut request = Request::builder()
             .method(method)
-            .uri(format!("{}{path}", self.base));
+            .uri(format!("{}{path}", self.base))
+            .header(REPLICA_ID_HEADER, self.replica_header.clone());
         let body = match body {
             Some(body) => {
                 request = request.header(CONTENT_TYPE, "application/json");
@@ -199,6 +239,16 @@ impl AdminClient {
             .to_bytes();
         Ok((status, bytes))
     }
+}
+
+/// 1 to 128 bytes of `[A-Za-z0-9._:-]`, excluding `.` and `..` (dot segments in a path).
+/// Admin applies the same rule; this crate does not depend on admin, so it repeats it.
+fn valid_replica_id(value: &str) -> bool {
+    (1..=128).contains(&value.len())
+        && !matches!(value, "." | "..")
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b':' | b'-'))
 }
 
 fn rejected(status: StatusCode, body: &[u8]) -> Error {
