@@ -6,7 +6,7 @@
 //! when there is none, send, and hand the sender back (`checkin`). No `RefCell` borrow of
 //! the pool is held across an `await`.
 
-use super::{timeouts::WriteTimeout, tls::UpstreamTls};
+use super::{preamble::Preamble, timeouts::WriteTimeout, tls::UpstreamTls};
 use crate::{
     body::RequestBody,
     hello::{self, HelloTarget, SigningKey},
@@ -26,7 +26,7 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use tokio::{
-    io::{AsyncRead, AsyncWrite, AsyncWriteExt},
+    io::{AsyncRead, AsyncWrite},
     net::TcpStream,
     time::{self, timeout_at},
 };
@@ -303,11 +303,11 @@ pub struct Hello<'a> {
     pub target: HelloTarget<'a>,
 }
 
-/// Opens a new connection, sends its connection hello, and spawns its driver on the
-/// current `LocalSet`. With `tls`, the hello comes first and the TLS handshake after it
-/// verifies the certificate against that name, whatever address was dialed. The connect
-/// timeout covers the hello and both handshakes; writes that stay blocked for
-/// `write_timeout` fail the connection.
+/// Opens a new connection with its connection hello, and spawns its driver on the current
+/// `LocalSet`. The hello goes out in front of the first write. With `tls`, the hello comes
+/// first and the TLS handshake after it verifies the certificate against that name,
+/// whatever address was dialed. The connect timeout covers the TLS and HTTP/2 handshakes;
+/// writes that stay blocked for `write_timeout` fail the connection.
 pub async fn connect(
     origin: Origin,
     hello: Hello<'_>,
@@ -317,7 +317,7 @@ pub async fn connect(
 ) -> io::Result<HelloSender> {
     let deadline = time::Instant::now() + connect_timeout;
     let timed_out = |_| io::Error::new(io::ErrorKind::TimedOut, "upstream connect timed out");
-    let mut stream = timeout_at(deadline, TcpStream::connect(origin.address))
+    let stream = timeout_at(deadline, TcpStream::connect(origin.address))
         .await
         .map_err(timed_out)??;
     stream.set_nodelay(true)?;
@@ -334,11 +334,10 @@ pub async fn connect(
         signed_at,
         &mut preamble,
     );
-    // A few hundred bytes on a fresh socket: the send buffer takes them at once.
-    timeout_at(deadline, stream.write_all(&preamble))
-        .await
-        .map_err(timed_out)??;
-    log::debug!(event = "upstream.hello_sent", address:% = origin.address, service = hello.target.service, replica = hello.target.replica; "sent a connection hello");
+    // Sent with the first bytes that follow it: the TLS ClientHello, the HTTP/2 preface or
+    // the first request head.
+    let stream = Preamble::new(stream, preamble);
+    log::debug!(event = "upstream.hello_sent", address:% = origin.address, service = hello.target.service, replica = hello.target.replica; "opened a connection with a hello");
     let identity = HelloIdentity::new(hello.target);
     let Some((name, upstream_tls)) = tls else {
         let sender = handshake(origin.protocol, WriteTimeout::new(stream, write_timeout)).await?;
