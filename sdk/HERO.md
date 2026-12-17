@@ -2,6 +2,8 @@
 
 This guide maps each `GatewayService` and `GatewayRoute` field that Hero's Kong client uses (`midwess/hero` at `1eef470`, `src/api_gateway`) to a Vanguard startup registration through `vanguard_sdk::AdminClient::register`. Vanguard has no expression router, regex routes, or gRPC-Web plugin. The table says what to do for each field Vanguard does not support.
 
+TypeScript services (Node.js 20+, Bun, Deno) use `@midwess/vanguard-sdk`, the same contract and version as this crate: see `sdk-ts/README.md`. Its rules and replica documents use the same JSON field names as below.
+
 ## Model
 
 Kong attaches the upstream URL to the service, and Hero reconciles the service, its plugins, and its routes on every start, so the last instance to start wins. Vanguard versions the rules instead. Each instance makes one startup registration per service with `AdminClient::register`: the service version, the version's complete rules (`ServiceRules`: routes with their replica groups and route plugins, service plugins, and upstream limits), and the instance's replica (destination, weight, and replica groups by name). Vanguard stores the rules of a version the first time it sees them and never changes them. It serves the rules of the current version, the newest version that has a replica with matching rules, and sends new requests only to that version's replicas.
