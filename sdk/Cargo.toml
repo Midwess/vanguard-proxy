@@ -14,18 +14,23 @@ include = ["src/**", "Cargo.toml", "HERO.md"]
 [features]
 # A tonic channel balanced over the proxy directory's instances.
 tonic = ["dep:tonic"]
+# `hello::incoming`: verified connections for a tonic server.
+tonic-server = ["dep:tonic", "tonic/server", "dep:futures-core"]
 
 [dependencies]
 # `original-uri`: the verifier reads the path the replica received inside nested routers.
 axum = { version = "0.8", default-features = false, features = ["original-uri"] }
 base64 = "0.22"
 fastrand = "2"
-tokio = { version = "1", default-features = false, features = ["sync", "time"] }
+futures-core = { version = "0.3", default-features = false, optional = true }
+# `net`, `rt` and `io-util`: `hello::serve` accepts connections and reads each hello.
+tokio = { version = "1", default-features = false, features = ["io-util", "macros", "net", "rt", "sync", "time"] }
 tonic = { version = "0.13", default-features = false, features = ["channel"], optional = true }
 http-body-util = "0.1"
-hyper = { version = "1", default-features = false, features = ["client", "http1"] }
-hyper-util = { version = "0.1", default-features = false, features = ["client-legacy", "http1", "tokio"] }
-log = "0.4"
+# The server side serves Vanguard's connections after their hello, as HTTP/1.1 or h2c.
+hyper = { version = "1", default-features = false, features = ["client", "http1", "http2", "server"] }
+hyper-util = { version = "0.1", default-features = false, features = ["client-legacy", "http1", "http2", "server-auto", "server-graceful", "tokio"] }
+log = { version = "0.4", features = ["kv"] }
 serde = { version = "1", features = ["derive"] }
 # ed25519 verification and the callback body's SHA-256.
 ring = "0.17"

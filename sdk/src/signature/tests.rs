@@ -2,7 +2,7 @@
 //! including the worked example that `vanguard-proxy` produces byte for byte.
 
 use super::*;
-use crate::admin::ReplicaStatus;
+use crate::admin::{GatewayPublicKey, ReplicaStatus};
 use axum::http::Request;
 use ring::signature::Ed25519KeyPair;
 use std::cell::Cell;

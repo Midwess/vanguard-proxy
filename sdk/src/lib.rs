@@ -68,6 +68,8 @@ pub mod directory;
 pub mod gateway;
 #[cfg(feature = "tonic")]
 pub mod grpc;
+pub mod hello;
+mod keys;
 pub mod middleware;
 pub mod signature;
 
@@ -80,6 +82,12 @@ pub use directory::{DirectoryOptions, DiscoveryError, ProxyDirectory, ProxyTarge
 pub use gateway::GatewayHttp;
 #[cfg(feature = "tonic")]
 pub use grpc::GatewayChannel;
+pub use hello::{
+    ConnectionHello, HELLO_TIMEOUT, HELLO_WINDOW, HelloError, HelloVerifier, serve,
+    serve_with_shutdown,
+};
+#[cfg(feature = "tonic-server")]
+pub use hello::{HelloIncoming, HelloStream, incoming};
 pub use signature::{
     CLOCK_SKEW, GatewaySignatureLayer, GatewaySignatureService, GatewayVerifier, HopTarget,
     SIGNATURE_HEADER, SIGNATURE_VALIDITY, SignatureError, VerifiedGatewayRequest,

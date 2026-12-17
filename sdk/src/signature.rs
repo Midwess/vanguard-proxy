@@ -46,7 +46,10 @@
 //! Clocks must agree: a signature is accepted from 5 seconds before `t` until 35 seconds
 //! after it ([`CLOCK_SKEW`], [`SIGNATURE_VALIDITY`]).
 
-use crate::admin::{AdminClient, Error, GatewayPublicKey, Listener, Registration};
+use crate::{
+    admin::{AdminClient, Error, Listener, Registration},
+    keys::{KeyRing, parse_keys, unix_now},
+};
 use axum::{
     extract::OriginalUri,
     http::{HeaderName, Request, Response, StatusCode, header::HOST, request::Parts},
@@ -63,14 +66,10 @@ use std::{
     net::IpAddr,
     num::NonZeroUsize,
     pin::Pin,
-    sync::{
-        Arc, Mutex,
-        atomic::{AtomicBool, AtomicU64, Ordering},
-    },
+    sync::{Arc, Mutex},
     task::{Context, Poll},
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
-use tokio::sync::watch;
 use tower::{Layer, Service};
 
 /// The header Vanguard signs every request with, lowercase.
@@ -79,8 +78,6 @@ pub const SIGNATURE_HEADER: &str = "vanguard-signature";
 pub const SIGNATURE_VALIDITY: Duration = Duration::from_secs(30);
 /// The clock difference allowed in both directions.
 pub const CLOCK_SKEW: Duration = Duration::from_secs(5);
-/// At most one key refetch per verifier in this interval.
-const REFETCH_INTERVAL: Duration = Duration::from_secs(30);
 /// `86` base64url characters of a 64-byte ed25519 signature.
 const SIGNATURE_CHARS: usize = 86;
 
@@ -101,26 +98,6 @@ struct RegisteredReplica {
     signed_service: String,
     replica_id: String,
     provided_middleware: HashSet<String>,
-}
-
-/// The public keys this verifier knows, refetched from admin for an unknown generation.
-struct KeyRing {
-    /// Replaced whole by the one refetching caller, read by every verification.
-    keys: watch::Sender<Arc<[VerifyingKey]>>,
-    admin: AdminClient,
-    /// Set by the one caller refetching. Acquired with compare-exchange and released by
-    /// `Refetching::drop`, also when that caller is cancelled.
-    refetching: AtomicBool,
-    /// Milliseconds since `epoch` before which no refetch starts. An independent value:
-    /// `Relaxed`.
-    next_refetch: AtomicU64,
-    epoch: Instant,
-}
-
-#[derive(Clone, Copy)]
-struct VerifyingKey {
-    generation: u32,
-    public_key: [u8; 32],
 }
 
 /// Why a request was refused. Each variant is one check, in the order they run.
@@ -223,13 +200,7 @@ impl GatewayVerifier {
                 replica_id: registration.replica_id().to_owned(),
                 provided_middleware: registration.provided_middleware().iter().cloned().collect(),
             }),
-            keys: Arc::new(KeyRing {
-                keys: watch::Sender::new(keys),
-                admin: admin.clone(),
-                refetching: AtomicBool::new(false),
-                next_refetch: AtomicU64::new(0),
-                epoch: Instant::now(),
-            }),
+            keys: Arc::new(KeyRing::new(admin.clone(), keys)),
             replays: None,
             now: unix_now,
         })
@@ -290,7 +261,11 @@ impl GatewayVerifier {
         };
         let signature = ParsedSignature::parse(value)?;
         // 2. Key.
-        let public_key = self.keys.key(signature.generation).await?;
+        let public_key = self
+            .keys
+            .key(signature.generation)
+            .await
+            .ok_or(SignatureError::UnknownKey(signature.generation))?;
         // 3. Time.
         let now = (self.now)();
         let earliest = signature.signed_at.saturating_sub(CLOCK_SKEW.as_secs());
@@ -343,115 +318,6 @@ impl GatewayVerifier {
             replays.admit(&signature, now)?;
         }
         Ok(signature.verified())
-    }
-}
-
-/// Unix seconds by the system clock.
-fn unix_now() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |since| since.as_secs())
-}
-
-/// Decodes published keys; every key must be an ed25519 key of 32 bytes.
-fn parse_keys(keys: &[GatewayPublicKey]) -> Result<Arc<[VerifyingKey]>, Error> {
-    keys.iter()
-        .map(|key| {
-            if key.algorithm != "ed25519" {
-                return Err(Error::InvalidSigningKey(format!(
-                    "generation {} uses unsupported algorithm {:?}",
-                    key.generation, key.algorithm
-                )));
-            }
-            if key.generation == 0 {
-                return Err(Error::InvalidSigningKey("generation 0".into()));
-            }
-            let public_key = URL_SAFE_NO_PAD
-                .decode(&key.public_key)
-                .ok()
-                .and_then(|bytes| <[u8; 32]>::try_from(bytes).ok())
-                .ok_or_else(|| {
-                    Error::InvalidSigningKey(format!(
-                        "generation {} is not 32 bytes of base64url",
-                        key.generation
-                    ))
-                })?;
-            Ok(VerifyingKey {
-                generation: key.generation,
-                public_key,
-            })
-        })
-        .collect()
-}
-
-impl KeyRing {
-    fn find(&self, generation: u32) -> Option<[u8; 32]> {
-        self.keys
-            .borrow()
-            .iter()
-            .find(|key| key.generation == generation)
-            .map(|key| key.public_key)
-    }
-
-    /// The key of `generation`, refetching the keys once if it is unknown.
-    async fn key(&self, generation: u32) -> Result<[u8; 32], SignatureError> {
-        if let Some(key) = self.find(generation) {
-            return Ok(key);
-        }
-        self.refetch().await;
-        self.find(generation)
-            .ok_or(SignatureError::UnknownKey(generation))
-    }
-
-    /// Fetches `GET /signing-keys` unless another caller is, or one did within
-    /// [`REFETCH_INTERVAL`]. Callers that do not fetch return at once.
-    async fn refetch(&self) {
-        let due = |now: u64| now >= self.next_refetch.load(Ordering::Relaxed);
-        if !due(self.millis()) {
-            return;
-        }
-        if self
-            .refetching
-            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
-            .is_err()
-        {
-            return;
-        }
-        let _refetching = Refetching(&self.refetching);
-        // Another caller may have finished a refetch between the check and the exchange.
-        let now = self.millis();
-        if !due(now) {
-            return;
-        }
-        let interval = u64::try_from(REFETCH_INTERVAL.as_millis()).unwrap_or(u64::MAX);
-        self.next_refetch
-            .store(now.saturating_add(interval), Ordering::Relaxed);
-        match self
-            .admin
-            .signing_keys()
-            .await
-            .and_then(|keys| parse_keys(&keys))
-        {
-            Ok(keys) => {
-                self.keys.send_replace(keys);
-            }
-            Err(error) => {
-                log::warn!("could not refetch Vanguard's signing keys: {error}");
-            }
-        }
-    }
-
-    fn millis(&self) -> u64 {
-        u64::try_from(self.epoch.elapsed().as_millis()).unwrap_or(u64::MAX)
-    }
-}
-
-/// Releases the refetch flag, also when the refetching caller is cancelled.
-struct Refetching<'a>(&'a AtomicBool);
-
-impl Drop for Refetching<'_> {
-    fn drop(&mut self) {
-        self.0.store(false, Ordering::Release);
     }
 }
 

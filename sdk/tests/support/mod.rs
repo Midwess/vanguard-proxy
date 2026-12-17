@@ -268,6 +268,57 @@ impl TestSigner {
     }
 }
 
+impl TestSigner {
+    /// The connection hello Vanguard writes for a connection from `source` to
+    /// `destination`, for `service` (`name@version`) and `replica`, signed at `signed_at`.
+    pub fn hello(
+        &self,
+        source: SocketAddr,
+        destination: SocketAddr,
+        service: &str,
+        replica: &str,
+        signed_at: u64,
+    ) -> Vec<u8> {
+        let ipv6 = |address: SocketAddr| match address.ip() {
+            std::net::IpAddr::V4(ip) => ip.to_ipv6_mapped(),
+            std::net::IpAddr::V6(ip) => ip,
+        };
+        let mut addresses = Vec::new();
+        let family = match (source.ip(), destination.ip()) {
+            (std::net::IpAddr::V4(from), std::net::IpAddr::V4(to)) => {
+                addresses.extend_from_slice(&from.octets());
+                addresses.extend_from_slice(&to.octets());
+                0x11
+            }
+            _ => {
+                addresses.extend_from_slice(&ipv6(source).octets());
+                addresses.extend_from_slice(&ipv6(destination).octets());
+                0x21
+            }
+        };
+        addresses.extend_from_slice(&source.port().to_be_bytes());
+        addresses.extend_from_slice(&destination.port().to_be_bytes());
+        let mut fields = vec![1];
+        fields.extend_from_slice(&self.generation.to_be_bytes());
+        fields.extend_from_slice(&signed_at.to_be_bytes());
+        for text in [service, replica] {
+            fields.extend_from_slice(&(text.len() as u16).to_be_bytes());
+            fields.extend_from_slice(text.as_bytes());
+        }
+        let value = fields.len() + 64;
+        let mut out = b"\r\n\r\n\0\r\nQUIT\n".to_vec();
+        out.extend_from_slice(&[0x21, family]);
+        out.extend_from_slice(&((addresses.len() + 3 + value) as u16).to_be_bytes());
+        out.extend_from_slice(&addresses);
+        out.push(0xE0);
+        out.extend_from_slice(&(value as u16).to_be_bytes());
+        out.extend_from_slice(&fields);
+        let signature = self.key_pair.sign(&out);
+        out.extend_from_slice(signature.as_ref());
+        out
+    }
+}
+
 /// Unix seconds now.
 pub fn unix_now() -> u64 {
     std::time::SystemTime::now()
@@ -313,15 +364,15 @@ impl SigningAdmin {
         self.state.key_requests.load(Ordering::SeqCst)
     }
 
-    /// Registers `replica` of `service` at `version` providing `provides`, and builds the
-    /// verifier from the result, as an app does at startup.
-    pub async fn verifier(
+    /// Registers `replica` of `service` at `version` providing `provides`, as an app does
+    /// at startup.
+    pub async fn register(
         &self,
         service: &str,
         version: &str,
         replica: &str,
         provides: &[&str],
-    ) -> vanguard_sdk::GatewayVerifier {
+    ) -> (vanguard_sdk::AdminClient, vanguard_sdk::Registration) {
         let admin = vanguard_sdk::AdminClient::new(&self.url, replica).unwrap();
         let group = vanguard_sdk::ReplicaGroupDefinition {
             name: "default".into(),
@@ -343,7 +394,31 @@ impl SigningAdmin {
             .register(service, version, &rules, &definition)
             .await
             .unwrap();
+        (admin, registration)
+    }
+
+    /// The gateway signature verifier built from a startup registration.
+    pub async fn verifier(
+        &self,
+        service: &str,
+        version: &str,
+        replica: &str,
+        provides: &[&str],
+    ) -> vanguard_sdk::GatewayVerifier {
+        let (admin, registration) = self.register(service, version, replica, provides).await;
         vanguard_sdk::GatewayVerifier::new(&admin, &registration).unwrap()
+    }
+
+    /// The connection hello verifier built from a startup registration.
+    pub async fn hello_verifier(
+        &self,
+        service: &str,
+        version: &str,
+        replica: &str,
+        provides: &[&str],
+    ) -> vanguard_sdk::HelloVerifier {
+        let (admin, registration) = self.register(service, version, replica, provides).await;
+        vanguard_sdk::HelloVerifier::new(&admin, &registration).unwrap()
     }
 }
 
