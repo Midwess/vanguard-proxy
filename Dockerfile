@@ -1,7 +1,7 @@
 # syntax=docker/dockerfile:1
 
-# Vanguard gateway image. One binary serves the proxy and the admin API; `migrate`
-# applies the PostgreSQL migrations (Railway pre-deploy: `/usr/local/bin/migrate up`).
+# Vanguard gateway image. The gateway applies startup migrations before serving
+# the proxy and admin API. `migrate` remains available for manual deployments.
 # See design.md, "Container Image".
 #
 # Build arguments:
