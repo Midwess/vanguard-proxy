@@ -4,6 +4,6 @@ mod completion;
 mod request;
 mod response;
 
-pub use completion::{Completion, OpenExchange};
+pub use completion::{Completion, OpenExchange, detach_header_values};
 pub use request::RequestBody;
 pub use response::ResponseBody;

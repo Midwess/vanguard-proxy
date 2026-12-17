@@ -158,6 +158,7 @@ impl RequestPipeline {
         // `Balance`, where the WebSocket check still reads `Upgrade`.
         remove_connection_options(&mut parts.headers);
         let head_only = parts.method == Method::HEAD;
+        let http2 = parts.version == hyper::Version::HTTP_2;
         let mut components = Components::default();
         components.insert_bundle((
             RequestHead::new(parts, client, client_ip, self.ids.next()),
@@ -169,7 +170,7 @@ impl RequestPipeline {
             UpstreamTarget::default(),
             PluginState::default(),
         ));
-        let open = OpenExchange::new(Rc::clone(self), components, head_only);
+        let open = OpenExchange::new(Rc::clone(self), components, head_only, http2);
         Rc::clone(self).run(open, body.into())
     }
 
@@ -236,9 +237,12 @@ impl RequestPipeline {
             }
         }
 
-        let (status, headers) = self.respond(exchange, head).await;
+        let (status, mut headers) = self.respond(exchange, head).await;
         if let Ok(mut timings) = exchange.write::<RequestTimings>() {
             timings.responded(Instant::now());
+        }
+        if open.http2() {
+            crate::body::detach_header_values(&mut headers);
         }
         let mut response = Response::new(Completion::new(body, open));
         *response.status_mut() = status;
