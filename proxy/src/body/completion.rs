@@ -1,6 +1,9 @@
-use crate::pipeline::{
-    RequestPipeline,
-    exchange::{Outcome, ResponseHead, Termination},
+use crate::{
+    pipeline::{
+        RequestPipeline,
+        exchange::{Outcome, ResponseHead, Termination},
+    },
+    upstream::headers::remove_internal_headers,
 };
 use hyper::{
     StatusCode,
@@ -112,8 +115,9 @@ impl Drop for OpenExchange {
     }
 }
 
-/// The outermost response body. Passes frames through unchanged and ends the exchange
-/// exactly once: when the body ends, fails, or is dropped by Hyper.
+/// The outermost response body. Passes frames through unchanged, except that trailers lose
+/// their internal fields, and ends the exchange exactly once: when the body ends,
+/// fails, or is dropped by Hyper.
 pub struct Completion<B: Body + Unpin> {
     inner: B,
     exchange: OpenExchange,
@@ -135,12 +139,13 @@ impl<B: Body + Unpin> Body for Completion<B> {
         cx: &mut Context<'_>,
     ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
         let this = &mut *self;
-        let frame = Pin::new(&mut this.inner).poll_frame(cx);
-        match &frame {
+        let mut frame = Pin::new(&mut this.inner).poll_frame(cx);
+        match &mut frame {
             Poll::Ready(None) => this.exchange.finish(Outcome::Finished),
             Poll::Ready(Some(Err(_))) => this.exchange.finish(Outcome::UpstreamError),
             Poll::Ready(Some(Ok(frame))) => {
-                if let Some(trailers) = frame.trailers_ref() {
+                if let Some(trailers) = frame.trailers_mut() {
+                    remove_internal_headers(trailers);
                     this.exchange.trailers(trailers);
                 }
             }

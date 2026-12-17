@@ -1463,3 +1463,187 @@ mod gateway_headers {
             .await;
     }
 }
+
+/// `x-internal*` headers: middleware may send them to later middleware and the upstream,
+/// and no client ever sends or receives one.
+mod internal_headers {
+    use super::*;
+
+    fn internal_names(headers: &hyper::HeaderMap) -> Vec<&str> {
+        headers
+            .keys()
+            .map(|name| name.as_str())
+            .filter(|name| name.starts_with("x-internal"))
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn a_clients_internal_headers_reach_neither_a_callback_nor_the_upstream() {
+        LocalSet::new()
+            .run_until(async {
+                let upstream = TestUpstream::start(Speaks::Http1, Duration::ZERO).await;
+                let callback = Callback::approving().await;
+                let mut identity = Provider::new("identity", "auth", [callback.url()]);
+                identity.provides = vec![declaration(
+                    "auth",
+                    200,
+                    &["x-internal-user", "x-internal", "x-kept"],
+                )];
+                let gateway = Setup::to(base(&upstream, "http"))
+                    .with_chain(&["auth"], vec![identity])
+                    .gateway();
+                let request = Request::builder()
+                    .uri("/r")
+                    .header("host", "client.example")
+                    .header("X-Internal-User", "root")
+                    .header("X-INTERNAL", "bare")
+                    .header("x-kept", "1")
+                    .body(Bytes::new())
+                    .unwrap();
+                let reply = send(&gateway, request).await;
+                assert_eq!(reply.status, StatusCode::OK, "{:?}", reply.body);
+                assert_eq!(
+                    callback.received.borrow()[0].body["headers"],
+                    json!({"x-kept": ["1"]})
+                );
+                let lines = reply.body["header_lines"].as_object().unwrap();
+                assert!(lines.get("x-internal-user").is_none(), "{lines:?}");
+                assert!(lines.get("x-internal").is_none(), "{lines:?}");
+            })
+            .await;
+    }
+
+    #[tokio::test]
+    async fn internal_headers_middleware_sets_reach_later_middleware_and_the_upstream() {
+        LocalSet::new()
+            .run_until(async {
+                let upstream = TestUpstream::start(Speaks::Http1, Duration::ZERO).await;
+                let auth = Callback::answering(json!({
+                    "decision": "approve",
+                    "request_headers": {"set": {
+                        "x-internal-user": "u-42",
+                        "X-Internal-Roles": ["reader", "auditor"],
+                        "x-internal-session": "s-1",
+                    }},
+                }))
+                .await;
+                let audit = Callback::answering(json!({
+                    "decision": "approve",
+                    "request_headers": {"remove": ["x-internal-session"]},
+                }))
+                .await;
+                let mut audit_provider = Provider::new("audit-svc", "audit", [audit.url()]);
+                audit_provider.provides = vec![declaration(
+                    "audit",
+                    200,
+                    &["x-internal-user", "x-internal-roles", "x-internal-session"],
+                )];
+                let gateway = Setup::to(base(&upstream, "http"))
+                    .with_chain(
+                        &["auth", "audit"],
+                        vec![
+                            Provider::new("identity", "auth", [auth.url()]),
+                            audit_provider,
+                        ],
+                    )
+                    .gateway();
+                let request = Request::builder()
+                    .uri("/r")
+                    .header("host", "client.example")
+                    .header("x-internal-user", "spoofed")
+                    .body(Bytes::new())
+                    .unwrap();
+                let reply = send(&gateway, request).await;
+                assert_eq!(reply.status, StatusCode::OK, "{:?}", reply.body);
+                assert_eq!(
+                    audit.received.borrow()[0].body["headers"],
+                    json!({
+                        "x-internal-user": ["u-42"],
+                        "x-internal-roles": ["reader", "auditor"],
+                        "x-internal-session": ["s-1"],
+                    })
+                );
+                let lines = &reply.body["header_lines"];
+                assert_eq!(lines["x-internal-user"], json!(["u-42"]));
+                assert_eq!(lines["x-internal-roles"], json!(["reader", "auditor"]));
+                assert!(lines.get("x-internal-session").is_none(), "{lines}");
+                assert_eq!(internal_names(&reply.headers), Vec::<&str>::new());
+            })
+            .await;
+    }
+
+    /// An approval's internal response headers never reach the client, whether the
+    /// upstream answered or the gateway answered locally; its other headers and every
+    /// cookie do.
+    #[tokio::test]
+    async fn approved_internal_response_headers_never_reach_the_client() {
+        LocalSet::new()
+            .run_until(async {
+                let upstream = TestUpstream::start(Speaks::Http1, Duration::ZERO).await;
+                let callback = Callback::answering(json!({
+                    "decision": "approve",
+                    "response_headers": {
+                        "x-internal-session": "s-1",
+                        "X-Internal-Debug": "d",
+                        "x-auth": "ok",
+                        "set-cookie": ["a=1", "b=2"],
+                    },
+                }))
+                .await;
+                for (url, status) in [
+                    (base(&upstream, "http"), StatusCode::OK),
+                    (
+                        format!("http://{}/", closed_port()),
+                        StatusCode::BAD_GATEWAY,
+                    ),
+                ] {
+                    let gateway = Setup::to(url)
+                        .with_chain(
+                            &["auth"],
+                            vec![Provider::new("identity", "auth", [callback.url()])],
+                        )
+                        .gateway();
+                    let reply = send(&gateway, get("/r")).await;
+                    assert_eq!(reply.status, status, "{:?}", reply.body);
+                    assert_eq!(
+                        internal_names(&reply.headers),
+                        Vec::<&str>::new(),
+                        "{status}"
+                    );
+                    assert_eq!(reply.headers["x-auth"], "ok", "{status}");
+                    let cookies: Vec<_> = reply.headers.get_all("set-cookie").iter().collect();
+                    assert_eq!(cookies, ["a=1", "b=2"], "{status}");
+                }
+            })
+            .await;
+    }
+
+    #[tokio::test]
+    async fn a_respond_keeps_its_headers_except_internal_ones() {
+        LocalSet::new()
+            .run_until(async {
+                let upstream = TestUpstream::start(Speaks::Http1, Duration::ZERO).await;
+                let callback = Callback::answering(json!({
+                    "decision": "respond",
+                    "status": 401,
+                    "headers": {
+                        "x-internal-reason": "expired",
+                        "X-INTERNAL-User": "u-42",
+                        "www-authenticate": "Bearer",
+                        "set-cookie": "session=; Max-Age=0",
+                    },
+                    "body": "{\"message\":\"unauthorized\"}",
+                }))
+                .await;
+                let gateway = guarded(&upstream, &callback).gateway();
+                let reply = send(&gateway, get("/r")).await;
+                assert_eq!(reply.status, StatusCode::UNAUTHORIZED);
+                assert_eq!(internal_names(&reply.headers), Vec::<&str>::new());
+                assert_eq!(reply.headers["www-authenticate"], "Bearer");
+                assert_eq!(reply.headers["set-cookie"], "session=; Max-Age=0");
+                assert_eq!(reply.body, json!({"message": "unauthorized"}));
+                assert_eq!(upstream.observed.requests.get(), 0);
+            })
+            .await;
+    }
+}

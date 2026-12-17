@@ -351,3 +351,35 @@ async fn an_abandoned_call_is_cancelled_upstream() -> TestResult {
     })
     .await
 }
+
+/// The replica adds `x-internal-trace` to its trailers and to trailers-only heads.
+#[tokio::test]
+async fn internal_metadata_never_reaches_the_client() -> TestResult {
+    with_gateway(async |h| {
+        for transport in BOTH {
+            let mut client = h.http2(transport).await;
+            let mut request = call(transport, "Unary", body(grpc_frame(b"hello")));
+            request.headers_mut().insert("x-meta", "plain".parse()?);
+            let response = client.send_request(request).await?;
+            assert_eq!(response.status(), StatusCode::OK, "{transport:?}");
+            let (messages, trailers) = Reader::new(response).all().await;
+            assert_eq!(messages, [b"hello".to_vec()], "{transport:?}");
+            let trailers = trailers.expect("trailers");
+            let mut names: Vec<_> = trailers.keys().map(|name| name.as_str()).collect();
+            names.sort_unstable();
+            assert_eq!(names, ["grpc-status", "x-echo-meta"], "{transport:?}");
+
+            let response = client
+                .send_request(call(transport, "Fail", body(grpc_frame(b"x"))))
+                .await?;
+            assert_eq!(response.headers()["grpc-status"], "3", "{transport:?}");
+            assert!(
+                response.headers().get("x-internal-trace").is_none(),
+                "{transport:?}"
+            );
+            assert!(response.body().is_end_stream(), "{transport:?}");
+        }
+        Ok(())
+    })
+    .await
+}

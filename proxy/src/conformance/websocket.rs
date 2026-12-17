@@ -296,3 +296,23 @@ async fn an_unrequested_switch_is_a_bad_gateway() -> TestResult {
     })
     .await
 }
+
+#[tokio::test]
+async fn a_switch_never_hands_the_client_internal_headers() -> TestResult {
+    with_gateway(async |h| {
+        for transport in BOTH {
+            let (mut socket, response) = open(h, transport, &[]).await?;
+            assert_eq!(response.status(), 101, "{transport:?}");
+            assert!(
+                response.headers().get("x-internal-session").is_none(),
+                "{transport:?}: {:?}",
+                response.headers()
+            );
+            assert_eq!(response.headers()["upgrade"], "websocket");
+            socket.send(Message::text("still open")).await?;
+            assert_eq!(next_data(&mut socket).await, Message::text("still open"));
+        }
+        Ok(())
+    })
+    .await
+}

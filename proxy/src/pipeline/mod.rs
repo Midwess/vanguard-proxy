@@ -29,8 +29,9 @@ use crate::{
     upstream::{
         forward::{self, ForwardError},
         headers::{
-            GatewayFacts, is_websocket_upgrade, remove_connection_options, remove_gateway_headers,
-            remove_hop_by_hop, set_websocket_upgrade,
+            GatewayFacts, is_websocket_upgrade, remove_connection_options,
+            remove_gateway_and_internal_headers, remove_hop_by_hop, remove_internal_headers,
+            set_websocket_upgrade,
         },
         health::Health,
         pool::Pool,
@@ -150,9 +151,8 @@ impl RequestPipeline {
         // headers at ingress must run after this line; `pipeline::client_ip_tests` pins the
         // order.
         let client_ip = client_ip::resolve(client.peer, &parts.headers, &self.trusted_proxies);
-        // A client never presents Vanguard's own headers, to a plugin, a callback or an
-        // upstream: every `vanguard-*` header goes, in any letter case.
-        remove_gateway_headers(&mut parts.headers);
+        // Remove gateway-owned and internal fields before route matching, plugins, and callbacks.
+        remove_gateway_and_internal_headers(&mut parts.headers);
         // Nor removes a header a plugin or middleware sets: the names it lists in
         // `Connection` go now, before any phase. The fixed hop-by-hop names stay until
         // `Balance`, where the WebSocket check still reads `Upgrade`.
@@ -238,6 +238,9 @@ impl RequestPipeline {
         }
 
         let (status, mut headers) = self.respond(exchange, head).await;
+        // Strip internal fields after the Response phase on upstream and local replies.
+        // Completion handles response trailers.
+        remove_internal_headers(&mut headers);
         if let Ok(mut timings) = exchange.write::<RequestTimings>() {
             timings.responded(Instant::now());
         }

@@ -321,3 +321,214 @@ mod fail_closed {
             .await;
     }
 }
+
+/// `x-internal*` headers: gateway-to-app data that only travels toward the replica.
+mod internal {
+    use super::*;
+    use http_body_util::BodyExt;
+    use hyper::{HeaderMap, Version};
+
+    /// The names starting with `x-internal` among `names`.
+    fn internal<'a>(names: impl IntoIterator<Item = &'a str>) -> Vec<&'a str> {
+        names
+            .into_iter()
+            .filter(|name| name.starts_with("x-internal"))
+            .collect()
+    }
+
+    fn response_transformer(add: &[&str]) -> plugins::Model {
+        plugins::Model {
+            id: "response-transformer".into(),
+            service_id: "service".into(),
+            route_id: None,
+            name: "response-transformer".into(),
+            config: json!({"add": {"headers": add}}),
+            enabled: true,
+        }
+    }
+
+    /// A port nothing listens on: connecting is refused.
+    fn closed_port() -> std::net::SocketAddr {
+        std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_clients_internal_headers_never_reach_the_upstream() {
+        LocalSet::new()
+            .run_until(async {
+                let upstream = TestUpstream::start(Speaks::Http1, Duration::ZERO).await;
+                let gateway = Setup::to(base(&upstream, "http")).gateway();
+                let request = Request::builder()
+                    .uri("/r")
+                    .header("host", "client.example")
+                    .header("X-Internal-User", "root")
+                    .header("x-internal-user", "admin")
+                    .header("X-INTERNAL-Foo", "1")
+                    .header("x-internal", "bare")
+                    .header("x-intern", "kept")
+                    .header("internal-x", "kept")
+                    .body(Bytes::new())
+                    .unwrap();
+                let reply = send(&gateway, request).await;
+                assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+                let lines = reply.body["header_lines"].as_object().unwrap();
+                assert_eq!(
+                    internal(lines.keys().map(String::as_str)),
+                    Vec::<&str>::new()
+                );
+                assert_eq!(lines["x-intern"], json!(["kept"]));
+                assert_eq!(lines["internal-x"], json!(["kept"]));
+            })
+            .await;
+    }
+
+    #[tokio::test]
+    async fn a_plugin_may_send_an_internal_header_to_the_upstream() {
+        LocalSet::new()
+            .run_until(async {
+                let upstream = TestUpstream::start(Speaks::Http1, Duration::ZERO).await;
+                let gateway = Setup {
+                    plugins: vec![request_transformer(
+                        json!({"add": {"headers": ["x-internal-tenant:a"]}}),
+                    )],
+                    ..Setup::to(base(&upstream, "http"))
+                }
+                .gateway();
+                // The client's own value is gone before the plugin runs, so `add` writes.
+                let request = Request::builder()
+                    .uri("/r")
+                    .header("host", "client.example")
+                    .header("x-internal-tenant", "forged")
+                    .body(Bytes::new())
+                    .unwrap();
+                let reply = send(&gateway, request).await;
+                assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+                assert_eq!(
+                    reply.body["header_lines"]["x-internal-tenant"],
+                    json!(["a"])
+                );
+                assert!(reply.headers.get("x-internal-tenant").is_none());
+            })
+            .await;
+    }
+
+    /// An upstream answer that sets internal headers and cookies, from an HTTP/1.1 and an
+    /// h2c replica, to an HTTP/1.1 and an HTTP/2 client.
+    #[tokio::test]
+    async fn an_upstreams_internal_headers_never_reach_the_client() {
+        LocalSet::new()
+            .run_until(async {
+                for (speaks, scheme) in [(Speaks::Http1, "http"), (Speaks::H2c, "grpc")] {
+                    let upstream = TestUpstream::start(speaks, Duration::ZERO).await;
+                    let gateway = Setup::to(base(&upstream, scheme)).gateway();
+                    for version in [Version::HTTP_11, Version::HTTP_2] {
+                        let request = Request::builder()
+                            .version(version)
+                            .uri("http://client.example/r")
+                            .header("x-want-response-header", "X-Internal-Debug: trace-7")
+                            .header("x-want-response-header", "x-internal-user: u-42")
+                            .header("x-want-response-header", "X-INTERNAL: bare")
+                            .header("x-want-response-header", "set-cookie: b=2")
+                            .header("x-want-response-header", "x-public: kept")
+                            .header("x-want-set-cookie", "a=1")
+                            .body(Bytes::new())
+                            .unwrap();
+                        let reply = send(&gateway, request).await;
+                        let case = format!("{speaks:?} replica, {version:?} client");
+                        assert_eq!(reply.status, StatusCode::OK, "{case}: {}", reply.body);
+                        assert_eq!(
+                            internal(reply.headers.keys().map(|name| name.as_str())),
+                            Vec::<&str>::new(),
+                            "{case}"
+                        );
+                        let cookies: Vec<_> = reply.headers.get_all("set-cookie").iter().collect();
+                        assert_eq!(cookies, ["a=1", "b=2"], "{case}");
+                        assert_eq!(reply.headers["x-public"], "kept", "{case}");
+                    }
+                }
+            })
+            .await;
+    }
+
+    #[tokio::test]
+    async fn internal_trailers_never_reach_the_client() {
+        LocalSet::new()
+            .run_until(async {
+                let upstream = TestUpstream::start(Speaks::H2c, Duration::ZERO).await;
+                let gateway = Setup::to(format!("grpc://{}/", upstream.addr)).gateway();
+                let request = Request::builder()
+                    .version(Version::HTTP_2)
+                    .method("POST")
+                    .uri("http://client.example/r/orders.v1.Orders/Get")
+                    .header("content-type", "application/grpc")
+                    .header("te", "trailers")
+                    .header("x-want-trailers", "1")
+                    .header("x-want-trailer", "x-internal-trace: t-1")
+                    .header("x-want-trailer", "X-Internal-Cost: 3")
+                    .header("x-want-trailer", "x-public-trailer: kept")
+                    .body(Bytes::from_static(b"\0\0\0\0\0"))
+                    .unwrap();
+                let response = gateway.handle(request, crate::fixtures::client()).await;
+                assert_eq!(response.status(), StatusCode::OK);
+                let trailers: HeaderMap = response
+                    .into_body()
+                    .collect()
+                    .await
+                    .unwrap()
+                    .trailers()
+                    .cloned()
+                    .expect("trailers");
+                let mut names: Vec<_> = trailers.keys().map(|name| name.as_str()).collect();
+                names.sort_unstable();
+                assert_eq!(names, ["grpc-message", "grpc-status", "x-public-trailer"]);
+                assert_eq!(trailers["grpc-status"], "0");
+            })
+            .await;
+    }
+
+    /// A Response-phase plugin may add an internal header; it never reaches the client,
+    /// on an upstream answer or on a local one.
+    #[tokio::test]
+    async fn plugin_added_internal_headers_never_reach_the_client() {
+        LocalSet::new()
+            .run_until(async {
+                let upstream = TestUpstream::start(Speaks::Http1, Duration::ZERO).await;
+                let added = || {
+                    vec![response_transformer(&[
+                        "x-internal-plugin:1",
+                        "X-Internal-Other:2",
+                        "x-plugin:1",
+                    ])]
+                };
+                let cases = [
+                    (base(&upstream, "http"), true, StatusCode::OK),
+                    (
+                        format!("http://{}/", closed_port()),
+                        true,
+                        StatusCode::BAD_GATEWAY,
+                    ),
+                    (base(&upstream, "http"), false, StatusCode::SERVICE_UNAVAILABLE),
+                ];
+                for (url, with_replica, status) in cases {
+                    let gateway = Setup {
+                        plugins: added(),
+                        with_replica,
+                        ..Setup::to(url)
+                    }
+                    .gateway();
+                    let reply = send(&gateway, get("/r")).await;
+                    assert_eq!(reply.status, status, "{}", reply.body);
+                    assert_eq!(
+                        internal(reply.headers.keys().map(|name| name.as_str())),
+                        Vec::<&str>::new(),
+                        "{status}"
+                    );
+                    assert_eq!(reply.headers["x-plugin"], "1", "{status}");
+                }
+            })
+            .await;
+    }
+}

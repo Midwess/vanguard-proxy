@@ -95,6 +95,7 @@ async fn route(request: Request<Incoming>, observed: Rc<Observed>) -> Response<U
         "/sse" => sse(request, observed),
         "/slow" => slow(observed),
         "/ws" => websocket(request, observed),
+        "/internal" => internal(),
         // Switches protocols although nothing asked it to.
         "/unasked-101" => {
             let mut response = Response::new(empty());
@@ -195,13 +196,35 @@ fn chunked() -> Response<UpstreamBody> {
         .chain(futures_util::stream::once(async {
             let mut trailers = HeaderMap::new();
             trailers.insert("x-trailer", HeaderValue::from_static("end"));
+            trailers.insert("x-internal-trace", HeaderValue::from_static("private"));
+            trailers.insert("x-internal", HeaderValue::from_static("bare"));
             Ok(Frame::trailers(trailers))
         }));
     let mut response = Response::new(boxed(StreamBody::new(frames)));
     // HTTP/1.1 sends only the trailer fields the head declares.
+    let headers = response.headers_mut();
+    headers.append(
+        "trailer",
+        HeaderValue::from_static("X-Internal-Trace, x-trailer"),
+    );
+    headers.append("trailer", HeaderValue::from_static("X-Internal"));
     response
-        .headers_mut()
-        .insert("trailer", HeaderValue::from_static("x-trailer"));
+}
+
+/// An answer that hands the gateway internal headers next to ordinary ones and cookies.
+fn internal() -> Response<UpstreamBody> {
+    let mut response = Response::new(full("internal"));
+    let headers = response.headers_mut();
+    for (name, value) in [
+        ("x-internal-user", "u-42"),
+        ("x-internal-debug", "trace-7"),
+        ("x-internal", "bare"),
+        ("set-cookie", "a=1"),
+        ("set-cookie", "b=2"),
+        ("x-public", "kept"),
+    ] {
+        headers.append(name, HeaderValue::from_static(value));
+    }
     response
 }
 
@@ -342,6 +365,7 @@ fn websocket(mut request: Request<Incoming>, observed: Rc<Observed>) -> Response
     let headers = response.headers_mut();
     headers.insert(UPGRADE, HeaderValue::from_static("websocket"));
     headers.insert(CONNECTION, HeaderValue::from_static("upgrade"));
+    headers.insert("x-internal-session", HeaderValue::from_static("s-1"));
     headers.insert(
         "sec-websocket-accept",
         HeaderValue::from_str(&accept).unwrap(),
@@ -381,6 +405,8 @@ pub fn grpc_messages(buffer: &mut Vec<u8>) -> Vec<Vec<u8>> {
 fn grpc_trailers(status: u32, request: &HeaderMap) -> HeaderMap {
     let mut trailers = HeaderMap::new();
     trailers.insert("grpc-status", HeaderValue::from(status));
+    // For the gateway only; never reaches a client.
+    trailers.insert("x-internal-trace", HeaderValue::from_static("t-1"));
     if let Some(meta) = request.get("x-meta") {
         trailers.insert("x-echo-meta", meta.clone());
     }
@@ -456,6 +482,7 @@ async fn grpc(
             let headers = response.headers_mut();
             headers.insert("grpc-status", HeaderValue::from_static("3"));
             headers.insert("grpc-message", HeaderValue::from_static("bad%20argument"));
+            headers.insert("x-internal-trace", HeaderValue::from_static("t-1"));
             response
         }
         // Never answers; counts the cancellation when the call is abandoned.

@@ -364,3 +364,47 @@ async fn a_layer_cannot_edit_vanguards_headers() {
     );
     assert_eq!(decision["response_headers"], json!({}));
 }
+
+/// `x-internal*` headers are gateway-to-app data: a layer may set and remove them, and
+/// add them to its responses; Vanguard forwards the request ones and never hands a client
+/// a response one.
+#[tokio::test]
+async fn layers_may_edit_internal_headers() {
+    let mut forwarded = metadata();
+    forwarded["headers"]["x-internal-trace"] = json!(["t-0"]);
+    let internal = middleware::from_fn(|mut request: Request, next: Next| async move {
+        let headers = request.headers_mut();
+        headers.insert("x-internal-user", HeaderValue::from_static("42"));
+        headers.remove("x-internal-trace");
+        let mut response = next.run(request).await;
+        response
+            .headers_mut()
+            .insert("x-internal-session", HeaderValue::from_static("s-1"));
+        response
+    });
+    let router = callback(&verifier().await, ServiceBuilder::new().layer(internal));
+    let (_, approval) = decision(router, &forwarded).await;
+    assert_eq!(approval["decision"], "approve", "{approval}");
+    assert_eq!(
+        approval["request_headers"],
+        json!({"set": {"x-internal-user": ["42"]}, "remove": ["x-internal-trace"]})
+    );
+    assert_eq!(
+        approval["response_headers"],
+        json!({"x-internal-session": ["s-1"]})
+    );
+
+    let early = middleware::from_fn(|_: Request, _: Next| async {
+        (
+            StatusCode::UNAUTHORIZED,
+            [("x-internal-reason", "expired"), ("www-authenticate", "Bearer")],
+            "",
+        )
+            .into_response()
+    });
+    let router = callback(&verifier().await, ServiceBuilder::new().layer(early));
+    let (_, answer) = decision(router, &metadata()).await;
+    assert_eq!(answer["decision"], "respond");
+    assert_eq!(answer["headers"]["x-internal-reason"], json!(["expired"]));
+    assert_eq!(answer["headers"]["www-authenticate"], json!(["Bearer"]));
+}

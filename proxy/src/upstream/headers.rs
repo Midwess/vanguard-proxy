@@ -5,7 +5,7 @@ use hyper::{
     HeaderMap, Version,
     header::{
         CONNECTION, COOKIE, HeaderName, HeaderValue, InvalidHeaderValue, PROXY_AUTHENTICATE,
-        PROXY_AUTHORIZATION, TE, TRANSFER_ENCODING, UPGRADE,
+        PROXY_AUTHORIZATION, TE, TRAILER, TRANSFER_ENCODING, UPGRADE,
     },
 };
 use std::{io::Write, net::IpAddr};
@@ -22,18 +22,59 @@ pub const ROUTE: HeaderName = HeaderName::from_static("vanguard-route");
 /// The listener the client used: `proxy` or `proxy_tls`.
 pub const LISTENER: HeaderName = HeaderName::from_static("vanguard-listener");
 
-/// Removes every `vanguard-*` header, in any letter case. Requests run it at ingress, after
-/// the client IP is resolved and before any phase, so only Vanguard's own reach a replica.
-pub fn remove_gateway_headers(headers: &mut HeaderMap) {
-    // Header names are stored lowercase. Most requests carry none, so nothing is allocated.
-    let names: Vec<HeaderName> = headers
-        .keys()
-        .filter(|name| name.as_str().starts_with(GATEWAY_HEADER_PREFIX))
-        .cloned()
-        .collect();
-    for name in names {
-        headers.remove(name);
+const INTERNAL_HEADER: &[u8] = b"x-internal";
+
+/// Strips reserved `vanguard-*`, `x-internal`, and `x-internal-*` fields before routing.
+pub fn remove_gateway_and_internal_headers(headers: &mut HeaderMap) {
+    headers.retain(|name, value| {
+        !name.as_str().starts_with(GATEWAY_HEADER_PREFIX) && retain_public_header(name, value)
+    });
+}
+
+/// Strips `x-internal` and `x-internal-*` from client request trailers and outgoing responses.
+pub fn remove_internal_headers(headers: &mut HeaderMap) {
+    headers.retain(retain_public_header);
+}
+
+fn is_internal_header(name: &[u8]) -> bool {
+    name.split_at_checked(INTERNAL_HEADER.len())
+        .is_some_and(|(prefix, suffix)| {
+            prefix.eq_ignore_ascii_case(INTERNAL_HEADER)
+                && (suffix.is_empty() || suffix.starts_with(b"-"))
+        })
+}
+
+fn retain_public_header(name: &HeaderName, value: &mut HeaderValue) -> bool {
+    if name != TRAILER {
+        return !is_internal_header(name.as_str().as_bytes());
     }
+
+    // `Trailer` advertises field names in a comma-separated list. Its values keep their
+    // original casing, even though HeaderMap normalizes field names to lowercase.
+    let names = || {
+        value
+            .as_bytes()
+            .split(|&byte| byte == b',')
+            .map(<[u8]>::trim_ascii)
+    };
+    if !names().any(is_internal_header) {
+        return true;
+    }
+
+    let mut public = Vec::with_capacity(value.len());
+    for name in names().filter(|name| !name.is_empty() && !is_internal_header(name)) {
+        if !public.is_empty() {
+            public.extend_from_slice(b", ");
+        }
+        public.extend_from_slice(name);
+    }
+    if public.is_empty() {
+        return false;
+    }
+    let mut filtered = HeaderValue::try_from(public).expect("joining valid field value bytes");
+    filtered.set_sensitive(value.is_sensitive());
+    *value = filtered;
+    true
 }
 
 /// What Vanguard tells a replica about each forwarded request.
@@ -283,23 +324,86 @@ mod tests {
 mod gateway_header_tests {
     use super::*;
 
-    #[test]
-    fn every_vanguard_header_is_removed_in_any_letter_case() {
+    fn map(names: &[&str]) -> HeaderMap {
         let mut headers = HeaderMap::new();
-        for name in [
+        for name in names {
+            let name = HeaderName::from_bytes(name.as_bytes()).unwrap();
+            // Two values each, so a removal must take every value of a name.
+            headers.append(name.clone(), HeaderValue::from_static("v"));
+            headers.append(name, HeaderValue::from_static("w"));
+        }
+        headers
+    }
+
+    fn left(headers: &HeaderMap) -> Vec<&str> {
+        let mut left: Vec<_> = headers.keys().map(HeaderName::as_str).collect();
+        left.sort_unstable();
+        left
+    }
+
+    #[test]
+    fn ingress_removes_every_vanguard_and_internal_header_in_any_letter_case() {
+        let mut headers = map(&[
             "Vanguard-Client-Ip",
             "vanguard-route",
             "VANGUARD-anything",
             "x-vanguard-kept",
+            "X-Internal-User",
+            "X-INTERNAL-Foo",
+            "x-internal",
+            "x-internalised",
+            "x-intern",
+            "internal-x",
             "authorization",
-        ] {
-            let name = HeaderName::from_bytes(name.as_bytes()).unwrap();
-            headers.append(name, HeaderValue::from_static("v"));
-        }
-        remove_gateway_headers(&mut headers);
-        let mut left: Vec<_> = headers.keys().map(HeaderName::as_str).collect();
-        left.sort_unstable();
-        assert_eq!(left, ["authorization", "x-vanguard-kept"]);
+        ]);
+        remove_gateway_and_internal_headers(&mut headers);
+        assert_eq!(
+            left(&headers),
+            [
+                "authorization",
+                "internal-x",
+                "x-intern",
+                "x-internalised",
+                "x-vanguard-kept",
+            ]
+        );
+        assert_eq!(headers.get_all("authorization").iter().count(), 2);
+    }
+
+    #[test]
+    fn a_response_loses_only_its_internal_headers() {
+        let mut headers = map(&[
+            "X-Internal-Debug",
+            "x-internal-user",
+            "x-internal",
+            "set-cookie",
+            "vanguard-route",
+            "x-intern",
+            "x-internalised",
+            "content-type",
+        ]);
+        remove_internal_headers(&mut headers);
+        assert_eq!(
+            left(&headers),
+            [
+                "content-type",
+                "set-cookie",
+                "vanguard-route",
+                "x-intern",
+                "x-internalised",
+            ]
+        );
+        let cookies: Vec<_> = headers.get_all("set-cookie").iter().collect();
+        assert_eq!(cookies, ["v", "w"]);
+
+        // Nothing to remove leaves the map as it was.
+        let mut plain = map(&["content-type", "x-request-id", "set-cookie"]);
+        let before = plain.clone();
+        remove_internal_headers(&mut plain);
+        assert_eq!(plain, before);
+        let mut empty = HeaderMap::new();
+        remove_internal_headers(&mut empty);
+        assert!(empty.is_empty());
     }
 
     #[test]

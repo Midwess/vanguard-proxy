@@ -134,7 +134,9 @@ pub type DescribedBody = StreamBody<
 /// body's first frame is followed by a pause that long before the final frame. With
 /// `x-want-status`, the response has that status, and with `x-want-set-cookie` it sets
 /// that cookie. With `x-want-connection-option: <name>`, the response lists `<name>` in
-/// `Connection` and carries `<name>: 1`.
+/// `Connection` and carries `<name>: 1`. Each `x-want-response-header: <name>: <value>`
+/// line adds that response header, and each `x-want-trailer: <name>: <value>` line adds
+/// that field to the trailers a request asks for.
 async fn describe(request: Request<hyper::body::Incoming>) -> Response<DescribedBody> {
     let (head, body) = request.into_parts();
     let grpc_status = head.headers.get("x-want-grpc-status").cloned().or_else(|| {
@@ -187,6 +189,7 @@ async fn describe(request: Request<hyper::body::Incoming>) -> Response<Described
         let mut trailers = HeaderMap::new();
         trailers.insert("grpc-status", status);
         trailers.insert("grpc-message", HeaderValue::from_static("done"));
+        append_wanted(&mut trailers, &head.headers, "x-want-trailer");
         frames.push(Ok(Frame::trailers(trailers)));
     }
     let frames = futures_util::stream::iter(frames).then(move |frame| async move {
@@ -205,6 +208,7 @@ async fn describe(request: Request<hyper::body::Incoming>) -> Response<Described
             .headers_mut()
             .insert(hyper::header::SET_COOKIE, cookie.clone());
     }
+    append_wanted(response.headers_mut(), &head.headers, "x-want-response-header");
     if let Some(option) = head
         .headers
         .get("x-want-connection-option")
@@ -218,6 +222,19 @@ async fn describe(request: Request<hyper::body::Incoming>) -> Response<Described
         headers.insert(option, HeaderValue::from_static("1"));
     }
     response
+}
+
+/// Appends a field for every `<name>: <value>` line of the request's `want` header.
+fn append_wanted(fields: &mut HeaderMap, request: &HeaderMap, want: &str) {
+    for line in request.get_all(want) {
+        let Some((name, value)) = line.to_str().ok().and_then(|line| line.split_once(':')) else {
+            continue;
+        };
+        fields.append(
+            hyper::header::HeaderName::from_bytes(name.trim().as_bytes()).unwrap(),
+            HeaderValue::from_str(value.trim()).unwrap(),
+        );
+    }
 }
 
 #[derive(Clone, Copy)]

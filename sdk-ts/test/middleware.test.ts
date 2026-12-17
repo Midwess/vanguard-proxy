@@ -108,6 +108,22 @@ describe('approve', () => {
     });
   });
 
+  test('internal headers are edits like any other', async () => {
+    const { decision } = await decide(
+      (request) => {
+        request.headers.set('x-internal-user', 'u-42');
+        request.headers.delete('x-internal-trace');
+        return approve({ 'x-internal-session': 's-1', 'set-cookie': 'session=1' });
+      },
+      metadata({ headers: { 'x-internal-trace': ['t-0'] } }),
+    );
+    assert.deepEqual(decision, {
+      decision: 'approve',
+      request_headers: { set: { 'x-internal-user': ['u-42'] }, remove: ['x-internal-trace'] },
+      response_headers: { 'set-cookie': ['session=1'], 'x-internal-session': ['s-1'] },
+    });
+  });
+
   test('the handler sees the request and the gateway context', async () => {
     let seen: unknown;
     await decide((request) => {
@@ -153,6 +169,22 @@ describe('respond', () => {
       status: 200,
       headers: { 'content-type': ['text/plain'], 'x-cache': ['hit'] },
       body: 'cached',
+    });
+  });
+
+  test('internal headers are kept in a short-circuit', async () => {
+    const { decision } = await decide(
+      () =>
+        new Response(null, {
+          status: 401,
+          headers: { 'x-internal-reason': 'expired', 'www-authenticate': 'Bearer' },
+        }),
+    );
+    assert.deepEqual(decision, {
+      decision: 'respond',
+      status: 401,
+      headers: { 'www-authenticate': ['Bearer'], 'x-internal-reason': ['expired'] },
+      body: '',
     });
   });
 
