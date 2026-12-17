@@ -18,7 +18,7 @@ import {
   middlewareCallback as fetchCallback,
   type MiddlewareHandler,
 } from '../../src/middleware.js';
-import { rawExchange, runtime, text } from '../support.js';
+import { rawExchange, refusalText, runtime, text } from '../support.js';
 import {
   advertiseAddress,
   eventually,
@@ -223,7 +223,7 @@ test('a direct connection without a hello is refused before HTTP', { skip }, asy
   const exchange = await rawExchange(appPort, () =>
     text('GET /ts-open/items HTTP/1.1\r\nhost: x\r\n\r\n'),
   );
-  assert.deepEqual(exchange, { received: '', closed: true });
+  assert.deepEqual(exchange, { received: refusalText(2), closed: true });
   await assert.rejects(fetch(`http://127.0.0.1:${appPort}/ts-open/items`));
   // Some fetch implementations (Deno's) retry once on a connection closed before a response.
   assert.ok(app.refused >= before + 2, `${app.refused} refusals`);
@@ -273,6 +273,115 @@ test('the proxy directory finds the gateway and GatewayFetch sends through it', 
   const response = await new GatewayFetch(directory).fetch('/ts-open/via-directory');
   assert.equal(response.status, 200);
   assert.equal(((await response.json()) as { path: string }).path, '/ts-open/via-directory');
+});
+
+const nodeAdapter = runtime === 'node' || process.env.VANGUARD_E2E_ADAPTER === 'node';
+
+/**
+ * Serves `GET` with the replica's name and, on the node:http adapter, fails every `POST`
+ * after reading it: the socket is destroyed without an answer, like a handler that crashed
+ * after acting on the request.
+ */
+async function startEcho(
+  verifier: HelloVerifier,
+  port: number,
+  name: string,
+  posts: { count: number },
+): Promise<App> {
+  if (nodeAdapter) {
+    const { serve } = await import('../../src/node/index.js');
+    return serve(
+      verifier,
+      (request, response) => {
+        if (request.method === 'POST') {
+          request.resume();
+          request.on('end', () => {
+            posts.count += 1;
+            response.socket?.destroy();
+          });
+          return;
+        }
+        response.setHeader('content-type', 'application/json');
+        response.end(JSON.stringify({ replica: name }));
+      },
+      { port, host: '127.0.0.1', shutdownGraceMs: 500 },
+    );
+  }
+  const handler = () => Response.json({ replica: name });
+  if (runtime === 'deno') {
+    const { serve } = await import('../../src/deno/index.js');
+    return serve(verifier, handler, { port, hostname: '127.0.0.1' });
+  }
+  const { serve } = await import('../../src/bun/index.js');
+  return serve(verifier, handler, { port, hostname: '127.0.0.1' });
+}
+
+test('a refused hello is retried on another replica; a handler that fails is not replayed', {
+  skip,
+}, async () => {
+  const { gateway } = await setup();
+  const register = async (replicaId: string, port: number) => {
+    const admin = new AdminClient(gateway.adminUrl, replicaId, { logger: silentLogger });
+    const registration = await admin.register(
+      'ts-refuse',
+      '1.0.0',
+      {
+        routes: [
+          {
+            name: 'refuse',
+            path_prefix: '/ts-refuse',
+            replica_groups: [{ name: 'default', priority: 0 }],
+          },
+        ],
+      },
+      { url: `http://127.0.0.1:${port}`, detect_ip: false as const, groups: ['default'] },
+    );
+    return { admin, registration };
+  };
+  const servingPort = await freePort();
+  const refusingPort = await freePort();
+  const serving = await register(`${REPLICA_ID}-serving`, servingPort);
+  const refusing = await register(`${REPLICA_ID}-refusing`, refusingPort);
+  const posts = { count: 0 };
+  const servingVerifier = new HelloVerifier(serving.admin, serving.registration, {
+    logger: silentLogger,
+  });
+  // The refusing replica checks hellos as the serving one: every hello names another
+  // replica, so it refuses each with reason wrong_replica.
+  const apps = [
+    await startEcho(servingVerifier, servingPort, 'serving', posts),
+    await startEcho(servingVerifier, refusingPort, 'refusing', posts),
+  ];
+  try {
+    await eventually(async () => {
+      const answer = await fetch(`${gateway.proxyUrl}/ts-refuse/ready`);
+      await answer.body?.cancel();
+      return answer.status === 200 ? true : undefined;
+    });
+    for (let index = 0; index < 6; index += 1) {
+      const answer = await fetch(`${gateway.proxyUrl}/ts-refuse/items/${index}`);
+      assert.equal(answer.status, 200, `request ${index}`);
+      assert.deepEqual(await answer.json(), { replica: 'serving' });
+    }
+    assert.ok(apps[1] && apps[1].refused >= 1, 'the refusing replica refused a hello');
+    assert.match(gateway.logs(), /hello_refused/);
+    assert.match(gateway.logs(), /wrong_replica/);
+    if (nodeAdapter) {
+      const charged = await fetch(`${gateway.proxyUrl}/ts-refuse/charge`, {
+        method: 'POST',
+        body: '{"amount":100}',
+      });
+      await charged.body?.cancel();
+      assert.equal(charged.status, 502);
+      assert.equal(posts.count, 1, 'the POST was replayed');
+    }
+  } finally {
+    for (const app of apps) {
+      await app.close();
+    }
+    await refusing.admin.deregister().catch(() => {});
+    await serving.admin.deleteService('ts-refuse').catch(() => {});
+  }
 });
 
 test('deregister removes the instance from every service', { skip }, async () => {

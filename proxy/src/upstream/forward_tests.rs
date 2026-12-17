@@ -192,6 +192,17 @@ pub(crate) async fn send_from(
     }
 }
 
+/// Consecutive failures the gateway's worker counts against `address`.
+pub(crate) fn failures(gateway: &Rc<RequestPipeline>, address: SocketAddr) -> u8 {
+    gateway
+        .router()
+        .world()
+        .resource::<std::cell::RefCell<super::health::Health>>()
+        .unwrap()
+        .borrow()
+        .failures(address)
+}
+
 pub(crate) fn get(path: &str) -> Request<Bytes> {
     Request::builder()
         .uri(path)
@@ -799,6 +810,103 @@ mod retries {
                 assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
                 assert_eq!(accepted.get(), 1);
                 assert_eq!(upstream.observed.requests.get(), 1);
+            })
+            .await;
+    }
+
+    fn post(path: &str) -> Request<Bytes> {
+        Request::builder()
+            .method("POST")
+            .uri(path)
+            .header("host", "client.example")
+            .body(Bytes::from_static(b"charge the card"))
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_new_connection_closed_after_the_request_was_read_is_not_replayed() {
+        LocalSet::new()
+            .run_until(async {
+                // Reads each request whole, then closes without answering: the app acted
+                // on it and failed. Its tier comes first, so every pick dials it.
+                let (failing, requests) =
+                    super::super::testing::failing_after_reading(Speaks::Http1).await;
+                let backup = TestUpstream::start(Speaks::Http1, Duration::ZERO).await;
+                let gateway = gateway(
+                    &[
+                        (format!("http://{failing}/"), 10),
+                        (format!("http://{}/", backup.addr), 0),
+                    ],
+                    5,
+                );
+                for attempt in 1..=4 {
+                    let reply = send(&gateway, post("/r")).await;
+                    assert_eq!(reply.status, StatusCode::BAD_GATEWAY, "{}", reply.body);
+                    assert_eq!(requests.get(), attempt, "each request was read once");
+                }
+                assert_eq!(backup.observed.requests.get(), 0, "a request was replayed");
+                assert_eq!(
+                    failures(&gateway, failing),
+                    0,
+                    "a replica that read the request was charged"
+                );
+            })
+            .await;
+    }
+
+    #[tokio::test]
+    async fn calls_that_share_a_new_h2c_connection_the_replica_refuses_are_all_retried() {
+        LocalSet::new()
+            .run_until(async {
+                // Refuses 200 ms after the hello, so calls started meanwhile multiplex on
+                // the one new connection. Its tier comes first.
+                let (refusing, _) =
+                    super::super::testing::refusing_hellos_after(Duration::from_millis(200)).await;
+                let upstream = TestUpstream::start(Speaks::H2c, Duration::ZERO).await;
+                let gateway = gateway(
+                    &[
+                        (format!("grpc://{refusing}/"), 10),
+                        (format!("grpc://{}/", upstream.addr), 0),
+                    ],
+                    5,
+                );
+                let calls: Vec<_> = (0..20u64)
+                    .map(|index| {
+                        let gateway = Rc::clone(&gateway);
+                        tokio::task::spawn_local(async move {
+                            tokio::time::sleep(Duration::from_millis(index * 5)).await;
+                            let reply = send(&gateway, get("/r")).await;
+                            (reply.status, reply.body)
+                        })
+                    })
+                    .collect();
+                for (index, call) in calls.into_iter().enumerate() {
+                    let (status, body) = call.await.unwrap();
+                    assert_eq!(status, StatusCode::OK, "call {index}: {body}");
+                }
+                assert_eq!(upstream.observed.requests.get(), 20);
+            })
+            .await;
+    }
+
+    #[tokio::test]
+    async fn a_refusal_is_retried_and_counted_against_the_replica() {
+        LocalSet::new()
+            .run_until(async {
+                let (refusing, accepted) = super::super::testing::refusing_hellos().await;
+                let backup = TestUpstream::start(Speaks::Http1, Duration::ZERO).await;
+                let gateway = gateway(
+                    &[
+                        (format!("http://{refusing}/"), 10),
+                        (format!("http://{}/", backup.addr), 0),
+                    ],
+                    5,
+                );
+                let reply = send(&gateway, post("/r")).await;
+                assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+                assert_eq!(reply.body["body_bytes"], 15, "the body was replayed");
+                assert_eq!(accepted.get(), 1);
+                assert_eq!(failures(&gateway, refusing), 1);
             })
             .await;
     }

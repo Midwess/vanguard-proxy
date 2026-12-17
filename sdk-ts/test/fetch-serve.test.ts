@@ -11,6 +11,7 @@ import {
   concat,
   ordersVerifier,
   rawExchange,
+  refusalText,
   runtime,
   TestSigner,
   text,
@@ -157,10 +158,12 @@ describe(`serve on ${runtime}`, { skip }, () => {
     });
   };
 
-  const refusals: Array<[string, Parameters<typeof rawExchange>[1]]> = [
-    ['no preamble', () => GET('/')],
+  // Each case with the reason code its refusal carries.
+  const refusals: Array<[string, number, Parameters<typeof rawExchange>[1]]> = [
+    ['no preamble', 2, () => GET('/')],
     [
       'a bad signature',
+      7,
       async (client, local) => {
         const bytes = await hello(client, local);
         bytes[40] = (bytes[40] ?? 0) ^ 1;
@@ -169,16 +172,19 @@ describe(`serve on ${runtime}`, { skip }, () => {
     ],
     [
       'another replica',
+      10,
       async (client, local) => concat(await hello(client, local, { replica: 'x' }), GET('/')),
     ],
     [
       'another source',
+      11,
       async (client, local) =>
         concat(await hello(client, local, { sourcePort: client.port + 1 }), GET('/')),
     ],
-    ['a slow hello', async (client, local) => (await hello(client, local)).slice(0, 20)],
+    ['a slow hello', 1, async (client, local) => (await hello(client, local)).slice(0, 20)],
     [
       'an oversized hello',
+      3,
       async (client, local) => {
         const bytes = await hello(client, local);
         bytes[14] = 0x07;
@@ -191,12 +197,12 @@ describe(`serve on ${runtime}`, { skip }, () => {
     await ready();
     await servesVerifiedConnections();
     await answersCallbacks();
-    for (const [name, first] of refusals) {
+    for (const [name, code, first] of refusals) {
       const before = server.refused;
       const { received, closed } = await rawExchange(server.address.port, first, {
         waitMs: 1_500,
       });
-      assert.equal(received, '', name);
+      assert.equal(received, refusalText(code), name);
       assert.equal(closed, true, name);
       assert.equal(server.refused, before + 1, name);
     }

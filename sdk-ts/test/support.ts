@@ -321,3 +321,11 @@ export function text(value: string): Uint8Array {
 export function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
+
+/**
+ * What the SDK writes before closing a connection whose hello failed the check with reason
+ * `code`, as `rawExchange` receives it (latin1): the refusal signature, format 1, the code.
+ */
+export function refusalText(code: number): string {
+  return `\r\n\r\n\0\r\nREFUSE\n\x01${String.fromCharCode(code)}`;
+}

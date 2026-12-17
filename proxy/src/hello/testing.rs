@@ -54,6 +54,14 @@ pub async fn try_read_hello<S: AsyncRead + Unpin>(stream: &mut S) -> Option<Rece
     Some(decode(&preamble))
 }
 
+/// What the SDK writes before closing a connection whose hello it refused for `reason`.
+pub fn refusal(reason: u8) -> [u8; super::REFUSAL_LEN] {
+    let mut refusal = [0; super::REFUSAL_LEN];
+    refusal[..super::REFUSAL_PREFIX.len()].copy_from_slice(&super::REFUSAL_PREFIX);
+    refusal[super::REFUSAL_PREFIX.len()] = reason;
+    refusal
+}
+
 /// Parses a whole preamble.
 pub fn decode(preamble: &[u8]) -> ReceivedHello {
     let (signed, signature) = preamble.split_at(preamble.len() - SIGNATURE_LEN);

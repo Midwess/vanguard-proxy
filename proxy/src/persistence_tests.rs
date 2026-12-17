@@ -344,12 +344,13 @@ async fn a_forward_verifies_with_the_verifier_built_from_the_registration() -> T
                         .any(|key| u64::from(key.generation) == generation),
                     "{generation}"
                 );
-                // The same app closes a connection that did not come from Vanguard
+                // The same app refuses a connection that did not come from Vanguard
                 // without answering it.
                 let direct =
                     format!("GET /app HTTP/1.1\r\nHost: {app_addr}\r\nConnection: close\r\n\r\n");
                 let reply = exchange_raw(app_addr, &direct).await.unwrap_or_default();
-                assert!(reply.is_empty(), "{reply}");
+                let refusal = crate::hello::testing::refusal(2);
+                assert_eq!(reply.as_bytes(), refusal, "{reply:?}");
                 let _ = stop.send(());
                 Ok::<_, Box<dyn Error>>(())
             };

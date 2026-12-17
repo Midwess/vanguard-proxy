@@ -7,8 +7,33 @@ import type { Endpoint } from '../ip.js';
 import type { Logger } from '../log.js';
 import { Refusals } from '../refusals.js';
 
-/** Connections whose hello is still being read, at most. Beyond this a new connection is closed at once. */
+/** Connections whose hello is still being read, at most. Beyond this a new connection is refused at once. */
 export const MAX_PENDING_HELLOS = 1024;
+/**
+ * How long a refused connection is kept open, reading and dropping what the peer still
+ * sends, so it closes after the refusal with a FIN rather than a reset that could overtake it.
+ */
+export const REFUSAL_LINGER_MS = 500;
+
+/**
+ * Writes `error`'s refusal, ends the write side, and destroys the socket once the peer
+ * closes or `REFUSAL_LINGER_MS` passed. A peer that already left is destroyed at once.
+ */
+export function refuse(socket: net.Socket, error: HelloError): void {
+  // Keep a listener so a late socket error is not an uncaught exception.
+  socket.on('error', () => {});
+  const refusal = error.refusal();
+  if (!refusal || socket.destroyed) {
+    socket.destroy();
+    return;
+  }
+  const timer = setTimeout(() => socket.destroy(), REFUSAL_LINGER_MS);
+  socket.once('close', () => clearTimeout(timer));
+  socket.on('data', () => {});
+  socket.once('end', () => socket.destroy());
+  socket.resume();
+  socket.end(refusal);
+}
 
 export interface VanguardListenerOptions {
   /** Connections whose hello is still being read, at most; `MAX_PENDING_HELLOS` by default. */
@@ -116,8 +141,9 @@ export class VanguardListener {
       return;
     }
     if (this.#pending.size >= this.#maxPending) {
-      this.#refusals.record(HelloError.overloaded(), where.peer);
-      socket.destroy();
+      const overloaded = HelloError.overloaded();
+      this.#refusals.record(overloaded, where.peer);
+      refuse(socket, overloaded);
       return;
     }
     this.#pending.add(socket);
@@ -140,13 +166,11 @@ export class VanguardListener {
       }
       settled = true;
       detach();
-      // Keep a listener so a late socket error is not an uncaught exception.
-      socket.on('error', () => {});
-      socket.destroy();
       const refusal =
         error instanceof HelloError
           ? error
           : new HelloError('io', `verifying the connection hello failed: ${String(error)}`);
+      refuse(socket, refusal);
       this.#refusals.record(refusal, where.peer);
     };
     const onData = (chunk: Buffer) => {

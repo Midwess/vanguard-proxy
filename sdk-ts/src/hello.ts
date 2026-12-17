@@ -22,6 +22,13 @@
  * service version, so every request on it went through Vanguard's routing, plugins and
  * middleware. Nothing is encrypted, and an attacker on the network path who can both read
  * and inject packets can still tamper with a connection after its hello.
+ *
+ * A refused connection gets `HelloError.refusal()` before it closes: 16 bytes, the refusal
+ * signature `\r\n\r\n\0\r\nREFUSE\n`, format 1, and the code of the check that
+ * failed (`REFUSAL_CODES`). Vanguard retries the request on another replica, and counts the
+ * refusal against this replica's health, only when a new connection's first bytes are a
+ * refusal; a connection that closes without one (a handler that crashed) is an ordinary
+ * upstream failure, because the request may have been acted on, and is never resent.
  */
 
 import type { Registration } from './admin.js';
@@ -60,6 +67,30 @@ export const MAX_HELLO_BYTES = 1024;
 export const HELLO_TIMEOUT_MS = 3_000;
 /** How far the hello's signing time may be from the local clock, either way, in seconds. */
 export const HELLO_WINDOW_SECONDS = 30;
+/**
+ * A refusal's first fifteen bytes: the signature `\r\n\r\n\0\r\nREFUSE\n` and format 1.
+ * The sixteenth is the reason code. No HTTP/1.1 response, HTTP/2 frame or TLS record starts
+ * this way.
+ */
+export const REFUSAL_PREFIX: Uint8Array = Uint8Array.of(
+  0x0d,
+  0x0a,
+  0x0d,
+  0x0a,
+  0x00,
+  0x0d,
+  0x0a,
+  0x52,
+  0x45,
+  0x46,
+  0x55,
+  0x53,
+  0x45,
+  0x0a,
+  0x01,
+);
+/** A whole refusal. */
+export const REFUSAL_LEN = 16;
 
 /** Why a connection was closed. Each kind is one check, in the order they run. */
 export type HelloErrorKind =
@@ -80,6 +111,28 @@ export type HelloErrorKind =
   /** The listener already had its maximum of connections waiting for their hello. */
   | 'overloaded';
 
+/**
+ * The code a refusal carries for each check, the same as the Rust SDK's; a peer that closed
+ * before its hello (`closed`) reads nothing more and gets no refusal.
+ */
+export const REFUSAL_CODES: Readonly<Record<Exclude<HelloErrorKind, 'closed'>, number>> =
+  Object.freeze({
+    io: 0,
+    timeout: 1,
+    not_proxy_v2: 2,
+    oversized: 3,
+    malformed: 4,
+    unsupported_format: 5,
+    unknown_key: 6,
+    bad_signature: 7,
+    outside_window: 8,
+    wrong_service: 9,
+    wrong_replica: 10,
+    source_mismatch: 11,
+    destination_mismatch: 12,
+    overloaded: 13,
+  });
+
 export class HelloError extends Error {
   override readonly name = 'HelloError';
 
@@ -88,6 +141,21 @@ export class HelloError extends Error {
     message: string,
   ) {
     super(message);
+  }
+
+  /**
+   * The bytes to write before closing a connection refused for this reason, so Vanguard
+   * knows the replica read none of the request and may retry it elsewhere; `undefined` for
+   * a peer that already closed.
+   */
+  refusal(): Uint8Array | undefined {
+    if (this.kind === 'closed') {
+      return undefined;
+    }
+    const refusal = new Uint8Array(REFUSAL_LEN);
+    refusal.set(REFUSAL_PREFIX);
+    refusal[REFUSAL_PREFIX.length] = REFUSAL_CODES[this.kind];
+    return refusal;
   }
 
   static timeout(ms: number): HelloError {

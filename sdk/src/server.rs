@@ -4,11 +4,12 @@
 //!
 //! [`VanguardListener`] owns the whole accept loop. Every accepted connection's hello is
 //! read and verified on its own task, so a slow or hostile peer never delays the others;
-//! a connection that fails is closed inside the listener, counted, and logged (at most one
-//! line a second). `accept` yields only `(VerifiedStream, ConnectionHello)`, so an app
-//! built on it never touches an unverified socket.
+//! a connection that fails gets the refusal ([`HelloError::refusal`]) and is closed inside
+//! the listener, counted, and logged (at most one line a second). `accept` yields only
+//! `(VerifiedStream, ConnectionHello)`, so an app built on it never touches an unverified
+//! socket.
 
-use crate::hello::{ConnectionHello, HelloError, HelloVerifier, verify_hello};
+use crate::hello::{ConnectionHello, HelloError, HelloVerifier, verify_hello, write_refusal};
 use axum::http;
 use axum::{Router, extract::Request};
 use std::{
@@ -37,6 +38,11 @@ use tower::{Layer, Service, ServiceExt, util::Either};
 pub const MAX_PENDING_HELLOS: usize = 1024;
 /// Verified connections waiting for `accept`. When it is full, verification waits.
 const VERIFIED_QUEUE: usize = 64;
+/// How long a refused connection is kept open, reading and dropping what the peer still
+/// sends, so it closes after the refusal with a FIN rather than a reset.
+const REFUSAL_LINGER: Duration = Duration::from_millis(500);
+/// The most bytes read from a refused connection while it lingers.
+const REFUSAL_DRAIN_BYTES: usize = 64 * 1024;
 
 /// A TCP listener that yields only connections whose connection hello passed.
 pub struct VanguardListener {
@@ -140,6 +146,10 @@ async fn accept_loop(
         };
         let Ok(permit) = Arc::clone(&pending).try_acquire_owned() else {
             refusals.record(&HelloError::Overloaded, peer);
+            tokio::spawn(async move {
+                write_refusal(&mut stream, &HelloError::Overloaded).await;
+                close_refused(stream).await;
+            });
             continue;
         };
         let verifier = verifier.clone();
@@ -153,13 +163,38 @@ async fn accept_loop(
                 Ok(hello) => {
                     let _ = verified.send(VerifiedStream { stream, hello }).await;
                 }
-                Err(error) => refusals.record(&error, peer),
+                Err(error) => {
+                    refusals.record(&error, peer);
+                    if error != HelloError::Closed {
+                        close_refused(stream).await;
+                    }
+                }
             }
         });
         if sender.is_closed() {
             return;
         }
     }
+}
+
+/// Closes a connection whose refusal was written: ends the write side after the refusal,
+/// then reads and drops what the peer still sends until it closes, for at most
+/// [`REFUSAL_LINGER`]. Closing with unread bytes would reset the connection, and a reset
+/// can overtake the refusal.
+async fn close_refused(mut stream: TcpStream) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let _ = stream.shutdown().await;
+    let _ = tokio::time::timeout(REFUSAL_LINGER, async {
+        let mut drained = 0;
+        let mut buffer = [0; 4096];
+        while drained < REFUSAL_DRAIN_BYTES {
+            match stream.read(&mut buffer).await {
+                Ok(0) | Err(_) => break,
+                Ok(read) => drained += read,
+            }
+        }
+    })
+    .await;
 }
 
 /// Counts refused connections and logs them at most once a second.

@@ -22,6 +22,7 @@ import {
   concat,
   ordersVerifier,
   rawExchange,
+  refusalText,
   runtime,
   sleep,
   TestSigner,
@@ -141,11 +142,15 @@ describe('serve (HTTP/1.1)', { skip }, () => {
     );
   });
 
-  const refusals: Array<[string, (signer: TestSigner) => Parameters<typeof rawExchange>[1]]> = [
-    ['no preamble (plain HTTP)', () => () => GET('/')],
-    ['garbage', () => () => text('\r\n\r\n\0\r\nQUIX garbage garbage')],
+  // Each case with the reason code its refusal carries.
+  const refusals: Array<
+    [string, number, (signer: TestSigner) => Parameters<typeof rawExchange>[1]]
+  > = [
+    ['no preamble (plain HTTP)', 2, () => () => GET('/')],
+    ['garbage', 2, () => () => text('\r\n\r\n\0\r\nQUIX garbage garbage')],
     [
       'a bad signature',
+      7,
       (signer) => async (client, local) => {
         const hello = await helloFor(signer, client, local);
         hello[hello.length - 1] = (hello[hello.length - 1] ?? 0) ^ 1;
@@ -154,21 +159,25 @@ describe('serve (HTTP/1.1)', { skip }, () => {
     ],
     [
       'another replica',
+      10,
       (signer) => async (client, local) =>
         concat(await helloFor(signer, client, local, { replica: 'orders-0000' }), GET('/')),
     ],
     [
       'another version',
+      9,
       (signer) => async (client, local) =>
         concat(await helloFor(signer, client, local, { service: 'orders@1.9.0' }), GET('/')),
     ],
     [
       'another source',
+      11,
       (signer) => async (client, local) =>
         concat(await helloFor(signer, client, local, { sourcePort: client.port + 1 }), GET('/')),
     ],
     [
       'another destination',
+      12,
       (signer) => async (client, local) =>
         concat(
           await helloFor(signer, client, local, { destinationPort: local.port + 1 }),
@@ -177,16 +186,19 @@ describe('serve (HTTP/1.1)', { skip }, () => {
     ],
     [
       'a stale signing time',
+      8,
       (signer) => async (client, local) =>
         concat(await helloFor(signer, client, local, { signedAt: unixNow() - 31 }), GET('/')),
     ],
     [
       'an unknown key generation',
+      6,
       () => async (client, local) =>
         concat(await helloFor(await TestSigner.rfc8032(9), client, local), GET('/')),
     ],
     [
       'an oversized hello',
+      3,
       (signer) => async (client, local) => {
         const hello = await helloFor(signer, client, local);
         hello[14] = 0x07;
@@ -196,17 +208,18 @@ describe('serve (HTTP/1.1)', { skip }, () => {
     ],
     [
       'a slow hello',
+      1,
       (signer) => async (client, local) => (await helloFor(signer, client, local)).slice(0, 20),
     ],
   ];
 
-  for (const [name, first] of refusals) {
-    test(`a connection with ${name} is closed without an answer`, async () => {
+  for (const [name, code, first] of refusals) {
+    test(`a connection with ${name} is refused without an answer`, async () => {
       const before = server.refused;
       const { received, closed } = await rawExchange(server.address.port, first(signer), {
         waitMs: 1_500,
       });
-      assert.equal(received, '');
+      assert.equal(received, refusalText(code), 'the refusal and nothing else');
       assert.equal(closed, true);
       assert.equal(server.refused, before + 1);
     });

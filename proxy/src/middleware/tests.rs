@@ -677,6 +677,40 @@ mod failures {
     }
 
     #[tokio::test]
+    async fn a_callback_read_on_a_new_connection_and_left_unanswered_is_not_resent() {
+        LocalSet::new()
+            .run_until(async {
+                let upstream = TestUpstream::start(Speaks::Http1, Duration::ZERO).await;
+                // Reads the callback whole, then closes without answering.
+                let (failing, callbacks) =
+                    crate::upstream::testing::failing_after_reading(Speaks::Http1).await;
+                let other = Callback::approving().await;
+                // `r0` sorts first, so the first pick dials it.
+                let identity = Provider::new(
+                    "identity",
+                    "auth",
+                    [format!("http://{failing}/"), other.url()],
+                );
+                let gateway = Setup::to(base(&upstream, "http"))
+                    .with_chain(&["auth"], vec![identity])
+                    .gateway();
+                assert_eq!(
+                    send(&gateway, get("/r")).await.status,
+                    StatusCode::BAD_GATEWAY
+                );
+                assert_eq!(callbacks.get(), 1);
+                assert_eq!(other.calls(), 0, "the callback was resent");
+                assert_eq!(upstream.observed.requests.get(), 0);
+                assert_eq!(
+                    crate::upstream::forward_tests::failures(&gateway, failing),
+                    0,
+                    "a provider that read the callback was charged"
+                );
+            })
+            .await;
+    }
+
+    #[tokio::test]
     async fn a_slow_callback_answers_504() {
         LocalSet::new()
             .run_until(async {

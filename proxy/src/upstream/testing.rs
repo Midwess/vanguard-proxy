@@ -230,8 +230,16 @@ impl<F: Future + 'static> hyper::rt::Executor<F> for LocalExec {
 }
 
 /// A replica that refuses every connection hello the way the SDK does: it reads the
-/// hello, then closes the connection before reading any HTTP. Counts accepted connections.
+/// hello, writes the refusal (reason: another service version), and closes the connection
+/// before reading any HTTP. Counts accepted connections.
 pub async fn refusing_hellos() -> (SocketAddr, Rc<Cell<usize>>) {
+    refusing_hellos_after(Duration::ZERO).await
+}
+
+/// Like [`refusing_hellos`], but each refusal comes `delay` after the hello arrived, so
+/// requests can queue on the new connection meanwhile.
+pub async fn refusing_hellos_after(delay: Duration) -> (SocketAddr, Rc<Cell<usize>>) {
+    use tokio::io::AsyncWriteExt;
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let accepted = Rc::new(Cell::new(0));
@@ -239,11 +247,63 @@ pub async fn refusing_hellos() -> (SocketAddr, Rc<Cell<usize>>) {
     tokio::task::spawn_local(async move {
         while let Ok((mut stream, _)) = listener.accept().await {
             counted.set(counted.get() + 1);
-            let _ = crate::hello::testing::try_read_hello(&mut stream).await;
-            drop(stream);
+            tokio::task::spawn_local(async move {
+                if crate::hello::testing::try_read_hello(&mut stream)
+                    .await
+                    .is_some()
+                {
+                    tokio::time::sleep(delay).await;
+                    let _ = stream
+                        .write_all(&crate::hello::testing::refusal(WRONG_SERVICE))
+                        .await;
+                    let _ = stream.shutdown().await;
+                }
+                drop(stream);
+            });
         }
     });
     (addr, accepted)
+}
+
+/// The SDK's reason code for a hello naming another service version.
+pub const WRONG_SERVICE: u8 = 9;
+
+/// A replica that accepts every hello, reads each request whole, and closes the connection
+/// without answering, the way an app whose handler failed after acting on the request
+/// leaves it. Counts the requests it read.
+pub async fn failing_after_reading(speaks: Speaks) -> (SocketAddr, Rc<Cell<usize>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let requests = Rc::new(Cell::new(0));
+    let counted = Rc::clone(&requests);
+    tokio::task::spawn_local(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let counted = Rc::clone(&counted);
+            tokio::task::spawn_local(async move {
+                read_hello(&mut stream).await;
+                let service = service_fn(move |request: Request<hyper::body::Incoming>| {
+                    let counted = Rc::clone(&counted);
+                    async move {
+                        let _ = request.into_body().collect().await;
+                        counted.set(counted.get() + 1);
+                        Err::<Response<DescribedBody>, _>(std::io::Error::other("handler failed"))
+                    }
+                });
+                let io = TokioIo::new(stream);
+                let _ = match speaks {
+                    Speaks::Http1 => conn::http1::Builder::new()
+                        .serve_connection(io, service)
+                        .await
+                        .map_err(|_| ()),
+                    Speaks::H2c => conn::http2::Builder::new(LocalExec)
+                        .serve_connection(io, service)
+                        .await
+                        .map_err(|_| ()),
+                };
+            });
+        }
+    });
+    (addr, requests)
 }
 
 /// An HTTP/1.1 replica that answers the first request on each connection with `200` and

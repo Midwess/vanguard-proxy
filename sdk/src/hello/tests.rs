@@ -485,3 +485,61 @@ mod reading {
         );
     }
 }
+
+#[test]
+fn a_refusal_is_the_pinned_bytes_with_the_check_that_failed() {
+    // The shared test vector: `vanguard-proxy` and the TypeScript SDK pin these bytes too.
+    let refusal = HelloError::WrongService {
+        signed: "orders@1.9.0".into(),
+        expected: "orders@1.8.0".into(),
+    }
+    .refusal()
+    .unwrap();
+    assert_eq!(refusal.to_vec(), unhex("0d0a0d0a000d0a5245465553450a0109"));
+    let codes = [
+        (HelloError::Io(io::ErrorKind::ConnectionReset), 0),
+        (HelloError::Timeout(Duration::from_secs(3)), 1),
+        (HelloError::NotProxyV2, 2),
+        (HelloError::Oversized(2000), 3),
+        (HelloError::Malformed("length"), 4),
+        (HelloError::UnsupportedFormat(2), 5),
+        (HelloError::UnknownKey(9), 6),
+        (HelloError::BadSignature, 7),
+        (
+            HelloError::OutsideWindow {
+                signed_at: 0,
+                now: 60,
+            },
+            8,
+        ),
+        (
+            HelloError::WrongReplica {
+                signed: "a".into(),
+                expected: "b".into(),
+            },
+            10,
+        ),
+        (
+            HelloError::SourceMismatch {
+                signed: address("10.0.0.1:1"),
+                peer: address("10.0.0.1:2"),
+            },
+            11,
+        ),
+        (
+            HelloError::DestinationMismatch {
+                signed: address("10.0.0.1:1"),
+                local: address("10.0.0.1:2"),
+            },
+            12,
+        ),
+        (HelloError::Overloaded, 13),
+    ];
+    for (error, code) in codes {
+        let refusal = error.refusal().unwrap();
+        assert_eq!(refusal[..15], *b"\r\n\r\n\0\r\nREFUSE\n\x01", "{error}");
+        assert_eq!(refusal[15], code, "{error}");
+    }
+    // A peer that closed reads nothing more.
+    assert_eq!(HelloError::Closed.refusal(), None);
+}

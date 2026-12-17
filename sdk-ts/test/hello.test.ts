@@ -10,6 +10,7 @@ import {
   type HelloErrorKind,
   PreambleReader,
   parseHello,
+  REFUSAL_LEN,
 } from '../src/hello.js';
 import { decodeBase64Url, parseKeys } from '../src/keys.js';
 import {
@@ -363,5 +364,40 @@ describe('reading the preamble', () => {
     const reader = new PreambleReader();
     assert.equal(reader.push(unhex('0d0a0d0a')), undefined);
     assert.equal(reader.length, 4);
+  });
+});
+
+describe('a refusal', () => {
+  test('is the pinned bytes with the code of the check that failed', () => {
+    // The shared test vector: vanguard-proxy and the Rust SDK pin these bytes too.
+    const refusal = new HelloError('wrong_service', 'another version').refusal();
+    assert.equal(refusal && hex(refusal), '0d0a0d0a000d0a5245465553450a0109');
+    const codes: Array<[HelloErrorKind, number]> = [
+      ['io', 0],
+      ['timeout', 1],
+      ['not_proxy_v2', 2],
+      ['oversized', 3],
+      ['malformed', 4],
+      ['unsupported_format', 5],
+      ['unknown_key', 6],
+      ['bad_signature', 7],
+      ['outside_window', 8],
+      ['wrong_service', 9],
+      ['wrong_replica', 10],
+      ['source_mismatch', 11],
+      ['destination_mismatch', 12],
+      ['overloaded', 13],
+    ];
+    for (const [kind, code] of codes) {
+      const bytes = new HelloError(kind, kind).refusal();
+      assert.ok(bytes, kind);
+      assert.equal(hex(bytes.subarray(0, 15)), '0d0a0d0a000d0a5245465553450a01', kind);
+      assert.equal(bytes[15], code, kind);
+      assert.equal(bytes.length, REFUSAL_LEN, kind);
+    }
+  });
+
+  test('is not written to a peer that closed before its hello', () => {
+    assert.equal(HelloError.closed().refusal(), undefined);
   });
 });

@@ -341,10 +341,11 @@ impl RequestPipeline {
                 },
                 Err(_) => return Err(ForwardError::InvalidTarget),
             };
-            // A new connection's replica may refuse its hello and close before reading the
-            // request; keep what it takes to send the request again. Pooled connections
+            // A new connection's replica may refuse its hello, reading none of the request;
+            // keep what it takes to send the request again. That includes a new HTTP/2
+            // connection other requests already share. Connections the replica answered
             // never retry, so they copy nothing.
-            let replay = if connection.is_fresh() {
+            let replay = if connection.is_unanswered() {
                 body.replay()
                     .map(|body| ((replay_head(&parts), rewrite.clone()), body))
             } else {
@@ -370,14 +371,14 @@ impl RequestPipeline {
                     }
                 }
                 Err(ForwardError::Timeout) => health.borrow_mut().record_failure(address),
-                Err(failure @ ForwardError::HelloRefused(_)) => {
+                Err(ForwardError::HelloRefused(refusal)) => {
                     health.borrow_mut().record_failure(address);
                     let matched = route.matched();
                     let replica_id = &*route.replica(replica).id;
                     if let Some(suppressed) =
                         crate::repeats::admit("upstream.hello_refused", replica_id)
                     {
-                        ::log::warn!(event = "upstream.hello_refused", service = matched.service.name.as_str(), route = matched.route, replica = replica_id, address:% = address, attempt = attempt, suppressed = suppressed, error:% = failure; "the replica closed a new connection before answering; it refused the connection hello");
+                        ::log::warn!(event = "upstream.hello_refused", service = matched.service.name.as_str(), route = matched.route, replica = replica_id, address:% = address, attempt = attempt, reason = refusal.reason(), suppressed = suppressed; "the replica refused the connection hello");
                     }
                 }
                 Err(_) => {}

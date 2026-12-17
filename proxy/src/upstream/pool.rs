@@ -6,7 +6,11 @@
 //! when there is none, send, and hand the sender back (`checkin`). No `RefCell` borrow of
 //! the pool is held across an `await`.
 
-use super::{preamble::Preamble, timeouts::WriteTimeout, tls::UpstreamTls};
+use super::{
+    preamble::{HelloAnswer, Preamble},
+    timeouts::WriteTimeout,
+    tls::UpstreamTls,
+};
 use crate::{
     body::RequestBody,
     hello::{self, HelloTarget, SigningKey},
@@ -23,6 +27,7 @@ use std::{
     io,
     net::SocketAddr,
     rc::Rc,
+    sync::Arc,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use tokio::{
@@ -131,21 +136,25 @@ impl HelloIdentity {
     }
 }
 
-/// A connection's request side with the target its hello named.
+/// A connection's request side with the target its hello named and the replica's answer
+/// to that hello.
 pub struct HelloSender {
     pub sender: Sender,
     pub identity: Rc<HelloIdentity>,
+    pub answer: Arc<HelloAnswer>,
 }
 
 struct Idle {
     sender: http1::SendRequest<RequestBody>,
     identity: Rc<HelloIdentity>,
+    answer: Arc<HelloAnswer>,
     since: Instant,
 }
 
 struct Multiplexed {
     sender: http2::SendRequest<RequestBody>,
     identity: Rc<HelloIdentity>,
+    answer: Arc<HelloAnswer>,
     last_used: Instant,
 }
 
@@ -195,6 +204,7 @@ impl Pool {
                 Some(HelloSender {
                     sender: Sender::Http2(entry.sender.clone()),
                     identity: Rc::clone(&entry.identity),
+                    answer: Arc::clone(&entry.answer),
                 })
             }
             Protocol::Http1 => {
@@ -208,6 +218,7 @@ impl Pool {
                 Some(HelloSender {
                     sender: Sender::Http1(entry.sender),
                     identity: entry.identity,
+                    answer: entry.answer,
                 })
             }
         }
@@ -216,7 +227,11 @@ impl Pool {
     /// Returns a sender after its request was sent. An HTTP/1.1 connection becomes ready
     /// again once the response body ends; until then checkout skips it.
     pub fn checkin(&mut self, origin: Origin, sender: HelloSender, now: Instant) {
-        let HelloSender { sender, identity } = sender;
+        let HelloSender {
+            sender,
+            identity,
+            answer,
+        } = sender;
         match sender {
             Sender::Http2(sender) => {
                 if sender.is_closed() {
@@ -230,11 +245,13 @@ impl Pool {
                     Some(entry) => {
                         entry.sender = sender;
                         entry.identity = identity;
+                        entry.answer = answer;
                         entry.last_used = now;
                     }
                     None => entries.push(Multiplexed {
                         sender,
                         identity,
+                        answer,
                         last_used: now,
                     }),
                 }
@@ -248,6 +265,7 @@ impl Pool {
                     idle.push(Idle {
                         sender,
                         identity,
+                        answer,
                         since: now,
                     });
                 }
@@ -337,22 +355,36 @@ pub async fn connect(
         &mut preamble,
     );
     // Sent with the first bytes that follow it: the TLS ClientHello, the HTTP/2 preface or
-    // the first request head.
-    let stream = Preamble::new(stream, preamble);
+    // the first request head. The first bytes back say whether the replica accepted it.
+    let answer = Arc::new(HelloAnswer::default());
+    let stream = Preamble::new(stream, preamble, Arc::clone(&answer));
     log::debug!(event = "upstream.hello_sent", address:% = origin.address, service = hello.target.service, replica = hello.target.replica; "opened a connection with a hello");
     let identity = HelloIdentity::new(hello.target);
     let Some((name, upstream_tls)) = tls else {
         let sender = handshake(origin.protocol, WriteTimeout::new(stream, write_timeout)).await?;
-        return Ok(HelloSender { sender, identity });
+        return Ok(HelloSender {
+            sender,
+            identity,
+            answer,
+        });
     };
     let name = ServerName::try_from(name.to_owned())
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid TLS server name"))?;
     let connector = upstream_tls.connector(origin.protocol);
     let stream = timeout_at(deadline, connector.connect(name, stream))
         .await
-        .map_err(timed_out)??;
+        .map_err(timed_out)?
+        .map_err(|error| match answer.refusal() {
+            // The replica refused the hello instead of starting TLS.
+            Some(refusal) => io::Error::new(io::ErrorKind::ConnectionRefused, refusal),
+            None => error,
+        })?;
     let sender = handshake(origin.protocol, WriteTimeout::new(stream, write_timeout)).await?;
-    Ok(HelloSender { sender, identity })
+    Ok(HelloSender {
+        sender,
+        identity,
+        answer,
+    })
 }
 
 /// The HTTP handshake on an established stream.

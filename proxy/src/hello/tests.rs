@@ -198,3 +198,31 @@ fn unusable_key_rows_are_rejected() {
     );
     assert_eq!(key().generation(), 1);
 }
+
+#[test]
+fn the_refusal_is_pinned() {
+    // The shared test vector: the Rust and TypeScript SDKs write exactly these bytes when
+    // a hello names another service version (reason 9).
+    assert_eq!(
+        testing::refusal(9),
+        [
+            0x0d, 0x0a, 0x0d, 0x0a, 0x00, 0x0d, 0x0a, 0x52, 0x45, 0x46, 0x55, 0x53, 0x45, 0x0a,
+            0x01, 0x09,
+        ]
+    );
+    assert_eq!(refusal_reason(9), "wrong_service");
+    assert_eq!(refusal_reason(13), "overloaded");
+    assert_eq!(refusal_reason(200), "unknown");
+}
+
+#[test]
+fn a_refusal_cannot_be_read_as_a_response() {
+    let refusal = testing::refusal(1);
+    assert!(!refusal.starts_with(b"HTTP/"));
+    // An HTTP/2 frame header: 24-bit length, then the type.
+    let length = u32::from_be_bytes([0, refusal[0], refusal[1], refusal[2]]);
+    assert!(length > 16_384, "over the smallest maximum frame size");
+    assert_ne!(refusal[3], 0x04, "not SETTINGS");
+    // A TLS record's content type.
+    assert!(!(20..=24).contains(&refusal[0]));
+}

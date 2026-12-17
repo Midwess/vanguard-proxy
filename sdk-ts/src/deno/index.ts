@@ -30,8 +30,45 @@ interface DenoConn {
   readonly localAddr: DenoNetAddr;
   readonly remoteAddr: DenoNetAddr;
   read(buffer: Uint8Array): Promise<number | null>;
+  write(bytes: Uint8Array): Promise<number>;
+  closeWrite(): Promise<void>;
   close(): void;
   setNoDelay?(noDelay?: boolean): void;
+}
+
+/**
+ * How long a refused connection is kept open, reading and dropping what the peer still
+ * sends, so it closes after the refusal with a FIN rather than a reset that could overtake it.
+ */
+const REFUSAL_LINGER_MS = 500;
+
+/**
+ * Writes `error`'s refusal, ends the write side, and closes the connection once the peer
+ * closes or `REFUSAL_LINGER_MS` passed. Best effort: a peer that left reads nothing anyway.
+ */
+async function refuse(conn: DenoConn, error: HelloError): Promise<void> {
+  const refusal = error.refusal();
+  if (!refusal) {
+    close(conn);
+    return;
+  }
+  const timer = setTimeout(() => close(conn), REFUSAL_LINGER_MS);
+  try {
+    let written = 0;
+    while (written < refusal.length) {
+      written += await conn.write(refusal.subarray(written));
+    }
+    await conn.closeWrite();
+    const drain = new Uint8Array(4096);
+    while ((await conn.read(drain)) !== null) {
+      // Dropped: nothing after a refused hello is read as HTTP.
+    }
+  } catch {
+    // Closed meanwhile.
+  } finally {
+    clearTimeout(timer);
+    close(conn);
+  }
 }
 
 interface DenoListener extends AsyncIterable<DenoConn> {
@@ -117,8 +154,9 @@ export function serve(
     const peer = { address: conn.remoteAddr.hostname, port: conn.remoteAddr.port };
     const local = { address: conn.localAddr.hostname, port: conn.localAddr.port };
     if (pending >= maxPending) {
-      refusals.record(HelloError.overloaded(), peer);
-      conn.close();
+      const overloaded = HelloError.overloaded();
+      refusals.record(overloaded, peer);
+      void refuse(conn, overloaded);
       return;
     }
     pending += 1;
@@ -127,7 +165,19 @@ export function serve(
     let timedOut = false;
     const timer = setTimeout(() => {
       timedOut = true;
-      close(conn);
+      // The pending read ends when the connection closes; the refusal goes out first.
+      const refusal = HelloError.timeout(verifier.timeoutMs).refusal();
+      void (async () => {
+        try {
+          if (refusal) {
+            await conn.write(refusal);
+            await conn.closeWrite();
+          }
+        } catch {
+          // Closed meanwhile.
+        }
+        close(conn);
+      })();
     }, verifier.timeoutMs);
     let hello: Awaited<ReturnType<HelloVerifier['verify']>>;
     try {
@@ -144,14 +194,16 @@ export function serve(
     } catch (error) {
       clearTimeout(timer);
       pending -= 1;
-      open.delete(conn);
-      close(conn);
       const refusal = timedOut
         ? HelloError.timeout(verifier.timeoutMs)
         : error instanceof HelloError
           ? error
           : HelloError.io(error);
       refusals.record(refusal, peer);
+      if (!timedOut) {
+        await refuse(conn, refusal);
+      }
+      open.delete(conn);
       return;
     }
     clearTimeout(timer);

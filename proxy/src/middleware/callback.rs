@@ -4,8 +4,8 @@
 //! A callback goes to a current replica of the provider, chosen like an upstream request:
 //! the middleware's own weighted rotation over its tiers, address health and rotation, and
 //! the per-worker pool. A connect failure sends no byte, so it is retried once on another
-//! replica, as is a callback on a new connection the replica closed before answering (it
-//! refused the connection hello); anything else after sending is never resent.
+//! replica, as is a callback whose connection hello the replica refused (it read none of
+//! the callback); anything else after sending is never resent, even on a new connection.
 
 use crate::{
     body::RequestBody,
@@ -22,6 +22,7 @@ use crate::{
         headers::GATEWAY_HEADER_PREFIX,
         health::Health,
         pool::{Hello, Pool, Protocol},
+        preamble::HelloRefusal,
         tls::UpstreamTls,
     },
 };
@@ -142,8 +143,8 @@ pub enum CallbackError {
     NoReplica,
     Connect(io::Error),
     Exchange(hyper::Error),
-    /// The replica closed a new connection before answering: it refused the hello.
-    HelloRefused(hyper::Error),
+    /// The replica refused the connection hello and read none of the callback.
+    HelloRefused(HelloRefusal),
     Status(StatusCode),
     Invalid(&'static str),
     Timeout,
@@ -169,10 +170,7 @@ impl fmt::Display for CallbackError {
             CallbackError::NoReplica => f.write_str("the provider has no eligible replica"),
             CallbackError::Connect(error) => write!(f, "connect failed: {error}"),
             CallbackError::Exchange(error) => write!(f, "callback exchange failed: {error}"),
-            CallbackError::HelloRefused(error) => write!(
-                f,
-                "the replica closed a new connection before answering (hello refused): {error}"
-            ),
+            CallbackError::HelloRefused(refusal) => write!(f, "{refusal}"),
             CallbackError::Status(status) => write!(f, "callback answered {status}"),
             CallbackError::Invalid(problem) => write!(f, "invalid decision: {problem}"),
             CallbackError::Timeout => f.write_str("no decision within the middleware's timeout"),
@@ -304,17 +302,17 @@ pub async fn call(
             body.clone(),
         )?;
         match exchange(upstreams, connection, address, request, deadline).await {
-            Err(CallbackError::HelloRefused(error)) => {
+            Err(CallbackError::HelloRefused(refusal)) => {
                 upstreams.health.borrow_mut().record_failure(address);
                 if let Some(suppressed) =
                     crate::repeats::admit("upstream.hello_refused", &candidate.id)
                 {
-                    log::warn!(event = "upstream.hello_refused", middleware = &*named.name, replica = &*candidate.id, address:% = address, suppressed = suppressed, error:% = error; "the provider replica closed a new connection before answering; it refused the connection hello");
+                    log::warn!(event = "upstream.hello_refused", middleware = &*named.name, replica = &*candidate.id, address:% = address, reason = refusal.reason(), suppressed = suppressed; "the provider replica refused the connection hello");
                 }
                 if failed.is_some() {
-                    return Err(CallbackError::HelloRefused(error));
+                    return Err(CallbackError::HelloRefused(refusal));
                 }
-                failed = Some((replica, CallbackError::HelloRefused(error)));
+                failed = Some((replica, CallbackError::HelloRefused(refusal)));
             }
             decided => return decided,
         }
@@ -354,8 +352,8 @@ fn callback_request(
 }
 
 /// Sends the callback and reads its decision before `deadline`. Bytes may have reached the
-/// provider, so nothing here is retried; a new connection closed before any answer comes
-/// back as [`CallbackError::HelloRefused`] for the caller to retry.
+/// provider, so nothing here is retried; a refused hello comes back as
+/// [`CallbackError::HelloRefused`] for the caller to retry.
 async fn exchange(
     upstreams: &WorkerUpstreams<'_>,
     connection: Connection,
@@ -363,15 +361,12 @@ async fn exchange(
     request: Request<RequestBody>,
     deadline: Instant,
 ) -> Result<Decision, CallbackError> {
-    let fresh = connection.is_fresh();
+    let answer = connection.answer();
     let response = connection.send(upstreams.pool, request);
     let response = match timeout_at(deadline, response).await {
-        Ok(response) => response.map_err(|error| {
-            if fresh && forward::closed_before_answering(&error) {
-                CallbackError::HelloRefused(error)
-            } else {
-                CallbackError::Exchange(error)
-            }
+        Ok(response) => response.map_err(|error| match answer.refusal() {
+            Some(refusal) => CallbackError::HelloRefused(refusal),
+            None => CallbackError::Exchange(error),
         })?,
         Err(_) => {
             upstreams.health.borrow_mut().record_failure(address);

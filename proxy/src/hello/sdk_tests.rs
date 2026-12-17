@@ -18,16 +18,23 @@ use axum::{
 };
 use hyper::{StatusCode, body::Bytes};
 use serde_json::{Value, json};
-use std::net::SocketAddr;
+use std::{
+    net::SocketAddr,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+};
 use tokio::task::LocalSet;
 use tower::ServiceBuilder;
 use vanguard_sdk::{ConnectionHello, HelloVerifier, middleware::callback};
 
 /// An app built with the SDK and served with `vanguard_sdk::serve`: `/r/items` echoes what
-/// it saw, and the callback for `auth` sets `x-user-id: u-42`. It is replica `replica` of
-/// `service` at `version`.
+/// it saw, `POST /r/charge` counts the request and then panics, and the callback for
+/// `auth` sets `x-user-id: u-42`. It is replica `replica` of `service` at `version`.
 struct App {
     addr: SocketAddr,
+    charges: Arc<AtomicUsize>,
 }
 
 impl App {
@@ -37,8 +44,11 @@ impl App {
     }
 
     async fn registered_at(version: &str) -> Self {
-        let (admin, registration) =
-            sdk_registration("service", version, "replica", &["auth"]).await;
+        Self::registered_as(version, "replica").await
+    }
+
+    async fn registered_as(version: &str, replica: &str) -> Self {
+        let (admin, registration) = sdk_registration("service", version, replica, &["auth"]).await;
         let verifier = HelloVerifier::new(&admin, &registration).unwrap();
         let identify = middleware::from_fn(|mut request: Request, next: Next| async move {
             request
@@ -46,8 +56,17 @@ impl App {
                 .insert("x-user-id", HeaderValue::from_static("u-42"));
             next.run(request).await
         });
+        let charges = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&charges);
+        let charge = move |_: Bytes| async move {
+            counted.fetch_add(1, Ordering::SeqCst);
+            panic!("the handler failed after charging");
+            #[allow(unreachable_code)]
+            ""
+        };
         let app = Router::new()
             .route("/r/items", axum::routing::get(echo))
+            .route("/r/charge", axum::routing::post(charge))
             .nest(
                 "/_vanguard/middleware/auth",
                 callback(&verifier, ServiceBuilder::new().layer(identify)),
@@ -56,7 +75,7 @@ impl App {
         let addr = listener.local_addr().unwrap();
         let listener = vanguard_sdk::VanguardListener::from_tokio(listener, verifier).unwrap();
         tokio::spawn(vanguard_sdk::serve(listener, app));
-        Self { addr }
+        Self { addr, charges }
     }
 }
 
@@ -123,13 +142,14 @@ mod forward {
             .run_until(async {
                 let app = App::start().await;
                 forwarded_through(format!("http://{}/", app.addr)).await;
-                // Straight to the app: no hello, so the connection is closed unanswered.
+                // Straight to the app: no hello, so the connection is refused unanswered.
                 let direct = format!(
                     "GET /r/items HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n\r\n",
                     app.addr
                 );
                 let reply = exchange_raw(app.addr, &direct).await.unwrap_or_default();
-                assert!(reply.is_empty(), "{reply}");
+                let refusal = crate::hello::testing::refusal(2);
+                assert_eq!(reply.as_bytes(), refusal, "{reply:?}");
             })
             .await;
     }
@@ -197,6 +217,46 @@ mod forward {
                         let reply = send_from(&gateway, get_items(), tls_client()).await;
                         assert_eq!(reply.status, StatusCode::OK, "{scheme}: {}", reply.body);
                         assert_eq!(reply.body["replica"], "replica");
+                    }
+                }
+            })
+            .await;
+    }
+
+    #[tokio::test]
+    async fn a_handler_that_fails_after_reading_a_post_is_not_replayed() {
+        LocalSet::new()
+            .run_until(async {
+                for scheme in ["http", "grpc"] {
+                    // Both replicas fail after reading the request, each on the new
+                    // connection it got.
+                    let app = App::start().await;
+                    let other = App::registered_as(crate::fixtures::VERSION, "other").await;
+                    let gateway = Setup {
+                        other_replicas: vec![(
+                            "other".into(),
+                            format!("{scheme}://{}/", other.addr),
+                        )],
+                        ..Setup::to(format!("{scheme}://{}/", app.addr))
+                    }
+                    .gateway();
+                    let charge = hyper::Request::builder()
+                        .method("POST")
+                        .uri("/r/charge")
+                        .header("host", "client.example")
+                        .body(Bytes::from_static(b"{\"amount\":100}"))
+                        .unwrap();
+                    let reply = send_from(&gateway, charge, tls_client()).await;
+                    assert_eq!(reply.status, StatusCode::BAD_GATEWAY, "{scheme}");
+                    let charges =
+                        app.charges.load(Ordering::SeqCst) + other.charges.load(Ordering::SeqCst);
+                    assert_eq!(charges, 1, "{scheme}: the charge was replayed");
+                    for replica in [app.addr, other.addr] {
+                        assert_eq!(
+                            crate::upstream::forward_tests::failures(&gateway, replica),
+                            0,
+                            "{scheme}"
+                        );
                     }
                 }
             })

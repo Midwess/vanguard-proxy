@@ -148,8 +148,16 @@ async fn an_h2c_connection_with_a_valid_hello_is_served_with_it() {
     }
 }
 
+/// What the SDK writes before it closes a connection whose hello failed the check with
+/// `reason`: the refusal signature, format 1, and the reason code.
+fn refusal(reason: u8) -> Vec<u8> {
+    let mut refusal = b"\r\n\r\n\0\r\nREFUSE\n\x01".to_vec();
+    refusal.push(reason);
+    refusal
+}
+
 #[tokio::test]
-async fn a_connection_without_a_valid_hello_is_closed_before_any_http() {
+async fn a_connection_without_a_valid_hello_is_refused_before_any_http() {
     let signer = TestSigner::rfc8032();
     let stranger = TestSigner::generate(1);
     let admin = SigningAdmin::start(vec![signer.published()]).await;
@@ -160,20 +168,24 @@ async fn a_connection_without_a_valid_hello_is_closed_before_any_http() {
     )
     .await;
     let now = unix_now();
-    let cases: Vec<(&str, MakeHello)> = vec![
+    // Each case with the reason code its refusal carries.
+    let cases: Vec<(&str, u8, MakeHello)> = vec![
         (
             "plain HTTP",
+            2,
             Box::new(|_, _| b"GET /hello HTTP/1.1\r\nhost: orders\r\n\r\n".to_vec()),
         ),
-        ("garbage", Box::new(|_, _| vec![0x16; 64])),
+        ("garbage", 2, Box::new(|_, _| vec![0x16; 64])),
         (
             "another key",
+            7,
             Box::new(move |source, destination| {
                 stranger.hello(source, destination, "orders@1.8.0", "orders-7f9c", now)
             }),
         ),
         (
             "another replica",
+            10,
             Box::new({
                 let signer = TestSigner::rfc8032();
                 move |source, destination| {
@@ -183,6 +195,7 @@ async fn a_connection_without_a_valid_hello_is_closed_before_any_http() {
         ),
         (
             "another version",
+            9,
             Box::new({
                 let signer = TestSigner::rfc8032();
                 move |source, destination| {
@@ -192,6 +205,7 @@ async fn a_connection_without_a_valid_hello_is_closed_before_any_http() {
         ),
         (
             "another source",
+            11,
             Box::new({
                 let signer = TestSigner::rfc8032();
                 move |source: SocketAddr, destination| {
@@ -202,6 +216,7 @@ async fn a_connection_without_a_valid_hello_is_closed_before_any_http() {
         ),
         (
             "another destination",
+            12,
             Box::new({
                 let signer = TestSigner::rfc8032();
                 move |source, destination: SocketAddr| {
@@ -213,6 +228,7 @@ async fn a_connection_without_a_valid_hello_is_closed_before_any_http() {
         ),
         (
             "a stale hello",
+            8,
             Box::new({
                 let signer = TestSigner::rfc8032();
                 move |source, destination| {
@@ -222,6 +238,7 @@ async fn a_connection_without_a_valid_hello_is_closed_before_any_http() {
         ),
         (
             "an oversized header",
+            3,
             Box::new(move |source, destination| {
                 let mut header = TestSigner::rfc8032().hello(
                     source,
@@ -235,9 +252,9 @@ async fn a_connection_without_a_valid_hello_is_closed_before_any_http() {
                 header
             }),
         ),
-        ("a slow hello", Box::new(|_, _| b"\r\n\r\n\0".to_vec())),
+        ("a slow hello", 1, Box::new(|_, _| b"\r\n\r\n\0".to_vec())),
     ];
-    for (case, hello) in cases {
+    for (case, reason, hello) in cases {
         let mut stream = connect_with(addr, hello).await;
         let started = std::time::Instant::now();
         if case != "a slow hello" {
@@ -250,12 +267,21 @@ async fn a_connection_without_a_valid_hello_is_closed_before_any_http() {
         if case == "a slow hello" {
             assert!(started.elapsed() >= Duration::from_millis(250), "{case}");
         }
-        assert!(
-            received.is_empty(),
+        // The refusal and nothing else: no HTTP was read or answered.
+        assert_eq!(
+            received,
+            refusal(reason),
             "{case}: {:?}",
             String::from_utf8_lossy(&received)
         );
     }
+    // A peer that closes without a byte, like a TCP health probe, gets nothing.
+    let probe = TcpStream::connect(addr).await.unwrap();
+    let (mut read, write) = probe.into_split();
+    drop(write);
+    let mut received = Vec::new();
+    let _ = tokio::time::timeout(Duration::from_secs(5), read.read_to_end(&mut received)).await;
+    assert!(received.is_empty(), "{received:?}");
     // A valid connection still works afterwards.
     let (status, _) = get_http1(vanguard_connection(&TestSigner::rfc8032(), addr).await)
         .await
@@ -358,7 +384,7 @@ async fn a_tonic_server_gets_only_verified_connections_with_their_hello() {
         .await
         .expect("closed")
         .ok();
-    assert!(received.is_empty());
+    assert_eq!(received, refusal(2), "refused as not a PROXY v2 header");
 }
 
 /// Counts the requests that reach the handler.
@@ -390,7 +416,7 @@ async fn a_request_on_an_unverified_connection_never_reaches_a_handler() {
         b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n",
     ] {
         let stream = connect_with(addr, |_, _| first.to_vec()).await;
-        assert!(closed_by_server(stream).await.is_empty());
+        assert_eq!(closed_by_server(stream).await, refusal(2));
     }
     assert_eq!(reached.load(std::sync::atomic::Ordering::SeqCst), 0);
     // The layer alone, on a plain axum listener: `403`, and the handler never runs.
@@ -445,7 +471,7 @@ async fn the_listener_yields_only_verified_connections() {
     assert_eq!(stream.peer_addr().unwrap(), source);
     assert_eq!(stream.hello().replica_id(), "orders-7f9c");
     assert_eq!(hello.service(), "orders");
-    assert!(closed_by_server(garbage).await.is_empty());
+    assert_eq!(closed_by_server(garbage).await, refusal(2));
     assert_eq!(listener.refused(), 1);
 }
 
@@ -482,6 +508,6 @@ async fn slow_and_oversized_preambles_do_not_hold_up_other_connections() {
         "{:?}",
         started.elapsed()
     );
-    assert!(closed_by_server(oversized).await.is_empty());
+    assert_eq!(closed_by_server(oversized).await, refusal(3));
     drop(slow);
 }

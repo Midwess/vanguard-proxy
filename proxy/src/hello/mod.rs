@@ -23,6 +23,24 @@
 //! requests sent on it carry no signature. The replica checks the preamble before reading
 //! any HTTP (`vanguard_sdk::hello`). For an `https` or `grpcs` replica the preamble comes
 //! before the TLS ClientHello, the way a PROXY protocol listener expects it.
+//!
+//! A replica that refuses a hello says so before it closes the connection: it writes the
+//! 16-byte refusal, [`REFUSAL_PREFIX`] and a reason code, and nothing else. Vanguard
+//! retries a request on another replica, and counts the refusal against the replica's
+//! health, only when the first bytes a new connection receives are a refusal. A connection
+//! that closes or resets silently, or breaks off a response, is an ordinary upstream
+//! failure: the replica may have read and acted on the request, so it is never resent.
+//!
+//! ```text
+//! signature   14    \r\n\r\n\0\r\nREFUSE\n   (0D 0A 0D 0A 00 0D 0A 52 45 46 55 53 45 0A)
+//! format      u8    1
+//! reason      u8    see `refusal_reason`
+//! ```
+//!
+//! No HTTP/1.1 response, HTTP/2 frame or TLS record starts this way: a response starts with
+//! `HTTP/`, a TLS record with a content type from 20 to 24, and the server's first HTTP/2
+//! frame is a `SETTINGS` frame (type 4) whose 24-bit length is a multiple of 6, while this
+//! would read as a frame of type `0x0A` and length 854,541, over every peer's maximum.
 
 #[cfg(test)]
 mod sdk_tests;
@@ -50,6 +68,33 @@ pub const HELLO_TLV: u8 = 0xE0;
 pub const HELLO_FORMAT: u8 = 1;
 /// An ed25519 signature.
 pub const SIGNATURE_LEN: usize = 64;
+
+/// A refusal's first fifteen bytes: its signature and format. The sixteenth is the reason.
+pub const REFUSAL_PREFIX: [u8; 15] = *b"\r\n\r\n\0\r\nREFUSE\n\x01";
+/// The whole refusal.
+pub const REFUSAL_LEN: usize = 16;
+
+/// The name of a refusal's reason code, for logs. Codes follow the SDK's checks in order;
+/// an unknown code is a newer SDK's reason.
+pub fn refusal_reason(code: u8) -> &'static str {
+    match code {
+        0 => "io",
+        1 => "timeout",
+        2 => "not_proxy_v2",
+        3 => "oversized",
+        4 => "malformed",
+        5 => "unsupported_format",
+        6 => "unknown_key",
+        7 => "bad_signature",
+        8 => "outside_window",
+        9 => "wrong_service",
+        10 => "wrong_replica",
+        11 => "source_mismatch",
+        12 => "destination_mismatch",
+        13 => "overloaded",
+        _ => "unknown",
+    }
+}
 
 /// The only algorithm `signing_keys` allows.
 const ED25519: &str = "ed25519";

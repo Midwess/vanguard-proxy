@@ -292,7 +292,15 @@ hello TLV; the key generation is known (an unknown one triggers one key refetch,
 every 30 s); the signature verifies; the signing time is within 30 s of the local clock; the
 service version is one this instance registered; the replica ID is its own; the source is
 the TCP peer; and the destination is the address the connection arrived at. Anything else
-is closed without an answer, counted (`server.refused`), and logged at most once a second.
+gets a refusal and no HTTP answer, is closed, counted (`server.refused`), and logged at most
+once a second.
+
+The refusal is 16 bytes: `\r\n\r\n\0\r\nREFUSE\n`, format `1`, and the code of the
+check that failed (`HelloError.refusal()`, `REFUSAL_CODES`; the same codes as the Rust SDK).
+Vanguard retries the request on another replica, and counts the refusal against the
+replica's health, only when a new connection's first bytes are a refusal. A connection that
+closes without one, such as a handler that crashes after reading a `POST`, is an ordinary
+`502`: the request may have been acted on, so it is never resent and costs no health.
 
 **What this protects**: every request your handler sees arrived on a connection Vanguard
 opened for this replica of this service version, so it passed Vanguard's routing, plugins

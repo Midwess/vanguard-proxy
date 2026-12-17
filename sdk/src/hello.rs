@@ -23,10 +23,19 @@
 //! verifies with a published key (refetched once when the generation is unknown), the
 //! service version and replica ID are this replica's, the source is the TCP peer, the
 //! destination is the address the connection arrived at, and the signing time is within
-//! [`HELLO_WINDOW`] of the local clock. Anything else closes the connection before a byte
+//! [`HELLO_WINDOW`] of the local clock. Anything else refuses the connection before a byte
 //! of HTTP is read. [`crate::VanguardListener`] does this for every connection it accepts,
 //! and [`crate::serve`] and the listener's `incoming` (feature `tonic-server`) serve only
 //! what it yields.
+//!
+//! A refused connection gets [`HelloError::refusal`] before it closes: 16 bytes, the
+//! refusal signature [`REFUSAL_PREFIX`] (`\r\n\r\n\0\r\nREFUSE\n` and format 1) and
+//! the code of the check that failed, from 0 to 13 in the order of [`HelloError`]'s
+//! variants. Vanguard retries the request on another replica, and counts the refusal
+//! against this replica's health, only when a new connection's first bytes are a refusal;
+//! a connection that closes without one (a handler that panicked, a crash) is an ordinary
+//! upstream failure, because the request may have been acted on, and is never resent. A
+//! peer that closed before its hello ([`HelloError::Closed`]) gets nothing.
 //!
 //! What it proves and what it does not: a connection that passed came from Vanguard and
 //! was meant for this replica of this service version, so every request on it went through
@@ -74,6 +83,15 @@ pub const MAX_HELLO_BYTES: usize = 1024;
 pub const HELLO_TIMEOUT: Duration = Duration::from_secs(3);
 /// How far the hello's signing time may be from the local clock, either way.
 pub const HELLO_WINDOW: Duration = Duration::from_secs(30);
+/// A refusal's first fifteen bytes: the signature `\r\n\r\n\0\r\nREFUSE\n` and the
+/// format, `1`. The sixteenth is the reason code. No HTTP/1.1 response, HTTP/2 frame or TLS
+/// record starts this way.
+pub const REFUSAL_PREFIX: [u8; 15] = *b"\r\n\r\n\0\r\nREFUSE\n\x01";
+/// A whole refusal.
+pub const REFUSAL_LEN: usize = 16;
+/// How long writing a refusal may take; the socket's send buffer is empty, so it never
+/// waits in practice.
+const REFUSAL_WRITE_TIMEOUT: Duration = Duration::from_millis(100);
 
 /// Checks connection hellos for one replica: the services it registered and their keys.
 /// Cheap to clone; clones share the keys.
@@ -207,6 +225,40 @@ pub enum HelloError {
     Overloaded,
 }
 
+impl HelloError {
+    /// The code a refusal carries for this check; `None` for [`HelloError::Closed`], whose
+    /// peer reads nothing more.
+    pub fn reason_code(&self) -> Option<u8> {
+        Some(match self {
+            HelloError::Closed => return None,
+            HelloError::Io(_) => 0,
+            HelloError::Timeout(_) => 1,
+            HelloError::NotProxyV2 => 2,
+            HelloError::Oversized(_) => 3,
+            HelloError::Malformed(_) => 4,
+            HelloError::UnsupportedFormat(_) => 5,
+            HelloError::UnknownKey(_) => 6,
+            HelloError::BadSignature => 7,
+            HelloError::OutsideWindow { .. } => 8,
+            HelloError::WrongService { .. } => 9,
+            HelloError::WrongReplica { .. } => 10,
+            HelloError::SourceMismatch { .. } => 11,
+            HelloError::DestinationMismatch { .. } => 12,
+            HelloError::Overloaded => 13,
+        })
+    }
+
+    /// The bytes to write before closing a connection refused for this reason, so
+    /// Vanguard knows the replica read none of the request and may retry it elsewhere.
+    pub fn refusal(&self) -> Option<[u8; REFUSAL_LEN]> {
+        let code = self.reason_code()?;
+        let mut refusal = [0; REFUSAL_LEN];
+        refusal[..REFUSAL_PREFIX.len()].copy_from_slice(&REFUSAL_PREFIX);
+        refusal[REFUSAL_PREFIX.len()] = code;
+        Some(refusal)
+    }
+}
+
 impl HelloVerifier {
     /// Verifies hellos for the registration's service version and replica ID with its
     /// signing keys. `admin` is kept to refetch the keys when a hello names an unknown
@@ -260,8 +312,10 @@ impl HelloVerifier {
 
     /// Reads the hello from the start of `stream` and verifies it, within the timeout.
     /// `peer` is the TCP peer and `local` the address the connection arrived at. Reads
-    /// exactly the hello's bytes, so what follows is the connection's first request. The
-    /// caller closes the connection on an error. For TLS, call it before the TLS handshake.
+    /// exactly the hello's bytes, so what follows is the connection's first request. On an
+    /// error the caller writes [`HelloError::refusal`] and closes the connection
+    /// ([`verify_hello`] does both for a `TcpStream`). For TLS, call it before the TLS
+    /// handshake.
     pub async fn accept<S: AsyncRead + Unpin>(
         &self,
         stream: &mut S,
@@ -509,15 +563,30 @@ fn canonical(address: SocketAddr) -> SocketAddr {
 
 /// Reads the connection hello from the start of a freshly accepted `stream` and verifies it
 /// with `verifier`, within its timeout. Reads exactly the preamble, so the stream is left
-/// at the first HTTP byte (or TLS ClientHello); nothing wraps the socket. Close the
-/// connection on an error. [`crate::VanguardListener`] does this for every connection it
-/// accepts; use this only for an accept loop of your own.
+/// at the first HTTP byte (or TLS ClientHello); nothing wraps the socket. On an error it
+/// has already written the refusal ([`HelloError::refusal`]); close the connection then.
+/// [`crate::VanguardListener`] does this for every connection it accepts; use this only
+/// for an accept loop of your own.
 pub async fn verify_hello(
     stream: &mut TcpStream,
     verifier: &HelloVerifier,
 ) -> Result<ConnectionHello, HelloError> {
     let io = |error: io::Error| HelloError::Io(error.kind());
-    let peer = stream.peer_addr().map_err(io)?;
-    let local = stream.local_addr().map_err(io)?;
-    verifier.accept(stream, peer, local).await
+    let verified = match (stream.peer_addr(), stream.local_addr()) {
+        (Ok(peer), Ok(local)) => verifier.accept(stream, peer, local).await,
+        (Err(error), _) | (_, Err(error)) => Err(io(error)),
+    };
+    if let Err(error) = &verified {
+        write_refusal(stream, error).await;
+    }
+    verified
+}
+
+/// Writes the refusal for `error`, if it has one. Best effort: a peer that already left
+/// reads nothing anyway.
+pub(crate) async fn write_refusal(stream: &mut TcpStream, error: &HelloError) {
+    use tokio::io::AsyncWriteExt;
+    if let Some(refusal) = error.refusal() {
+        let _ = tokio::time::timeout(REFUSAL_WRITE_TIMEOUT, stream.write_all(&refusal)).await;
+    }
 }

@@ -9,6 +9,7 @@ use super::{
         remove_hop_by_hop, set_gateway_headers, set_websocket_upgrade,
     },
     pool::{self, Hello, HelloSender, Origin, Pool, Protocol},
+    preamble::{HelloAnswer, HelloRefusal},
     reserved_path::is_reserved,
     timeouts::{ReadTimeout, timed_out},
     tls::UpstreamTls,
@@ -29,6 +30,7 @@ use std::{
     cell::RefCell,
     io,
     net::SocketAddr,
+    sync::Arc,
     time::{Duration, Instant},
 };
 use tokio::time::timeout;
@@ -43,10 +45,11 @@ pub enum ForwardError {
     Timeout,
     /// The connection failed after the request started.
     Upstream(hyper::Error),
-    /// A connection opened for this request closed before any response byte: the replica
-    /// refused its connection hello, which it checks before reading any HTTP. Counted and
-    /// retried like a connect failure.
-    HelloRefused(hyper::Error),
+    /// The replica answered the connection's hello with a refusal, before reading any
+    /// HTTP. Counted and retried like a connect failure. A connection that closes without
+    /// one is an [`ForwardError::Upstream`] failure: the replica may have acted on the
+    /// request.
+    HelloRefused(HelloRefusal),
     /// The upstream switched protocols although the request did not ask it to.
     UnexpectedUpgrade,
     /// The forwarded URI could not be built.
@@ -68,10 +71,7 @@ impl std::fmt::Display for ForwardError {
             ForwardError::Upstream(error) => {
                 write!(formatter, "upstream connection failed: {error}")
             }
-            ForwardError::HelloRefused(error) => write!(
-                formatter,
-                "the replica closed a new connection before answering (hello refused): {error}"
-            ),
+            ForwardError::HelloRefused(refusal) => write!(formatter, "{refusal}"),
             ForwardError::UnexpectedUpgrade => {
                 formatter.write_str("the upstream switched protocols unasked")
             }
@@ -90,14 +90,20 @@ impl std::fmt::Display for ForwardError {
 pub struct Connection {
     origin: Origin,
     sender: HelloSender,
-    /// Opened for this request, so its hello was just sent and no request has used it.
-    fresh: bool,
 }
 
 impl Connection {
-    /// Whether the connection was opened for this request rather than taken from the pool.
-    pub fn is_fresh(&self) -> bool {
-        self.fresh
+    /// Whether the replica has sent nothing on the connection yet: it was opened for this
+    /// request, or it is a new HTTP/2 connection that other requests share before its
+    /// first answer. A request on it can still meet a refusal of the hello, which it is
+    /// resent after, so the caller keeps what that takes.
+    pub fn is_unanswered(&self) -> bool {
+        !self.sender.answer.is_answered()
+    }
+
+    /// The replica's answer to the connection's hello, which a failed request reads.
+    pub fn answer(&self) -> Arc<HelloAnswer> {
+        Arc::clone(&self.sender.answer)
     }
 
     /// How the connection speaks: HTTP/1.1 or HTTP/2.
@@ -165,7 +171,6 @@ pub async fn acquire(
         };
         (origin, pool.checkout(origin, hello.target, Instant::now()))
     };
-    let fresh = checked_out.is_none();
     let mut sender = match checked_out {
         Some(sender) => sender,
         None => {
@@ -181,11 +186,7 @@ pub async fn acquire(
     };
     // A pooled connection the upstream closed fails here, still before any request bytes.
     sender.sender.ready().await.map_err(io::Error::other)?;
-    Ok(Connection {
-        origin,
-        sender,
-        fresh,
-    })
+    Ok(Connection { origin, sender })
 }
 
 /// Takes a pooled connection to `address` or opens one with the matched service's limits,
@@ -217,16 +218,17 @@ pub async fn connect(
         hello,
     )
     .await
-    .map_err(|error| match error.kind() {
-        io::ErrorKind::TimedOut => ForwardError::Timeout,
-        _ => ForwardError::Connect(error),
+    .map_err(|error| match HelloRefusal::of(&error) {
+        Some(refusal) => ForwardError::HelloRefused(refusal),
+        None if error.kind() == io::ErrorKind::TimedOut => ForwardError::Timeout,
+        None => ForwardError::Connect(error),
     })
 }
 
 /// Sends the request on `connection` and waits for the response head. From here on the
 /// upstream may have received request bytes, so only [`ForwardError::HelloRefused`] is
-/// retried: a fresh connection the replica closed before answering. Vanguard's headers
-/// are the last change to its head.
+/// retried: the replica refused the connection's hello and read nothing. Vanguard's
+/// headers are the last change to its head.
 #[allow(clippy::too_many_arguments)]
 pub async fn send(
     pool: &RefCell<Pool>,
@@ -239,10 +241,9 @@ pub async fn send(
     facts: GatewayFacts<'_>,
 ) -> Result<Response<ReadTimeout>, ForwardError> {
     let Connection {
-        origin,
-        mut sender,
-        fresh,
+        origin, mut sender, ..
     } = connection;
+    let answer = Arc::clone(&sender.answer);
     let request =
         match upstream_request(route, replica, origin.protocol, parts, rewrite, body, facts) {
             Ok(request) => request,
@@ -268,11 +269,9 @@ pub async fn send(
     let mut response = timeout(read_timeout, response)
         .await
         .map_err(|_| ForwardError::Timeout)?
-        .map_err(|error| match upstream_error(error) {
-            ForwardError::Upstream(error) if fresh && closed_before_answering(&error) => {
-                ForwardError::HelloRefused(error)
-            }
-            other => other,
+        .map_err(|error| match answer.refusal() {
+            Some(refusal) => ForwardError::HelloRefused(refusal),
+            None => upstream_error(error),
         })?;
     drop(upgrading_on);
     let switched = response.status() == StatusCode::SWITCHING_PROTOCOLS;
@@ -298,10 +297,14 @@ pub async fn send(
 }
 
 impl ForwardError {
-    /// Whether the failure happened before any request byte reached the upstream, so
-    /// another replica may be tried. A reserved path is refused for every replica.
+    /// Whether the failure happened before any request byte reached the upstream, or
+    /// the replica refused the hello and read none, so another replica may be tried. A
+    /// reserved path is refused for every replica.
     pub fn before_sending(&self) -> bool {
-        matches!(self, ForwardError::Connect(_) | ForwardError::Timeout)
+        matches!(
+            self,
+            ForwardError::Connect(_) | ForwardError::Timeout | ForwardError::HelloRefused(_)
+        )
     }
 
     /// A fixed label for logs and alerts; the `Display` text comes from libraries and may
@@ -339,32 +342,6 @@ fn upstream_error(error: hyper::Error) -> ForwardError {
     } else {
         ForwardError::Upstream(error)
     }
-}
-
-/// Whether `error` says the peer closed or reset the connection before a response head
-/// arrived, rather than sending something Vanguard could not parse.
-pub fn closed_before_answering(error: &hyper::Error) -> bool {
-    if error.is_parse() || error.is_timeout() {
-        return false;
-    }
-    if error.is_closed() || error.is_incomplete_message() || error.is_canceled() {
-        return true;
-    }
-    let mut source = std::error::Error::source(error);
-    while let Some(cause) = source {
-        if let Some(io) = cause.downcast_ref::<io::Error>() {
-            return matches!(
-                io.kind(),
-                io::ErrorKind::ConnectionReset
-                    | io::ErrorKind::ConnectionAborted
-                    | io::ErrorKind::BrokenPipe
-                    | io::ErrorKind::UnexpectedEof
-                    | io::ErrorKind::NotConnected
-            );
-        }
-        source = cause.source();
-    }
-    false
 }
 
 fn millis(value: i32) -> Duration {
