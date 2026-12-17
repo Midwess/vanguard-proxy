@@ -86,7 +86,7 @@ dependencies = [
  "futures-core",
  "futures-util",
  "mio",
- "socket2",
+ "socket2 0.6.7",
  "tokio",
  "tracing",
 ]
@@ -145,7 +145,7 @@ dependencies = [
  "serde_json",
  "serde_urlencoded",
  "smallvec",
- "socket2",
+ "socket2 0.6.7",
  "time",
  "tokio",
  "tracing",
@@ -1498,7 +1498,7 @@ dependencies = [
  "hyper",
  "libc",
  "pin-project-lite",
- "socket2",
+ "socket2 0.6.7",
  "sync_wrapper",
  "tokio",
  "tower-service",
@@ -3026,6 +3026,16 @@ dependencies = [
 
 [[package]]
 name = "socket2"
+version = "0.5.10"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e22376abed350d73dd1cd119b57ffccad95b4e585a7cda43e286245ce23c0678"
+dependencies = [
+ "libc",
+ "windows-sys 0.52.0",
+]
+
+[[package]]
+name = "socket2"
 version = "0.6.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6c82ecb6d3ec0fdcb95f7888314ae961077031c05fb6977ed0f27dab5433f17b"
@@ -3462,7 +3472,7 @@ dependencies = [
  "parking_lot",
  "pin-project-lite",
  "signal-hook-registry",
- "socket2",
+ "socket2 0.6.7",
  "tokio-macros",
  "windows-sys 0.61.2",
 ]
@@ -3564,6 +3574,7 @@ checksum = "7e581ba15a835f4d9ea06c55ab1bd4dce26fc53752c69a04aac00703bfb49ba9"
 dependencies = [
  "base64 0.22.1",
  "bytes",
+ "h2",
  "http 1.6.0",
  "http-body",
  "http-body-util",
@@ -3572,6 +3583,7 @@ dependencies = [
  "hyper-util",
  "percent-encoding",
  "pin-project",
+ "socket2 0.5.10",
  "tokio",
  "tokio-stream",
  "tower",
@@ -3811,7 +3823,6 @@ dependencies = [
  "bytes",
  "chrono",
  "fastrand",
- "getrandom 0.3.4",
  "http-body-util",
  "hyper",
  "hyper-rustls",
@@ -3820,13 +3831,13 @@ dependencies = [
  "log",
  "rustls",
  "sea-orm",
+ "semver",
  "serde",
  "serde_json",
  "thiserror",
  "tokio",
  "tokio-util",
  "ulid",
- "url",
  "vanguard-config",
  "vanguard-connection",
  "vanguard-plugins",
@@ -3838,6 +3849,9 @@ dependencies = [
 [[package]]
 name = "vanguard-config"
 version = "0.1.0"
+dependencies = [
+ "ipnetwork",
+]
 
 [[package]]
 name = "vanguard-connection"
@@ -3846,7 +3860,8 @@ dependencies = [
  "crossbeam-queue",
  "http 1.6.0",
  "log",
- "socket2",
+ "pin-project-lite",
+ "socket2 0.6.7",
  "tempfile",
  "tokio",
  "tokio-util",
@@ -3881,9 +3896,12 @@ name = "vanguard-postgres"
 version = "0.1.0"
 dependencies = [
  "chrono",
+ "ring",
  "sea-orm",
  "sea-orm-migration",
+ "serde",
  "serde_json",
+ "sha2",
  "thiserror",
  "tokio",
  "ulid",
@@ -3934,15 +3952,20 @@ dependencies = [
 
 [[package]]
 name = "vanguard-sdk"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "axum",
+ "base64 0.22.1",
+ "bytes",
  "fastrand",
+ "futures-core",
  "http 1.6.0",
  "http-body-util",
  "hyper",
  "hyper-util",
+ "log",
  "ring",
+ "semver",
  "serde",
  "serde_json",
  "thiserror",

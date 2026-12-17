@@ -3,3 +3,8 @@ name = "vanguard-config"
 version = "0.1.0"
 edition = "2024"
 license = "MIT"
+
+[dependencies]
+# The same parser `ip-restriction` uses, so both accept the same notation. Default
+# features (serde) are not needed here.
+ipnetwork = { version = "0.21", default-features = false }

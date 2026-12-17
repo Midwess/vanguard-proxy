@@ -1,11 +1,20 @@
 //! Per-worker upstream connections: reuse, bounds, and trimming after bursts.
 //!
-//! The pool never awaits. Callers take a sender out (`checkout`), connect with [`connect`]
+//! Every new connection starts with a connection hello for one service version and
+//! replica ([`crate::hello`]), so a pooled connection is reused only for requests to that
+//! same target. The pool never awaits. Callers take a sender out (`checkout`), connect with [`connect`]
 //! when there is none, send, and hand the sender back (`checkin`). No `RefCell` borrow of
 //! the pool is held across an `await`.
 
-use super::{timeouts::WriteTimeout, tls::UpstreamTls};
-use crate::body::RequestBody;
+use super::{
+    preamble::{HelloAnswer, Preamble},
+    timeouts::WriteTimeout,
+    tls::UpstreamTls,
+};
+use crate::{
+    body::RequestBody,
+    hello::{self, HelloTarget, SigningKey},
+};
 use hyper::{
     Request, Response,
     body::Incoming,
@@ -17,7 +26,9 @@ use std::{
     collections::HashMap,
     io,
     net::SocketAddr,
-    time::{Duration, Instant},
+    rc::Rc,
+    sync::Arc,
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use tokio::{
     io::{AsyncRead, AsyncWrite},
@@ -79,7 +90,10 @@ impl Sender {
 
 #[derive(Clone, Copy, Debug)]
 pub struct PoolLimits {
+    /// HTTP/1.1 connections one origin keeps, idle or with a request in flight.
     pub max_idle_per_origin: usize,
+    /// Idle HTTP/1.1 connections across origins; one with a request in flight does not
+    /// count.
     pub max_idle_total: usize,
     /// Idle connections close after this long, except each origin's most recent one…
     pub idle_timeout: Duration,
@@ -90,11 +104,15 @@ pub struct PoolLimits {
 impl Default for PoolLimits {
     fn default() -> Self {
         // Enough idle connections for the concurrency one origin sees, so a busy origin
-        // does not close and reopen connections every cycle (which exhausts local ports).
-        // The idle trim releases them within a second after load falls, so their memory
-        // is back before the one-second post-burst sample (2026-12-15-memory.md).
+        // does not close and reopen connections every cycle (which exhausts local ports and
+        // signs a hello for each). An origin may use the whole worker's allowance: at 64,
+        // 128 requests in flight to one origin opened 333 connections a second and 256
+        // opened 922 (2026-12-17-connection-capacity.md). The idle trim releases them
+        // within a second after load falls (2026-12-15-memory.md). Connections with a
+        // request in flight do not count against the total, so a busy origin leaves other
+        // origins their idle connections.
         Self {
-            max_idle_per_origin: 64,
+            max_idle_per_origin: 256,
             max_idle_total: 256,
             idle_timeout: Duration::from_millis(500),
             retain_timeout: Duration::from_secs(30),
@@ -102,13 +120,46 @@ impl Default for PoolLimits {
     }
 }
 
+/// The target a connection's hello named. Allocated once per connection and shared, on
+/// this worker only, by the pool and the request using the connection.
+#[derive(Debug, PartialEq, Eq)]
+pub struct HelloIdentity {
+    service: Box<str>,
+    replica: Box<str>,
+}
+
+impl HelloIdentity {
+    fn new(target: HelloTarget<'_>) -> Rc<Self> {
+        Rc::new(Self {
+            service: target.service.into(),
+            replica: target.replica.into(),
+        })
+    }
+
+    fn is(&self, target: HelloTarget<'_>) -> bool {
+        *self.service == *target.service && *self.replica == *target.replica
+    }
+}
+
+/// A connection's request side with the target its hello named and the replica's answer
+/// to that hello.
+pub struct HelloSender {
+    pub sender: Sender,
+    pub identity: Rc<HelloIdentity>,
+    pub answer: Arc<HelloAnswer>,
+}
+
 struct Idle {
     sender: http1::SendRequest<RequestBody>,
+    identity: Rc<HelloIdentity>,
+    answer: Arc<HelloAnswer>,
     since: Instant,
 }
 
 struct Multiplexed {
     sender: http2::SendRequest<RequestBody>,
+    identity: Rc<HelloIdentity>,
+    answer: Arc<HelloAnswer>,
     last_used: Instant,
 }
 
@@ -116,7 +167,8 @@ struct Multiplexed {
 pub struct Pool {
     limits: PoolLimits,
     http1: HashMap<Origin, Vec<Idle>>,
-    http2: HashMap<Origin, Multiplexed>,
+    /// One connection per origin and target; an origin almost always has one target.
+    http2: HashMap<Origin, Vec<Multiplexed>>,
     /// Every TLS verification name seen on this worker; replica host names, so few.
     names: HashMap<Box<str>, NameId>,
 }
@@ -140,50 +192,87 @@ impl Pool {
         id
     }
 
-    /// A sender that can take a request now, if the pool has one for `origin`.
-    pub fn checkout(&mut self, origin: Origin, now: Instant) -> Option<Sender> {
+    /// A sender that can take a request now, if the pool has one for `origin` whose hello
+    /// named `target`.
+    pub fn checkout(
+        &mut self,
+        origin: Origin,
+        target: HelloTarget<'_>,
+        now: Instant,
+    ) -> Option<HelloSender> {
         match origin.protocol {
             Protocol::H2 => {
-                let entry = self.http2.get_mut(&origin)?;
-                if entry.sender.is_closed() {
-                    self.http2.remove(&origin);
-                    return None;
-                }
+                let entries = self.http2.get_mut(&origin)?;
+                entries.retain(|entry| !entry.sender.is_closed());
+                let entry = entries.iter_mut().find(|entry| entry.identity.is(target))?;
                 entry.last_used = now;
-                Some(Sender::Http2(entry.sender.clone()))
+                Some(HelloSender {
+                    sender: Sender::Http2(entry.sender.clone()),
+                    identity: Rc::clone(&entry.identity),
+                    answer: Arc::clone(&entry.answer),
+                })
             }
             Protocol::Http1 => {
                 let idle = self.http1.get_mut(&origin)?;
                 idle.retain(|entry| !entry.sender.is_closed());
                 // Most recently returned first: its buffers are warmest.
-                let position = idle.iter().rposition(|entry| entry.sender.is_ready())?;
-                Some(Sender::Http1(idle.swap_remove(position).sender))
+                let position = idle
+                    .iter()
+                    .rposition(|entry| entry.identity.is(target) && entry.sender.is_ready())?;
+                let entry = idle.swap_remove(position);
+                Some(HelloSender {
+                    sender: Sender::Http1(entry.sender),
+                    identity: entry.identity,
+                    answer: entry.answer,
+                })
             }
         }
     }
 
     /// Returns a sender after its request was sent. An HTTP/1.1 connection becomes ready
     /// again once the response body ends; until then checkout skips it.
-    pub fn checkin(&mut self, origin: Origin, sender: Sender, now: Instant) {
+    pub fn checkin(&mut self, origin: Origin, sender: HelloSender, now: Instant) {
+        let HelloSender {
+            sender,
+            identity,
+            answer,
+        } = sender;
         match sender {
             Sender::Http2(sender) => {
-                if !sender.is_closed() {
-                    self.http2.insert(
-                        origin,
-                        Multiplexed {
-                            sender,
-                            last_used: now,
-                        },
-                    );
+                if sender.is_closed() {
+                    return;
+                }
+                let entries = self.http2.entry(origin).or_default();
+                match entries.iter_mut().find(|entry| {
+                    Rc::ptr_eq(&entry.identity, &identity) || entry.identity == identity
+                }) {
+                    // The pooled connection, or a newer one to the same target.
+                    Some(entry) => {
+                        entry.sender = sender;
+                        entry.identity = identity;
+                        entry.answer = answer;
+                        entry.last_used = now;
+                    }
+                    None => entries.push(Multiplexed {
+                        sender,
+                        identity,
+                        answer,
+                        last_used: now,
+                    }),
                 }
             }
             Sender::Http1(sender) => {
-                if sender.is_closed() || self.idle_total() >= self.limits.max_idle_total {
+                if sender.is_closed() || self.idle_full() {
                     return;
                 }
                 let idle = self.http1.entry(origin).or_default();
                 if idle.len() < self.limits.max_idle_per_origin {
-                    idle.push(Idle { sender, since: now });
+                    idle.push(Idle {
+                        sender,
+                        identity,
+                        answer,
+                        since: now,
+                    });
                 }
             }
         }
@@ -193,7 +282,7 @@ impl Pool {
     /// Call it on a short interval.
     pub fn trim(&mut self, now: Instant) -> usize {
         let limits = self.limits;
-        let before = self.idle_total() + self.http2.len();
+        let before = self.idle_total() + self.multiplexed_total();
         self.http1.retain(|_, idle| {
             idle.retain(|entry| !entry.sender.is_closed());
             let newest = idle.iter().map(|entry| entry.since).max();
@@ -208,15 +297,54 @@ impl Pool {
             });
             !idle.is_empty()
         });
-        self.http2.retain(|_, entry| {
-            !entry.sender.is_closed()
-                && now.saturating_duration_since(entry.last_used) < limits.retain_timeout
+        // Connections that were in flight when they came back may since have left more idle
+        // ones than the total; the oldest go.
+        let mut idle_since: Vec<Instant> = self
+            .http1
+            .values()
+            .flatten()
+            .filter(|entry| entry.sender.is_ready())
+            .map(|entry| entry.since)
+            .collect();
+        if idle_since.len() > limits.max_idle_total {
+            idle_since.sort_unstable();
+            let kept_from = idle_since[idle_since.len() - limits.max_idle_total];
+            self.http1.retain(|_, idle| {
+                idle.retain(|entry| !entry.sender.is_ready() || entry.since >= kept_from);
+                !idle.is_empty()
+            });
+        }
+        self.http2.retain(|_, entries| {
+            entries.retain(|entry| {
+                !entry.sender.is_closed()
+                    && now.saturating_duration_since(entry.last_used) < limits.retain_timeout
+            });
+            !entries.is_empty()
         });
-        before - self.idle_total() - self.http2.len()
+        before - self.idle_total() - self.multiplexed_total()
     }
 
     fn idle_total(&self) -> usize {
         self.http1.values().map(Vec::len).sum()
+    }
+
+    /// Whether the worker keeps its maximum of idle HTTP/1.1 connections. A connection
+    /// whose request is still in flight is in the pool but not idle, so a busy origin does
+    /// not keep other origins from keeping theirs; in-flight connections are bounded by the
+    /// client connections. Readiness is counted only at the cap.
+    fn idle_full(&self) -> bool {
+        self.idle_total() >= self.limits.max_idle_total
+            && self
+                .http1
+                .values()
+                .flatten()
+                .filter(|entry| entry.sender.is_ready())
+                .count()
+                >= self.limits.max_idle_total
+    }
+
+    fn multiplexed_total(&self) -> usize {
+        self.http2.values().map(Vec::len).sum()
     }
 
     #[cfg(test)]
@@ -225,32 +353,75 @@ impl Pool {
     }
 }
 
-/// Opens a new connection and spawns its driver on the current `LocalSet`. With `tls`,
-/// the TLS handshake verifies the certificate against that name, whatever address was
-/// dialed. The connect timeout covers both handshakes; writes that stay blocked for
-/// `write_timeout` fail the connection.
+/// What a new connection's hello says and signs.
+#[derive(Clone, Copy, Debug)]
+pub struct Hello<'a> {
+    pub key: &'a SigningKey,
+    pub target: HelloTarget<'a>,
+}
+
+/// Opens a new connection with its connection hello, and spawns its driver on the current
+/// `LocalSet`. The hello goes out in front of the first write. With `tls`, the hello comes
+/// first and the TLS handshake after it verifies the certificate against that name,
+/// whatever address was dialed. The connect timeout covers the TLS and HTTP/2 handshakes;
+/// writes that stay blocked for `write_timeout` fail the connection.
 pub async fn connect(
     origin: Origin,
+    hello: Hello<'_>,
     tls: Option<(&str, &UpstreamTls)>,
     connect_timeout: Duration,
     write_timeout: Duration,
-) -> io::Result<Sender> {
+) -> io::Result<HelloSender> {
     let deadline = time::Instant::now() + connect_timeout;
     let timed_out = |_| io::Error::new(io::ErrorKind::TimedOut, "upstream connect timed out");
     let stream = timeout_at(deadline, TcpStream::connect(origin.address))
         .await
         .map_err(timed_out)??;
     stream.set_nodelay(true)?;
+    let source = stream.local_addr()?;
+    let signed_at = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |since| since.as_secs());
+    let mut preamble = Vec::new();
+    hello::encode(
+        hello.key,
+        hello.target,
+        source,
+        origin.address,
+        signed_at,
+        &mut preamble,
+    );
+    // Sent with the first bytes that follow it: the TLS ClientHello, the HTTP/2 preface or
+    // the first request head. The first bytes back say whether the replica accepted it.
+    let answer = Arc::new(HelloAnswer::default());
+    let stream = Preamble::new(stream, preamble, Arc::clone(&answer));
+    log::debug!(event = "upstream.hello_sent", address:% = origin.address, service = hello.target.service, replica = hello.target.replica; "opened a connection with a hello");
+    let identity = HelloIdentity::new(hello.target);
     let Some((name, upstream_tls)) = tls else {
-        return handshake(origin.protocol, WriteTimeout::new(stream, write_timeout)).await;
+        let sender = handshake(origin.protocol, WriteTimeout::new(stream, write_timeout)).await?;
+        return Ok(HelloSender {
+            sender,
+            identity,
+            answer,
+        });
     };
     let name = ServerName::try_from(name.to_owned())
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid TLS server name"))?;
     let connector = upstream_tls.connector(origin.protocol);
     let stream = timeout_at(deadline, connector.connect(name, stream))
         .await
-        .map_err(timed_out)??;
-    handshake(origin.protocol, WriteTimeout::new(stream, write_timeout)).await
+        .map_err(timed_out)?
+        .map_err(|error| match answer.refusal() {
+            // The replica refused the hello instead of starting TLS.
+            Some(refusal) => io::Error::new(io::ErrorKind::ConnectionRefused, refusal),
+            None => error,
+        })?;
+    let sender = handshake(origin.protocol, WriteTimeout::new(stream, write_timeout)).await?;
+    Ok(HelloSender {
+        sender,
+        identity,
+        answer,
+    })
 }
 
 /// The HTTP handshake on an established stream.
@@ -304,6 +475,24 @@ mod tests {
 
     const CONNECT: Duration = Duration::from_secs(1);
 
+    const ORDERS: HelloTarget<'static> = HelloTarget {
+        service: "orders@1.0.0",
+        replica: "orders-1",
+    };
+
+    thread_local! {
+        static KEY: &'static SigningKey = Box::leak(Box::new(
+            SigningKey::from_row(&crate::fixtures::signing_key_row()).unwrap(),
+        ));
+    }
+
+    fn hello(target: HelloTarget<'static>) -> Hello<'static> {
+        Hello {
+            key: KEY.with(|key| *key),
+            target,
+        }
+    }
+
     fn origin(upstream: &TestUpstream, protocol: Protocol) -> Origin {
         Origin {
             address: upstream.addr,
@@ -314,12 +503,23 @@ mod tests {
 
     /// One request through the pool, the way forwarding uses it.
     async fn send(pool: &RefCell<Pool>, origin: Origin, close: bool) {
-        let checked_out = pool.borrow_mut().checkout(origin, Instant::now());
+        send_to(pool, origin, ORDERS, close).await;
+    }
+
+    async fn send_to(
+        pool: &RefCell<Pool>,
+        origin: Origin,
+        target: HelloTarget<'static>,
+        close: bool,
+    ) {
+        let checked_out = pool.borrow_mut().checkout(origin, target, Instant::now());
         let mut sender = match checked_out {
             Some(sender) => sender,
-            None => connect(origin, None, CONNECT, CONNECT).await.unwrap(),
+            None => connect(origin, hello(target), None, CONNECT, CONNECT)
+                .await
+                .unwrap(),
         };
-        sender.ready().await.unwrap();
+        sender.sender.ready().await.unwrap();
         let mut request = Request::builder().uri("/");
         if origin.protocol == Protocol::H2 {
             request = request.uri(format!("http://{}/", origin.address));
@@ -330,6 +530,7 @@ mod tests {
             request = request.header("connection", "close");
         }
         let response = sender
+            .sender
             .send(request.body(RequestBody::Empty).unwrap())
             .await
             .unwrap();
@@ -391,6 +592,135 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_busy_origin_keeps_a_connection_for_each_request_it_had_in_flight() {
+        LocalSet::new()
+            .run_until(async {
+                let upstream = TestUpstream::start(Speaks::Http1, Duration::from_millis(50)).await;
+                let pool = Rc::new(RefCell::new(Pool::default()));
+                let origin = origin(&upstream, Protocol::Http1);
+                // Two waves of 128 concurrent requests, more than the 64 a busy origin
+                // used to keep: the second wave reuses every connection of the first.
+                for _ in 0..2 {
+                    let sends: Vec<_> = (0..128)
+                        .map(|_| {
+                            let pool = Rc::clone(&pool);
+                            tokio::task::spawn_local(
+                                async move { send(&pool, origin, false).await },
+                            )
+                        })
+                        .collect();
+                    for send in sends {
+                        send.await.unwrap();
+                    }
+                    settle().await;
+                }
+                assert_eq!(upstream.observed.accepted.get(), 128);
+                assert_eq!(pool.borrow().idle(origin), 128);
+            })
+            .await;
+    }
+
+    /// One request the way forwarding sends it: the sender goes back to the pool as soon as
+    /// the request is sent, and becomes idle when the response body ends.
+    async fn forward(pool: &RefCell<Pool>, origin: Origin) {
+        let checked_out = pool.borrow_mut().checkout(origin, ORDERS, Instant::now());
+        let mut sender = match checked_out {
+            Some(sender) => sender,
+            None => connect(origin, hello(ORDERS), None, CONNECT, CONNECT)
+                .await
+                .unwrap(),
+        };
+        sender.sender.ready().await.unwrap();
+        let request = Request::builder()
+            .uri("/")
+            .header("host", "upstream")
+            .body(RequestBody::Empty)
+            .unwrap();
+        let response = sender.sender.send(request);
+        pool.borrow_mut().checkin(origin, sender, Instant::now());
+        response.await.unwrap().into_body().collect().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_busy_origin_does_not_keep_another_origin_from_pooling() {
+        LocalSet::new()
+            .run_until(async {
+                let busy = TestUpstream::start(Speaks::Http1, Duration::from_millis(200)).await;
+                let quiet = TestUpstream::start(Speaks::Http1, Duration::ZERO).await;
+                let pool = Rc::new(RefCell::new(Pool::new(PoolLimits {
+                    max_idle_per_origin: 4,
+                    max_idle_total: 4,
+                    ..PoolLimits::default()
+                })));
+                let (busy_origin, quiet_origin) = (
+                    origin(&busy, Protocol::Http1),
+                    origin(&quiet, Protocol::Http1),
+                );
+                // Four requests in flight to the busy origin: their connections are back
+                // in the pool, but none is idle.
+                let sends: Vec<_> = (0..4)
+                    .map(|_| {
+                        let pool = Rc::clone(&pool);
+                        tokio::task::spawn_local(async move { forward(&pool, busy_origin).await })
+                    })
+                    .collect();
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                forward(&pool, quiet_origin).await;
+                assert_eq!(pool.borrow().idle(quiet_origin), 1, "dropped");
+                // The next request to the quiet origin reuses it.
+                forward(&pool, quiet_origin).await;
+                assert_eq!(quiet.observed.accepted.get(), 1);
+                for send in sends {
+                    send.await.unwrap();
+                }
+                assert_eq!(busy.observed.accepted.get(), 4);
+            })
+            .await;
+    }
+
+    #[tokio::test]
+    async fn trimming_brings_idle_connections_back_to_the_total() {
+        LocalSet::new()
+            .run_until(async {
+                let slow = TestUpstream::start(Speaks::Http1, Duration::from_millis(50)).await;
+                let other = TestUpstream::start(Speaks::Http1, Duration::from_millis(50)).await;
+                let pool = Rc::new(RefCell::new(Pool::new(PoolLimits {
+                    max_idle_per_origin: 2,
+                    max_idle_total: 2,
+                    ..PoolLimits::default()
+                })));
+                // Two requests in flight to each origin: none idle while they run, so all
+                // four connections go back to the pool.
+                let origins = [
+                    origin(&slow, Protocol::Http1),
+                    origin(&other, Protocol::Http1),
+                ];
+                let sends: Vec<_> = origins
+                    .into_iter()
+                    .flat_map(|origin| [origin, origin])
+                    .map(|origin| {
+                        let pool = Rc::clone(&pool);
+                        tokio::task::spawn_local(async move { forward(&pool, origin).await })
+                    })
+                    .collect();
+                for send in sends {
+                    send.await.unwrap();
+                }
+                settle().await;
+                let idle = |pool: &Pool| {
+                    origins
+                        .iter()
+                        .map(|&origin| pool.idle(origin))
+                        .sum::<usize>()
+                };
+                assert_eq!(idle(&pool.borrow()), 4);
+                pool.borrow_mut().trim(Instant::now());
+                assert_eq!(idle(&pool.borrow()), 2, "more idle than the total");
+            })
+            .await;
+    }
+
+    #[tokio::test]
     async fn h2c_requests_share_one_connection() {
         LocalSet::new()
             .run_until(async {
@@ -439,6 +769,77 @@ mod tests {
                 assert_eq!(pool.borrow().idle(origin), 0);
                 settle().await;
                 assert_eq!(upstream.observed.open.get(), 0);
+            })
+            .await;
+    }
+
+    #[tokio::test]
+    async fn a_new_connection_starts_with_its_hello() {
+        LocalSet::new()
+            .run_until(async {
+                let upstream = TestUpstream::start(Speaks::Http1, Duration::ZERO).await;
+                let pool = RefCell::new(Pool::default());
+                send(&pool, origin(&upstream, Protocol::Http1), false).await;
+                send(&pool, origin(&upstream, Protocol::Http1), false).await;
+                let hellos = upstream.observed.hellos.borrow();
+                assert_eq!(
+                    hellos.len(),
+                    1,
+                    "one hello per connection, none per request"
+                );
+                let hello = &hellos[0];
+                assert_eq!(hello.service, "orders@1.0.0");
+                assert_eq!(hello.replica, "orders-1");
+                assert_eq!(hello.key_generation, 1);
+                assert!(hello.fixture_signed);
+                assert_eq!(hello.destination, upstream.addr);
+                assert_eq!(hello.source, upstream.observed.peers.borrow()[0]);
+                let now = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap()
+                    .as_secs();
+                assert!(now.abs_diff(hello.signed_at) <= 1);
+            })
+            .await;
+    }
+
+    #[tokio::test]
+    async fn a_connection_is_reused_only_for_the_target_its_hello_named() {
+        LocalSet::new()
+            .run_until(async {
+                for protocol in [Protocol::Http1, Protocol::H2] {
+                    let speaks = match protocol {
+                        Protocol::Http1 => Speaks::Http1,
+                        Protocol::H2 => Speaks::H2c,
+                    };
+                    let upstream = TestUpstream::start(speaks, Duration::ZERO).await;
+                    let pool = RefCell::new(Pool::default());
+                    let origin = origin(&upstream, protocol);
+                    let billing = HelloTarget {
+                        service: "billing@2.0.0",
+                        replica: "orders-1",
+                    };
+                    let newer = HelloTarget {
+                        service: "orders@1.1.0",
+                        replica: "orders-1",
+                    };
+                    for target in [ORDERS, billing, newer, ORDERS, billing, newer] {
+                        send_to(&pool, origin, target, false).await;
+                    }
+                    assert_eq!(upstream.observed.accepted.get(), 3, "{protocol:?}");
+                    let services: Vec<_> = upstream
+                        .observed
+                        .hellos
+                        .borrow()
+                        .iter()
+                        .map(|hello| hello.service.clone())
+                        .collect();
+                    assert_eq!(
+                        services,
+                        ["orders@1.0.0", "billing@2.0.0", "orders@1.1.0"],
+                        "{protocol:?}"
+                    );
+                }
             })
             .await;
     }

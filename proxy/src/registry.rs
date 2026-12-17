@@ -304,6 +304,7 @@ mod tests {
         let snapshot =
             crate::routing::Snapshot::compile(vanguard_postgres::routing::SnapshotRows {
                 revision: 1,
+                signing_key: Some(crate::fixtures::signing_key_row()),
                 ..Default::default()
             })?;
         let (shutdown, signal) = tokio::sync::oneshot::channel::<()>();

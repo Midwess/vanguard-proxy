@@ -46,12 +46,14 @@ fn snapshot(upstream: SocketAddr) -> Snapshot {
             ip: None,
             url: format!("http://{upstream}/"),
             weight: 1,
+            ..crate::fixtures::replica()
         }],
         memberships: vec![replica_group_memberships::Model {
             service_id: "service".into(),
             replica_id: "upstream".into(),
             replica_group_id: "discovery".into(),
         }],
+        signing_key: Some(crate::fixtures::signing_key_row()),
         ..Default::default()
     })
     .unwrap()

@@ -13,6 +13,10 @@ pub struct Model {
     #[sea_orm(column_type = "Text")]
     pub url: String,
     pub weight: i32,
+    pub version: String,
+    pub groups: Vec<String>,
+    pub rules_hash: String,
+    pub status: String,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]

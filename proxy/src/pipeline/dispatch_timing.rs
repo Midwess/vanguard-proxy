@@ -52,6 +52,7 @@ fn pipeline() -> Rc<RequestPipeline> {
                 json!({"add": {"headers": ["x-added:yes"]}}),
             ),
         ],
+        signing_key: Some(crate::fixtures::signing_key_row()),
         ..Default::default()
     })
     .unwrap();

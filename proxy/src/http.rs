@@ -16,9 +16,8 @@ use std::{
 use tokio::{net::TcpListener, sync::watch};
 use tokio_rustls::TlsAcceptor;
 use tokio_util::sync::CancellationToken;
-use vanguard_connection::listener;
+use vanguard_connection::listener::{self, ConnectionBudget};
 
-pub(super) const MAX_CONNECTIONS: usize = 128;
 /// A client that has not finished its TLS handshake by then is disconnected, like one that
 /// is slow to send its request head.
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -44,14 +43,14 @@ pub async fn serve(
     socket: TcpListener,
     stop: CancellationToken,
     pipeline: Rc<RequestPipeline>,
-    limit: usize,
+    budget: Rc<ConnectionBudget>,
     transport: Transport,
 ) -> io::Result<()> {
     let builder = Rc::new(builder());
     let shutdown = stop.clone();
     let transport = Rc::new(transport);
 
-    listener::serve(socket, stop, limit, move |stream, peer| {
+    listener::serve(socket, stop, budget, move |stream, peer| {
         let builder = Rc::clone(&builder);
         let shutdown = shutdown.clone();
         let pipeline = Rc::clone(&pipeline);
@@ -132,7 +131,10 @@ async fn connection<I>(
             },
         );
         let tunnel = Rc::clone(&tunnel);
-        async move {
+        // Hyper keeps room for one in-flight service future in every HTTP/1.1 connection
+        // from its first request until it closes, idle or not. Boxed, that room is a
+        // pointer and the pipeline's state is allocated only while a request runs.
+        Box::pin(async move {
             let mut response = handling.await;
             let upstream_upgrade = response.extensions_mut().remove::<UpstreamUpgrade>();
             if response.status() == StatusCode::SWITCHING_PROTOCOLS
@@ -141,7 +143,7 @@ async fn connection<I>(
                 tunnel.set(Some(Tunnel::new(client, upstream)));
             }
             Ok::<_, Infallible>(response)
-        }
+        })
     });
     let mut connection = pin!(builder.serve_connection_with_upgrades(io, service));
     let result = tokio::select! {

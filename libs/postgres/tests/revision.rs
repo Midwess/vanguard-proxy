@@ -29,3 +29,30 @@ async fn revision_notifies_only_after_commit() -> Result<(), Box<dyn Error>> {
     );
     Ok(())
 }
+
+#[tokio::test]
+#[ignore = "requires a dedicated migrated PostgreSQL test database; set DATABASE_URL"]
+async fn a_revision_lock_makes_a_second_transaction_wait() -> Result<(), Box<dyn Error>> {
+    env::var("DATABASE_URL")?;
+    let db = connect(&DatabaseConfig::from_env()?).await?;
+    let first = db.begin().await?;
+    let locked = revision::lock(&first).await?;
+    assert_eq!(locked, revision::current(&first).await?);
+
+    let second = db.begin().await?;
+    let seen = {
+        let waiting = revision::lock(&second);
+        tokio::pin!(waiting);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(200), &mut waiting)
+                .await
+                .is_err(),
+            "the second lock did not wait"
+        );
+        first.commit().await?;
+        tokio::time::timeout(Duration::from_secs(2), waiting).await??
+    };
+    assert_eq!(seen, locked);
+    second.rollback().await?;
+    Ok(())
+}

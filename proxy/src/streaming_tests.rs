@@ -55,14 +55,15 @@ where
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::task::spawn_local(async move {
-        while let Ok((stream, _)) = listener.accept().await {
+        while let Ok((mut stream, _)) = listener.accept().await {
             let handler = handler.clone();
             let service = service_fn(move |request| {
                 let handler = handler.clone();
                 async move { Ok::<_, Infallible>(handler(request).await) }
             });
-            let io = TokioIo::new(stream);
             tokio::task::spawn_local(async move {
+                crate::hello::testing::read_hello(&mut stream).await;
+                let io = TokioIo::new(stream);
                 let _ = if h2 {
                     server::http2::Builder::new(LocalExec)
                         .serve_connection(io, service)
@@ -117,12 +118,14 @@ async fn gateway(
             ip: None,
             url: format!("{scheme}://{upstream}/"),
             weight: 1,
+            ..crate::fixtures::replica()
         }],
         memberships: vec![replica_group_memberships::Model {
             service_id: "service".into(),
             replica_id: "replica".into(),
             replica_group_id: "g".into(),
         }],
+        signing_key: Some(crate::fixtures::signing_key_row()),
         ..Default::default()
     })
     .unwrap();

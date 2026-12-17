@@ -3,17 +3,16 @@
 use sea_orm::entity::prelude::*;
 
 #[derive(Clone, Debug, PartialEq, Eq, DeriveEntityModel)]
-#[sea_orm(table_name = "middleware_bindings")]
+#[sea_orm(table_name = "service_versions")]
 pub struct Model {
     #[sea_orm(primary_key, auto_increment = false)]
     pub service_id: String,
-    #[sea_orm(column_type = "Text")]
-    pub callback_url: String,
-    /// Never returned by the admin API after the response that created it.
-    #[sea_orm(column_type = "VarBinary(StringLen::None)", nullable)]
-    pub signing_secret: Option<Vec<u8>>,
-    pub timeout_ms: i32,
-    pub forward_headers: Vec<String>,
+    #[sea_orm(primary_key, auto_increment = false)]
+    pub version: String,
+    #[sea_orm(column_type = "JsonBinary")]
+    pub rules: Json,
+    pub rules_hash: String,
+    pub withdrawn: bool,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]

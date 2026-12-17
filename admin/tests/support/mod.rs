@@ -39,6 +39,29 @@ impl Admin {
         headers: &[(&str, &str)],
         body: Option<Value>,
     ) -> (StatusCode, HeaderMap, Value) {
+        self.send(method, path, headers, body.map(|body| body.to_string()))
+            .await
+    }
+
+    /// Sends `body` as-is with a JSON content type, for malformed request bodies.
+    pub async fn request_raw(
+        &self,
+        method: Method,
+        path: &str,
+        headers: &[(&str, &str)],
+        body: &str,
+    ) -> (StatusCode, HeaderMap, Value) {
+        self.send(method, path, headers, Some(body.to_owned()))
+            .await
+    }
+
+    async fn send(
+        &self,
+        method: Method,
+        path: &str,
+        headers: &[(&str, &str)],
+        body: Option<String>,
+    ) -> (StatusCode, HeaderMap, Value) {
         let stream = TcpStream::connect(self.addr)
             .await
             .expect("admin reachable");
@@ -56,7 +79,7 @@ impl Admin {
         let body = match body {
             Some(body) => {
                 request = request.header("content-type", "application/json");
-                Bytes::from(body.to_string())
+                Bytes::from(body)
             }
             None => Bytes::new(),
         };
@@ -86,19 +109,73 @@ impl Admin {
         body["revision"].as_i64().expect("revision")
     }
 
-    /// Registers a uniquely named service with routes `checkout` and `refunds`.
+    /// Sends a startup registration of `replica` (URL-backed) at `version` with `rules`,
+    /// in replica groups `groups`.
+    pub async fn register(
+        &self,
+        service: &str,
+        replica: &str,
+        version: &str,
+        rules: Value,
+        groups: &[&str],
+    ) -> (StatusCode, Value) {
+        self.call(
+            Method::PUT,
+            &format!("/services/{service}/replicas/{replica}"),
+            Some(json!({
+                "version": version,
+                "rules": rules,
+                "replica": {"detect_ip": false, "url": "http://replica.internal:8080/", "groups": groups},
+            })),
+        )
+        .await
+    }
+
+    /// Registers a uniquely named service at [`VERSION`] with [`rules`]: routes `checkout`
+    /// and `refunds`, each with replica group `primary`. The registering replica is removed
+    /// again, so the service starts with no replicas.
     pub async fn service(&self) -> String {
-        let name = format!("svc-{}", ulid::Ulid::generate().to_string().to_lowercase());
+        let name = unique("svc");
+        let bootstrap = format!("{name}-bootstrap");
         let (status, body) = self
-            .call(
-                Method::PUT,
-                &format!("/services/{name}"),
-                Some(json!({"routes": [{"name": "checkout"}, {"name": "refunds"}]})),
-            )
+            .register(&name, &bootstrap, VERSION, rules(), &[])
             .await;
         assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["status"], "current", "{body}");
+        let (status, body) = self
+            .call(
+                Method::DELETE,
+                &format!("/services/{name}/replicas/{bootstrap}"),
+                None,
+            )
+            .await;
+        assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
         name
     }
+}
+
+/// The version [`Admin::service`] registers.
+pub const VERSION: &str = "1.0.0";
+
+/// The rules [`Admin::service`] registers.
+pub fn rules() -> Value {
+    json!({"routes": [
+        {"name": "checkout", "replica_groups": [{"name": "primary"}]},
+        {"name": "refunds", "replica_groups": [{"name": "primary"}]},
+    ]})
+}
+
+/// A startup registration body at [`VERSION`] with [`rules`] for `replica`.
+pub fn registration(replica: Value) -> Value {
+    json!({"version": VERSION, "rules": rules(), "replica": replica})
+}
+
+/// A name no earlier run used, such as a service name.
+pub fn unique(prefix: &str) -> String {
+    format!(
+        "{prefix}-{}",
+        ulid::Ulid::generate().to_string().to_lowercase()
+    )
 }
 
 /// The configuration revision and the managed domain list are database-wide; tests that

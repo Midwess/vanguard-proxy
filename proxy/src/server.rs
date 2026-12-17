@@ -3,11 +3,18 @@
 mod body;
 mod calendar;
 #[cfg(test)]
+mod capacity_tests;
+mod client_ip;
+#[cfg(test)]
+mod client_ip_tests;
+#[cfg(test)]
 mod conformance;
+mod descriptors;
 #[cfg(test)]
 mod discovery_tests;
 #[cfg(test)]
 mod fixtures;
+mod hello;
 mod http;
 mod logging;
 mod memory;
@@ -56,7 +63,8 @@ fn main() -> io::Result<()> {
 }
 
 fn serve_from_env() -> io::Result<()> {
-    let config = ProxyConfig::from_env()?;
+    let mut config = ProxyConfig::from_env()?;
+    open_file_limit(&mut config)?;
     let instance = InstanceConfig::from_env()?;
     let database = DatabaseConfig::for_proxy()
         .map_err(|_| io::Error::other("invalid proxy database configuration"))?;
@@ -83,6 +91,32 @@ fn serve_from_env() -> io::Result<()> {
         })
 }
 
+/// Raises the open-file limit to what the connection limit needs. When the hard limit
+/// cannot hold the client connections, lowers the default connection limit to fit, or stops
+/// for an explicit `VANGUARD_MAX_CONNECTIONS`.
+fn open_file_limit(config: &mut ProxyConfig) -> io::Result<()> {
+    let requested = config.max_connections.get();
+    let workers = config.proxy_workers.get();
+    let limit = if config.max_connections_explicit {
+        descriptors::ConnectionLimit::Explicit(requested)
+    } else {
+        descriptors::ConnectionLimit::Default(requested)
+    };
+    let limits = descriptors::ensure(limit, workers)?;
+    let connections = limits.max_connections;
+    if let Some(default) = limits.lowered_from {
+        log::warn!(event = "gateway.max_connections_lowered", max_connections = connections, default = default, soft = limits.soft, hard = limits.hard; "the open-file limit cannot hold the default client connections; serving fewer. Raise the hard limit (ulimit -n) or set VANGUARD_MAX_CONNECTIONS");
+        config.max_connections =
+            std::num::NonZeroUsize::new(connections).expect("at least one per worker");
+    }
+    if limits.soft < limits.needed {
+        log::warn!(event = "gateway.open_file_limit", soft = limits.soft, hard = limits.hard, needed = limits.needed, max_connections = connections; "the open-file limit covers the client connections but not an upstream connection for each; raise the hard limit (ulimit -n) or lower VANGUARD_MAX_CONNECTIONS");
+    } else if limits.soft != limits.previous {
+        log::info!(event = "gateway.open_file_limit", soft = limits.soft, previous = limits.previous, hard = limits.hard, max_connections = connections; "raised the open-file limit for the connection limit");
+    }
+    Ok(())
+}
+
 /// Every listener is bound before any begins serving requests.
 struct Gateway {
     proxy: StdListener,
@@ -90,9 +124,13 @@ struct Gateway {
     https: Option<Https>,
     /// Trust for `https` and `grpcs` replicas, shared by every worker.
     upstream_tls: Arc<upstream::tls::UpstreamTls>,
+    /// Proxies whose `X-Forwarded-For` names the client, shared by every worker.
+    trusted_proxies: Arc<vanguard_config::TrustedProxies>,
     /// This instance's row in the proxy instance registry, when it registers.
     registry: Option<Registry>,
     workers: usize,
+    /// Client connections across the proxy listeners (`VANGUARD_MAX_CONNECTIONS`).
+    max_connections: std::num::NonZeroUsize,
 }
 
 /// The bound HTTPS socket, the TLS configuration built from validated certificates, and
@@ -128,12 +166,14 @@ impl Gateway {
         Ok(Self {
             https,
             upstream_tls,
+            trusted_proxies: Arc::new(config.trusted_proxies.clone()),
             proxy: bind("proxy", config.proxy_addr).await?.into_std()?,
             admin: match config.admin_addr {
                 Some(addr) => Some(bind("admin", addr).await?),
                 None => None,
             },
             workers: config.proxy_workers.get(),
+            max_connections: config.max_connections,
             registry: None,
         })
     }
@@ -182,13 +222,18 @@ impl Gateway {
         let proxy = self.proxy_addr()?;
         let admin = self.admin_addr()?;
         if let Some(admin) = admin {
-            log::info!(event = "gateway.start", proxy_addr:% = proxy, admin_addr:% = admin, workers = self.workers; "gateway listeners bound");
+            log::info!(event = "gateway.start", proxy_addr:% = proxy, admin_addr:% = admin, workers = self.workers, max_connections = self.max_connections.get(); "gateway listeners bound");
         } else {
-            log::info!(event = "gateway.start", proxy_addr:% = proxy, workers = self.workers; "proxy listener bound (admin disabled)");
+            log::info!(event = "gateway.start", proxy_addr:% = proxy, workers = self.workers, max_connections = self.max_connections.get(); "proxy listener bound (admin disabled)");
         }
+        // Unset `VANGUARD_PROXY_WORKERS` follows this count; without a cgroup CPU quota a
+        // container reports the host's CPUs.
+        let available = std::thread::available_parallelism().map_or(0, usize::from);
+        log::debug!(event = "gateway.workers", workers = self.workers, available_parallelism = available; "proxy worker count");
         if let Some(https) = self.https_addr()? {
             log::info!(event = "gateway.https_start", https_addr:% = https; "HTTPS listener bound");
         }
+        log_trusted_proxies(&self.trusted_proxies);
         // Workers read the TLS configuration per connection; reloads replace it here.
         let (certificate_reloads, https) = match self.https {
             Some(Https {
@@ -229,12 +274,17 @@ impl Gateway {
                 let (snapshots, updates) = watch::channel(Arc::new(snapshot));
                 let (address_book, address_updates) = watch::channel(Arc::new(addresses));
                 let resolving = snapshots.subscribe();
+                let rate_limits = snapshots.subscribe();
                 let certificate_snapshots = snapshots.subscribe();
                 let mut workers = worker::Workers::default();
                 if let Err(error) = workers.start(
                     self.proxy,
                     https,
-                    self.upstream_tls,
+                    worker::WorkerSettings {
+                        upstream_tls: self.upstream_tls,
+                        trusted_proxies: self.trusted_proxies,
+                        max_connections: self.max_connections,
+                    },
                     self.workers,
                     worker::Updates {
                         snapshots: updates,
@@ -247,7 +297,7 @@ impl Gateway {
                     return Err(error);
                 }
                 let mut listeners = pin!(async {
-                    let (workers, admin, (), (), (), ()) = tokio::join!(
+                    let (workers, admin, (), (), (), (), ()) = tokio::join!(
                         workers.wait(&stop),
                         async {
                             let result = match self.admin {
@@ -267,6 +317,11 @@ impl Gateway {
                             }
                         },
                         dns::run(resolving, address_book, stop.clone()),
+                        crate::plugins::rate_limiting::warn_per_worker_limits(
+                            rate_limits,
+                            self.workers,
+                            stop.clone(),
+                        ),
                         memory::release_free_heap(stop.clone()),
                         async {
                             match certificate_reloads {
@@ -311,6 +366,25 @@ impl Gateway {
 
         log::info!(event = "gateway.stop"; "gateway listeners stopped");
         Ok(())
+    }
+}
+
+/// Names the trusted proxies once at startup; nothing for the default empty list. A
+/// network with prefix length 0 lets every client of its family choose its client IP.
+fn log_trusted_proxies(trusted: &vanguard_config::TrustedProxies) {
+    if trusted.is_empty() {
+        return;
+    }
+    let networks = trusted
+        .networks()
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join(",");
+    if trusted.trusts_a_whole_family() {
+        log::warn!(event = "proxy.trusted_proxies", networks:% = networks; "a trusted network covers a whole address family; any client in it can choose its client IP");
+    } else {
+        log::info!(event = "proxy.trusted_proxies", networks:% = networks; "taking the client IP from X-Forwarded-For sent by these proxies");
     }
 }
 

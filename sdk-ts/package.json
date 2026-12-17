@@ -1,0 +1,65 @@
+{
+  "name": "@midwess/vanguard-sdk",
+  "version": "0.2.0",
+  "description": "Registers versioned service rules and replicas with Vanguard, accepts only Vanguard's hello-verified connections, serves named middleware callbacks, and calls services through the gateway.",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Midwess/vanguard-proxy.git",
+    "directory": "sdk-ts"
+  },
+  "keywords": [
+    "vanguard",
+    "gateway",
+    "proxy",
+    "service-discovery",
+    "proxy-protocol"
+  ],
+  "type": "module",
+  "engines": {
+    "node": ">=20"
+  },
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    },
+    "./node": {
+      "types": "./dist/node/index.d.ts",
+      "default": "./dist/node/index.js"
+    },
+    "./bun": {
+      "types": "./dist/bun/index.d.ts",
+      "default": "./dist/bun/index.js"
+    },
+    "./deno": {
+      "types": "./dist/deno/index.d.ts",
+      "default": "./dist/deno/index.js"
+    },
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "dist",
+    "README.md"
+  ],
+  "sideEffects": false,
+  "publishConfig": {
+    "access": "public"
+  },
+  "scripts": {
+    "build": "rm -rf dist && tsc -p tsconfig.json",
+    "build:test": "rm -rf build && tsc -p tsconfig.test.json",
+    "check": "tsc -p tsconfig.test.json --noEmit && biome check .",
+    "format": "biome check --write .",
+    "test": "npm run build:test && node --test build/test/*.test.js",
+    "test:bun": "npm run build:test && bun test ./build/test/",
+    "test:deno": "npm run build:test && deno test --allow-net --allow-env --allow-read build/test/",
+    "test:integration": "npm run build:test && node --test --test-concurrency=1 build/test/integration/*.test.js",
+    "prepublishOnly": "npm run build"
+  },
+  "devDependencies": {
+    "@biomejs/biome": "2.6.11",
+    "@types/node": "^20.19.0",
+    "typescript": "~5.9.3"
+  }
+}

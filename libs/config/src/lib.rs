@@ -6,10 +6,12 @@ mod instance;
 mod managed_tls;
 mod proxy;
 mod tls;
+mod trusted_proxies;
 pub use instance::InstanceConfig;
 pub use managed_tls::{LETS_ENCRYPT, ManagedTlsConfig};
-pub use proxy::ProxyConfig;
+pub use proxy::{DEFAULT_MAX_CONNECTIONS, MAX_CONNECTIONS_VAR, ProxyConfig};
 pub use tls::{CertificateFiles, TlsListenerConfig, TlsSettings};
+pub use trusted_proxies::{TRUSTED_IPS_VAR, TrustedProxies};
 
 /// PostgreSQL connection settings. The default matches the local Compose service.
 pub struct DatabaseConfig {

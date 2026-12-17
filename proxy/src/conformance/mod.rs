@@ -197,6 +197,7 @@ fn snapshot(upstream: SocketAddr) -> Snapshot {
         ip: None,
         url: format!("{scheme}://{upstream}/"),
         weight: 1,
+        ..crate::fixtures::replica()
     };
     let member = |replica: &str, group: &str| replica_group_memberships::Model {
         service_id: service_of(group).into(),
@@ -241,6 +242,7 @@ fn snapshot(upstream: SocketAddr) -> Snapshot {
             member("h1-idle", "conf-idle"),
             member("h1", "conf"),
         ],
+        signing_key: Some(crate::fixtures::signing_key_row()),
         ..Default::default()
     })
     .unwrap()

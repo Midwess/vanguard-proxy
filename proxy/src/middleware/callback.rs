@@ -1,35 +1,45 @@
-//! The callback's wire format, signature, and HTTP exchange over the upstream pool.
+//! One named middleware's callback: its wire format, the choice of a provider replica,
+//! and the HTTP exchange over the worker's upstream pool.
+//!
+//! A callback goes to a current replica of the provider, chosen like an upstream request:
+//! the middleware's own weighted rotation over its tiers, address health and rotation, and
+//! the per-worker pool. A connect failure sends no byte, so it is retried once on another
+//! replica, as is a callback whose connection hello the replica refused (it read none of
+//! the callback); anything else after sending is never resent, even on a new connection.
 
 use crate::{
     body::RequestBody,
-    pipeline::exchange::RequestHead,
-    routing::{Destination, Dial, Matched, MiddlewareBinding},
+    hello::{HelloTarget, SigningKey},
+    pipeline::{
+        balance::{TierOwner, log_tier_change, reachable},
+        exchange::RequestHead,
+    },
+    routing::{Destination, Matched, MiddlewareIndex, NamedMiddleware, ReplicaIndex, Snapshot},
     upstream::{
-        dns::AddressBook,
-        pool::{self, Origin, Pool, Protocol},
+        balance::{Balancer, RotationKey},
+        dns::{AddressBook, AddressCursors},
+        forward::{self, ConnectLimits, Connection},
+        headers::GATEWAY_HEADER_PREFIX,
+        health::Health,
+        pool::{Hello, Pool, Protocol},
+        preamble::HelloRefusal,
         tls::UpstreamTls,
     },
 };
 use http_body_util::{BodyExt, Limited};
 use hyper::{
-    HeaderMap, Method, Request, StatusCode,
+    HeaderMap, Method, Request, StatusCode, Uri,
     body::Bytes,
     header::{CONTENT_TYPE, HOST, HeaderName, HeaderValue},
 };
 use serde::{Deserialize, Serialize};
-use std::{
-    cell::RefCell,
-    collections::BTreeMap,
-    fmt, io,
-    net::{IpAddr, SocketAddr},
-    time::{Instant, SystemTime, UNIX_EPOCH},
-};
-use tokio::time::timeout;
+use std::{cell::RefCell, collections::BTreeMap, fmt, io, net::IpAddr, net::SocketAddr};
+use tokio::time::{Instant, timeout_at};
 
 /// Decisions larger than this are rejected rather than buffered.
 const MAX_DECISION_BYTES: usize = 64 * 1024;
-/// Headers that only Vanguard may set: it keeps control of routing, authority, and
-/// transport framing. A decision naming one is invalid.
+/// Headers that only Vanguard may set: it keeps control of routing, authority and
+/// transport framing, and of every `vanguard-*` header. A decision naming one is invalid.
 const RESERVED_REQUEST: [&str; 9] = [
     "host",
     "connection",
@@ -57,18 +67,21 @@ const FRAMING: [&str; 8] = [
 pub struct CallbackRequest<'a> {
     method: &'a str,
     authority: Option<&'a str>,
-    /// The path and query as they would be forwarded after built-in plugins.
+    /// The client's path and query after built-in plugins' query edits.
     path: &'a str,
-    /// Only the headers the binding names; a header can repeat.
+    /// Only the headers the middleware names, as earlier middleware left them; a header
+    /// can repeat.
     headers: BTreeMap<&'a str, Vec<&'a str>>,
     client_ip: IpAddr,
     service: &'a str,
     route: &'a str,
     request_id: String,
+    /// The named middleware called, so one app can serve several names.
+    middleware: &'a str,
 }
 
 impl<'a> CallbackRequest<'a> {
-    pub fn new(head: &'a RequestHead, route: &Matched<'a>, binding: &'a MiddlewareBinding) -> Self {
+    pub fn new(head: &'a RequestHead, route: &Matched<'a>, named: &'a NamedMiddleware) -> Self {
         let parts = &head.parts;
         let authority = parts
             .uri
@@ -76,7 +89,7 @@ impl<'a> CallbackRequest<'a> {
             .map(|authority| authority.as_str())
             .or_else(|| parts.headers.get(HOST).and_then(|host| host.to_str().ok()));
         let mut headers = BTreeMap::new();
-        for name in &binding.forward_headers {
+        for name in &named.forward_headers {
             let values: Vec<&str> = parts
                 .headers
                 .get_all(name)
@@ -92,10 +105,11 @@ impl<'a> CallbackRequest<'a> {
             authority,
             path: parts.uri.path_and_query().map_or("/", |path| path.as_str()),
             headers,
-            client_ip: head.peer,
+            client_ip: head.client_ip(),
             service: route.service.name.as_str(),
             route: route.route,
             request_id: head.id.to_string(),
+            middleware: &named.name,
         }
     }
 }
@@ -124,12 +138,13 @@ pub struct HeaderEdits {
 
 #[derive(Debug)]
 pub enum CallbackError {
-    /// The binding predates signing secrets.
-    NoSecret,
-    /// The callback host has no resolved address yet.
-    Unresolved,
+    /// The provider has no eligible current replica: none registered in the middleware's
+    /// groups, all unhealthy, or none resolved.
+    NoReplica,
     Connect(io::Error),
     Exchange(hyper::Error),
+    /// The replica refused the connection hello and read none of the callback.
+    HelloRefused(HelloRefusal),
     Status(StatusCode),
     Invalid(&'static str),
     Timeout,
@@ -138,10 +153,10 @@ pub enum CallbackError {
 impl CallbackError {
     pub fn category(&self) -> &'static str {
         match self {
-            CallbackError::NoSecret => "no_signing_secret",
-            CallbackError::Unresolved => "unresolved",
+            CallbackError::NoReplica => "no_replica",
             CallbackError::Connect(_) => "connect_failed",
             CallbackError::Exchange(_) => "exchange_failed",
+            CallbackError::HelloRefused(_) => "hello_refused",
             CallbackError::Status(_) => "unexpected_status",
             CallbackError::Invalid(_) => "invalid_decision",
             CallbackError::Timeout => "timeout",
@@ -152,116 +167,231 @@ impl CallbackError {
 impl fmt::Display for CallbackError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            CallbackError::NoSecret => f.write_str("the binding has no signing secret"),
-            CallbackError::Unresolved => f.write_str("the callback host has no address"),
+            CallbackError::NoReplica => f.write_str("the provider has no eligible replica"),
             CallbackError::Connect(error) => write!(f, "connect failed: {error}"),
             CallbackError::Exchange(error) => write!(f, "callback exchange failed: {error}"),
+            CallbackError::HelloRefused(refusal) => write!(f, "{refusal}"),
             CallbackError::Status(status) => write!(f, "callback answered {status}"),
             CallbackError::Invalid(problem) => write!(f, "invalid decision: {problem}"),
-            CallbackError::Timeout => f.write_str("no decision within the binding's timeout"),
+            CallbackError::Timeout => f.write_str("no decision within the middleware's timeout"),
         }
     }
 }
 
-/// Signs and sends the callback, and reads its decision, within the binding's timeout.
+/// The worker's upstream state, borrowed by one chain. No `RefCell` borrow is held across
+/// an `await`.
+pub struct WorkerUpstreams<'a> {
+    pub pool: &'a RefCell<Pool>,
+    pub balancer: &'a RefCell<Balancer>,
+    pub cursors: &'a RefCell<AddressCursors>,
+    pub health: &'a RefCell<Health>,
+    pub addresses: &'a AddressBook,
+    pub upstream_tls: &'a UpstreamTls,
+}
+
+impl WorkerUpstreams<'_> {
+    /// A provider replica and one of its addresses, from the middleware's own rotation,
+    /// skipping `excluded` and unhealthy addresses.
+    fn select(
+        &self,
+        snapshot: &Snapshot,
+        named: &NamedMiddleware,
+        excluded: Option<ReplicaIndex>,
+    ) -> Option<(ReplicaIndex, SocketAddr)> {
+        let provider = snapshot.service(named.provider);
+        let health = self.health.borrow();
+        let healthy = |address: SocketAddr| health.is_healthy(address);
+        let picked = self.balancer.borrow_mut().pick(
+            snapshot,
+            RotationKey::Middleware {
+                provider: &provider.id,
+                name: &named.name,
+            },
+            &named.tiers,
+            |index| {
+                Some(index) != excluded
+                    && reachable(snapshot.replica(index), self.addresses, healthy)
+            },
+        )?;
+        if let Some(change) = picked.change {
+            log_tier_change(
+                TierOwner::Middleware {
+                    provider: &provider.name,
+                    middleware: &named.name,
+                },
+                change,
+            );
+        }
+        let address = self.cursors.borrow_mut().next(
+            snapshot.replica(picked.replica),
+            self.addresses,
+            healthy,
+        )?;
+        Some((picked.replica, address))
+    }
+
+    /// Records a connect failure against the address's health. Running out of local ports
+    /// says nothing about the provider.
+    fn connect_failed(&self, address: SocketAddr, error: &io::Error) {
+        if error.kind() != io::ErrorKind::AddrNotAvailable {
+            self.health.borrow_mut().record_failure(address);
+        }
+    }
+}
+
+/// Calls one named middleware within its timeout, which covers selection, connect, the
+/// retry and the exchange. A connect failure, or a refused hello on a new connection, is
+/// retried once on another replica. A new connection's hello is signed with `key` for the
+/// replica it goes to.
 pub async fn call(
-    binding: &MiddlewareBinding,
-    body: Vec<u8>,
-    pool: &RefCell<Pool>,
-    upstream_tls: &UpstreamTls,
-    addresses: &AddressBook,
+    upstreams: &WorkerUpstreams<'_>,
+    snapshot: &Snapshot,
+    index: MiddlewareIndex,
+    body: Bytes,
+    key: &SigningKey,
 ) -> Result<Decision, CallbackError> {
-    let key = binding.key.as_ref().ok_or(CallbackError::NoSecret)?;
-    let signature = sign(key, SystemTime::now(), &body);
-    let address = resolve(&binding.callback, addresses).ok_or(CallbackError::Unresolved)?;
-    timeout(
-        binding.timeout,
-        exchange(binding, address, body, signature, pool, upstream_tls),
-    )
-    .await
-    .map_err(|_| CallbackError::Timeout)?
-}
-
-/// `t=<unix seconds>,v1=<hex HMAC-SHA256 of "<t>." followed by the body>`.
-fn sign(key: &ring::hmac::Key, now: SystemTime, body: &[u8]) -> HeaderValue {
-    let timestamp = now.duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
-    let mut context = ring::hmac::Context::with_key(key);
-    context.update(format!("{timestamp}.").as_bytes());
-    context.update(body);
-    let tag = context.sign();
-    let mut value = format!("t={timestamp},v1=");
-    for byte in tag.as_ref() {
-        value.push_str(&format!("{byte:02x}"));
-    }
-    HeaderValue::from_str(&value).expect("ASCII")
-}
-
-fn resolve(callback: &Destination, addresses: &AddressBook) -> Option<SocketAddr> {
-    match &callback.dial {
-        Dial::Address(address) => Some(*address),
-        Dial::Name { host, port } => addresses
-            .addresses(host)
-            .first()
-            .map(|ip| SocketAddr::new(*ip, *port)),
-    }
-}
-
-async fn exchange(
-    binding: &MiddlewareBinding,
-    address: SocketAddr,
-    body: Vec<u8>,
-    signature: HeaderValue,
-    pool: &RefCell<Pool>,
-    upstream_tls: &UpstreamTls,
-) -> Result<Decision, CallbackError> {
-    let callback = &binding.callback;
-    let tls_name = callback.tls_name.as_deref();
-    let (origin, pooled) = {
-        let mut pool = pool.borrow_mut();
-        let origin = Origin {
-            address,
-            protocol: Protocol::Http1,
-            tls: tls_name.map(|name| pool.tls_name(name)),
+    let named = snapshot.named_middleware(index);
+    let limits = ConnectLimits::of(snapshot.service(named.provider));
+    let deadline = Instant::now() + named.timeout;
+    let mut failed: Option<(ReplicaIndex, CallbackError)> = None;
+    loop {
+        let excluded = failed.as_ref().map(|(replica, _)| *replica);
+        let Some((replica, address)) = upstreams.select(snapshot, named, excluded) else {
+            return Err(failed.map_or(CallbackError::NoReplica, |(_, error)| error));
         };
-        (origin, pool.checkout(origin, Instant::now()))
-    };
-    let mut sender = match pooled {
-        Some(sender) => sender,
-        None => pool::connect(
-            origin,
-            tls_name.map(|name| (name, upstream_tls)),
-            binding.timeout,
-            binding.timeout,
+        let candidate = snapshot.replica(replica);
+        let hello = Hello {
+            key,
+            target: HelloTarget {
+                service: snapshot.signed_service(named.provider),
+                replica: &candidate.id,
+            },
+        };
+        // What the callback's timeout leaves for this connect; a retry may get less than the
+        // provider's connect timeout.
+        let budget = deadline.saturating_duration_since(Instant::now());
+        let acquired = timeout_at(
+            deadline,
+            forward::acquire(
+                upstreams.pool,
+                upstreams.upstream_tls,
+                &candidate.destination,
+                address,
+                limits,
+                hello,
+            ),
         )
-        .await
-        .map_err(CallbackError::Connect)?,
-    };
-    sender
-        .ready()
-        .await
-        .map_err(|error| CallbackError::Connect(io::Error::other(error)))?;
-    let path = if callback.base_path.is_empty() {
-        "/"
-    } else {
-        &callback.base_path
-    };
+        .await;
+        let connection = match acquired {
+            Ok(Ok(connection)) => connection,
+            Ok(Err(error)) => {
+                upstreams.connect_failed(address, &error);
+                log::debug!(event = "middleware.connect_failed", middleware = &*named.name, address:% = address, error:% = error; "could not connect to a middleware provider replica");
+                if failed.is_some() {
+                    return Err(CallbackError::Connect(error));
+                }
+                failed = Some((replica, CallbackError::Connect(error)));
+                continue;
+            }
+            Err(_) => {
+                // Cut short by the callback's deadline: a failure of the replica only if
+                // the attempt had its whole connect timeout.
+                if budget >= limits.connect {
+                    upstreams.health.borrow_mut().record_failure(address);
+                }
+                return Err(CallbackError::Timeout);
+            }
+        };
+        let request = callback_request(
+            &candidate.destination,
+            named,
+            connection.protocol(),
+            body.clone(),
+        )?;
+        match exchange(upstreams, connection, address, request, deadline).await {
+            Err(CallbackError::HelloRefused(refusal)) => {
+                upstreams.health.borrow_mut().record_failure(address);
+                if let Some(suppressed) =
+                    crate::repeats::admit("upstream.hello_refused", &candidate.id)
+                {
+                    log::warn!(event = "upstream.hello_refused", middleware = &*named.name, replica = &*candidate.id, address:% = address, reason = refusal.reason(), suppressed = suppressed; "the provider replica refused the connection hello");
+                }
+                if failed.is_some() {
+                    return Err(CallbackError::HelloRefused(refusal));
+                }
+                failed = Some((replica, CallbackError::HelloRefused(refusal)));
+            }
+            decided => return decided,
+        }
+    }
+}
+
+/// The callback request for the chosen replica: `POST` to the replica's base path followed
+/// by the middleware's path, as HTTP/1.1 for `http` and `https` replicas and HTTP/2 for
+/// `grpc` and `grpcs` ones. Built in this one place, after the replica is chosen.
+fn callback_request(
+    destination: &Destination,
+    named: &NamedMiddleware,
+    protocol: Protocol,
+    body: Bytes,
+) -> Result<Request<RequestBody>, CallbackError> {
+    let unbuildable = |_| CallbackError::Invalid("unbuildable callback request");
+    let mut path = String::with_capacity(destination.base_path.len() + named.path.len());
+    path.push_str(&destination.base_path);
+    path.push_str(&named.path);
     let request = Request::builder()
         .method(Method::POST)
-        .uri(path)
-        .header(HOST, callback.authority.as_str())
-        .header(CONTENT_TYPE, "application/json")
-        .header("vanguard-signature", signature)
-        .body(RequestBody::from(Bytes::from(body)))
-        .map_err(|_| CallbackError::Invalid("unbuildable callback request"))?;
-    let response = sender.send(request);
-    pool.borrow_mut().checkin(origin, sender, Instant::now());
-    let response = response.await.map_err(CallbackError::Exchange)?;
+        .header(CONTENT_TYPE, "application/json");
+    let request = match protocol {
+        Protocol::Http1 => request
+            .uri(path)
+            .header(HOST, destination.authority.as_str()),
+        Protocol::H2 => request.version(hyper::Version::HTTP_2).uri(
+            Uri::builder()
+                .scheme("http")
+                .authority(destination.authority.clone())
+                .path_and_query(path)
+                .build()
+                .map_err(unbuildable)?,
+        ),
+    };
+    request.body(RequestBody::from(body)).map_err(unbuildable)
+}
+
+/// Sends the callback and reads its decision before `deadline`. Bytes may have reached the
+/// provider, so nothing here is retried; a refused hello comes back as
+/// [`CallbackError::HelloRefused`] for the caller to retry.
+async fn exchange(
+    upstreams: &WorkerUpstreams<'_>,
+    connection: Connection,
+    address: SocketAddr,
+    request: Request<RequestBody>,
+    deadline: Instant,
+) -> Result<Decision, CallbackError> {
+    let answer = connection.answer();
+    let response = connection.send(upstreams.pool, request);
+    let response = match timeout_at(deadline, response).await {
+        Ok(response) => response.map_err(|error| match answer.refusal() {
+            Some(refusal) => CallbackError::HelloRefused(refusal),
+            None => CallbackError::Exchange(error),
+        })?,
+        Err(_) => {
+            upstreams.health.borrow_mut().record_failure(address);
+            return Err(CallbackError::Timeout);
+        }
+    };
+    // Any status counts: a provider that answers is reachable.
+    upstreams.health.borrow_mut().record_success(address);
     if response.status() != StatusCode::OK {
         return Err(CallbackError::Status(response.status()));
     }
-    let bytes = Limited::new(response.into_body(), MAX_DECISION_BYTES)
-        .collect()
-        .await
+    let collected = timeout_at(
+        deadline,
+        Limited::new(response.into_body(), MAX_DECISION_BYTES).collect(),
+    )
+    .await
+    .map_err(|_| CallbackError::Timeout)?;
+    let bytes = collected
         .map_err(|_| CallbackError::Invalid("unreadable or too large"))?
         .to_bytes();
     parse(&bytes)
@@ -325,7 +455,7 @@ fn parse(bytes: &[u8]) -> Result<Decision, CallbackError> {
                     .set
                     .iter()
                     .flat_map(|(name, values)| values.iter().map(move |value| (name, value)))
-                    .map(|(name, value)| Ok((request_name(name)?, value_of(value)?)))
+                    .map(|(name, value)| Ok((request_name(name)?, set_value_of(value)?)))
                     .collect::<Result<_, CallbackError>>()?,
                 remove: request_headers
                     .remove
@@ -356,10 +486,17 @@ fn name_of(name: &str) -> Result<HeaderName, CallbackError> {
 
 fn request_name(name: &str) -> Result<HeaderName, CallbackError> {
     let name = name_of(name)?;
-    if RESERVED_REQUEST.contains(&name.as_str()) {
+    if RESERVED_REQUEST.contains(&name.as_str()) || name.as_str().starts_with(GATEWAY_HEADER_PREFIX)
+    {
         return Err(CallbackError::Invalid("reserved request header"));
     }
     Ok(name)
+}
+
+/// An approval's `set` value without leading or trailing spaces and tabs (RFC 9110 §5.5):
+/// an HTTP/1.1 replica's parser drops them, so the value is the one it reads.
+fn set_value_of(value: &str) -> Result<HeaderValue, CallbackError> {
+    value_of(value.trim_matches([' ', '\t']))
 }
 
 fn value_of(value: &str) -> Result<HeaderValue, CallbackError> {

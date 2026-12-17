@@ -7,11 +7,12 @@ publish = false
 
 [features]
 file-pool = ["dep:crossbeam-queue", "dep:tempfile", "tokio/rt"]
-listener = ["dep:log", "dep:tokio-util", "tokio/macros", "tokio/rt", "tokio/time"]
+listener = ["dep:log", "dep:pin-project-lite", "dep:tokio-util", "tokio/macros", "tokio/rt", "tokio/sync", "tokio/time"]
 
 [dependencies]
 http = "1"
 log = { version = "0.4", features = ["kv"], optional = true }
+pin-project-lite = { version = "0.2", optional = true }
 socket2 = "0.6"
 tokio = { version = "1", default-features = false, features = ["io-util", "net"] }
 tokio-util = { version = "0.7", default-features = false, features = ["rt"], optional = true }

@@ -222,6 +222,7 @@ mod tests {
                 name: "g".into(),
                 priority: 0,
             }],
+            signing_key: Some(crate::fixtures::signing_key_row()),
             ..Default::default()
         };
         for (index, url) in urls.iter().enumerate() {
@@ -232,6 +233,7 @@ mod tests {
                 ip: None,
                 url: (*url).into(),
                 weight: 1,
+                ..crate::fixtures::replica()
             });
             rows.memberships.push(replica_group_memberships::Model {
                 service_id: "service".into(),

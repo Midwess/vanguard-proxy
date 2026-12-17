@@ -13,24 +13,25 @@ pub struct Model {
     pub connect_timeout_ms: i32,
     pub write_timeout_ms: i32,
     pub read_timeout_ms: i32,
+    pub current_version: Option<String>,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
 pub enum Relation {
-    #[sea_orm(has_one = "super::middleware_bindings::Entity")]
-    MiddlewareBindings,
     #[sea_orm(has_many = "super::plugins::Entity")]
     Plugins,
     #[sea_orm(has_many = "super::replicas::Entity")]
     Replicas,
     #[sea_orm(has_many = "super::routes::Entity")]
     Routes,
-}
-
-impl Related<super::middleware_bindings::Entity> for Entity {
-    fn to() -> RelationDef {
-        Relation::MiddlewareBindings.def()
-    }
+    #[sea_orm(
+        belongs_to = "super::service_versions::Entity",
+        from = "(Column::Id, Column::CurrentVersion)",
+        to = "(super::service_versions::Column::ServiceId, super::service_versions::Column::Version)",
+        on_update = "NoAction",
+        on_delete = "NoAction"
+    )]
+    ServiceVersions,
 }
 
 impl Related<super::plugins::Entity> for Entity {
@@ -48,6 +49,12 @@ impl Related<super::replicas::Entity> for Entity {
 impl Related<super::routes::Entity> for Entity {
     fn to() -> RelationDef {
         Relation::Routes.def()
+    }
+}
+
+impl Related<super::service_versions::Entity> for Entity {
+    fn to() -> RelationDef {
+        Relation::ServiceVersions.def()
     }
 }
 

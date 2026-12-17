@@ -102,5 +102,6 @@ async fn subscribe(reader: &Reader) -> Option<Changes> {
 }
 
 fn loaded(snapshot: &Snapshot) {
-    log::info!(event = "routing.loaded", revision = snapshot.revision, routes = snapshot.route_count(), services = snapshot.service_count(); "routing configuration loaded");
+    let signing_key_generation = snapshot.signing_key().map(|key| key.generation());
+    log::info!(event = "routing.loaded", revision = snapshot.revision, routes = snapshot.route_count(), services = snapshot.service_count(), signing_key_generation = signing_key_generation; "routing configuration loaded");
 }

@@ -5,7 +5,7 @@ use super::{
     with_gateway,
 };
 use hyper::{Method, Request, StatusCode};
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::time::Duration;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -79,13 +79,18 @@ async fn request_bodies_stream_with_either_framing() -> TestResult {
                 h,
                 transport,
                 b"POST /describe HTTP/1.1\r\nHost: gateway.test\r\nTransfer-Encoding: chunked\r\n\
-                  Trailer: x-request-trailer\r\nConnection: close\r\n\r\n\
-                  5\r\nhello\r\n6\r\n world\r\n0\r\nx-request-trailer: sent\r\n\r\n",
+                  Trailer: X-Internal, x-request-trailer, X-Internal-User\r\nConnection: close\r\n\r\n\
+                  5\r\nhello\r\n6\r\n world\r\n0\r\nx-request-trailer: sent\r\n\
+                  X-Internal: bare\r\nX-Internal-User: forged\r\n\r\n",
             )
             .await;
             assert!(reply.starts_with("HTTP/1.1 200"), "{reply}");
-            assert!(reply.contains(r#""body_bytes":11"#), "{reply}");
-            assert!(reply.contains(r#""body_sha""#), "{reply}");
+            let (_, body) = reply.split_once("\r\n\r\n").expect("response head");
+            let seen = json(body.as_bytes());
+            assert_eq!(seen["body_bytes"], 11, "{reply}");
+            assert_eq!(seen["body_sha"], checksum(b"hello world"), "{reply}");
+            assert_eq!(seen["trailers"], json!({"x-request-trailer": ["sent"]}));
+            assert_eq!(seen["headers"]["trailer"], json!(["x-request-trailer"]));
         }
         Ok(())
     })
@@ -128,13 +133,13 @@ async fn trailers_reach_clients_that_accept_them() -> TestResult {
                 .headers_mut()
                 .insert("te", "trailers".parse().unwrap());
             let response = client.send_request(request).await?;
+            let declared: Vec<_> = response.headers().get_all("trailer").iter().collect();
+            assert_eq!(declared, ["x-trailer"], "{transport:?}");
             let (bytes, trailers) = collect(response).await;
             assert_eq!(bytes, "first second third");
-            assert_eq!(
-                trailers.expect("trailers")["x-trailer"],
-                "end",
-                "{transport:?}"
-            );
+            let trailers = trailers.expect("trailers");
+            assert_eq!(trailers.len(), 1, "{transport:?}: {trailers:?}");
+            assert_eq!(trailers["x-trailer"], "end", "{transport:?}");
         }
         Ok(())
     })
@@ -290,6 +295,29 @@ async fn only_websocket_upgrades_reach_the_upstream() -> TestResult {
                 );
                 assert!(headers.get("connection").is_none(), "{upgrade}: {headers}");
             }
+        }
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn internal_headers_never_reach_the_client() -> TestResult {
+    with_gateway(async |h| {
+        for transport in BOTH {
+            let mut client = h.http1(transport).await;
+            let response = client.send_request(get("/internal")).await?;
+            assert_eq!(response.status(), StatusCode::OK, "{transport:?}");
+            let headers = response.headers();
+            let internal: Vec<_> = headers
+                .keys()
+                .filter(|name| name.as_str().starts_with("x-internal"))
+                .collect();
+            assert!(internal.is_empty(), "{transport:?}: {internal:?}");
+            let cookies: Vec<_> = headers.get_all("set-cookie").iter().collect();
+            assert_eq!(cookies, ["a=1", "b=2"], "{transport:?}");
+            assert_eq!(headers["x-public"], "kept");
+            assert_eq!(collect(response).await.0, "internal");
         }
         Ok(())
     })

@@ -5,8 +5,12 @@
 
 pub(crate) mod balance;
 #[cfg(test)]
+mod client_ip_tests;
+#[cfg(test)]
 mod dispatch_timing;
 pub(crate) mod exchange;
+#[cfg(test)]
+mod gateway_headers_tests;
 pub(crate) mod log;
 #[cfg(test)]
 mod log_tests;
@@ -19,11 +23,16 @@ pub use phase::Phase;
 
 use crate::{
     body::{Completion, OpenExchange, RequestBody, ResponseBody},
-    routing::Router,
+    client_ip,
+    routing::{ReplicaIndex, Router},
     tunnel::UpstreamUpgrade,
     upstream::{
         forward::{self, ForwardError},
-        headers::{is_websocket_upgrade, remove_hop_by_hop, set_websocket_upgrade},
+        headers::{
+            GatewayFacts, is_websocket_upgrade, remove_connection_options,
+            remove_gateway_and_internal_headers, remove_hop_by_hop, remove_internal_headers,
+            set_websocket_upgrade,
+        },
         health::Health,
         pool::Pool,
         tls::UpstreamTls,
@@ -31,13 +40,14 @@ use crate::{
 };
 use exchange::{
     Answer, LocalReply, LocalResponse, MatchedRoute, Outcome, PluginState, RequestHead, RequestIds,
-    RequestTimings, ResponseHead, Termination, UpstreamTarget,
+    RequestTimings, ResponseHead, Termination, UpstreamRewrite, UpstreamTarget,
 };
 use futures_util::FutureExt;
 use http_body_util::Full;
-use hyper::{Method, Request, Response, StatusCode};
+use hyper::{Method, Request, Response, StatusCode, http::request};
 use sec::{Components, Orchestrator};
-use std::{cell::RefCell, mem, rc::Rc, sync::Arc, time::Instant};
+use std::{cell::RefCell, mem, net::SocketAddr, rc::Rc, sync::Arc, time::Instant};
+use vanguard_config::TrustedProxies;
 
 /// The built-in schedule. Handler order within a phase follows Kong plugin priorities.
 /// Tests substitute their own `Balance` handler to observe the upstream request.
@@ -90,10 +100,13 @@ pub struct RequestPipeline {
     schedule: Orchestrator,
     router: Router,
     ids: RequestIds,
+    /// Shared by every worker; empty unless `VANGUARD_TRUSTED_IPS` is set.
+    trusted_proxies: Arc<TrustedProxies>,
 }
 
 impl RequestPipeline {
-    /// Compiles the built-in schedule once per worker.
+    /// Compiles the built-in schedule once per worker. Trusts no proxy until
+    /// [`Self::with_trusted_proxies`].
     pub fn new(router: Router) -> sec::Result<Self> {
         let schedule = Orchestrator::new(self::schedule!(balance::select))?;
         Ok(Self::with_schedule(router, schedule))
@@ -104,6 +117,15 @@ impl RequestPipeline {
             schedule,
             router,
             ids: RequestIds::new(),
+            trusted_proxies: Arc::default(),
+        }
+    }
+
+    /// Takes the client IP from `X-Forwarded-For` when the TCP peer is one of these.
+    pub fn with_trusted_proxies(self, trusted_proxies: Arc<TrustedProxies>) -> Self {
+        Self {
+            trusted_proxies,
+            ..self
         }
     }
 
@@ -122,11 +144,24 @@ impl RequestPipeline {
         client: exchange::Client,
     ) -> impl Future<Output = Response<Body>> + use<B> {
         let received = Instant::now();
-        let (parts, body) = request.into_parts();
+        let (mut parts, body) = request.into_parts();
+        // Ingress order: the client IP comes first, from the headers exactly as received.
+        // Hop-by-hop headers are addressed to Vanguard, so an `X-Forwarded-For` the client
+        // lists in `Connection` still counts here. Anything that removes or changes request
+        // headers at ingress must run after this line; `pipeline::client_ip_tests` pins the
+        // order.
+        let client_ip = client_ip::resolve(client.peer, &parts.headers, &self.trusted_proxies);
+        // Remove gateway-owned and internal fields before route matching, plugins, and callbacks.
+        remove_gateway_and_internal_headers(&mut parts.headers);
+        // Nor removes a header a plugin or middleware sets: the names it lists in
+        // `Connection` go now, before any phase. The fixed hop-by-hop names stay until
+        // `Balance`, where the WebSocket check still reads `Upgrade`.
+        remove_connection_options(&mut parts.headers);
         let head_only = parts.method == Method::HEAD;
+        let http2 = parts.version == hyper::Version::HTTP_2;
         let mut components = Components::default();
         components.insert_bundle((
-            RequestHead::new(parts, client, self.ids.next()),
+            RequestHead::new(parts, client, client_ip, self.ids.next()),
             MatchedRoute::default(),
             LocalResponse::default(),
             ResponseHead::default(),
@@ -135,7 +170,7 @@ impl RequestPipeline {
             UpstreamTarget::default(),
             PluginState::default(),
         ));
-        let open = OpenExchange::new(Rc::clone(self), components, head_only);
+        let open = OpenExchange::new(Rc::clone(self), components, head_only, http2);
         Rc::clone(self).run(open, body.into())
     }
 
@@ -148,7 +183,8 @@ impl RequestPipeline {
             if phase == Phase::Balance
                 && let Ok(mut head) = exchange.write::<RequestHead>()
             {
-                // From here on the head describes the upstream request.
+                // From here on the head describes the upstream request. The names a client
+                // listed in `Connection` went at ingress; only the fixed set goes here.
                 let websocket = is_websocket_upgrade(head.parts.version, head.headers());
                 remove_hop_by_hop(head.headers_mut());
                 if websocket {
@@ -201,9 +237,15 @@ impl RequestPipeline {
             }
         }
 
-        let (status, headers) = self.respond(exchange, head).await;
+        let (status, mut headers) = self.respond(exchange, head).await;
+        // Strip internal fields after the Response phase on upstream and local replies.
+        // Completion handles response trailers.
+        remove_internal_headers(&mut headers);
         if let Ok(mut timings) = exchange.write::<RequestTimings>() {
             timings.responded(Instant::now());
+        }
+        if open.http2() {
+            crate::body::detach_header_values(&mut headers);
         }
         let mut response = Response::new(Completion::new(body, open));
         *response.status_mut() = status;
@@ -245,86 +287,169 @@ impl RequestPipeline {
             .map_err(|_| ForwardError::InvalidTarget)?
             .borrow()
             .clone();
+        // Never open a connection whose hello cannot be signed.
+        let Some(key) = route.snapshot().signing_key() else {
+            return Err(ForwardError::NoSigningKey);
+        };
         let retries = u16::try_from(route.matched().service.retries).unwrap_or(0);
         let mut attempt = 0;
-        let connection = loop {
+        // The request as the client sent it, taken from the exchange on the first send.
+        let mut outgoing: Option<(request::Parts, UpstreamRewrite)> = None;
+        let mut body = body;
+        loop {
+            let (connection, path) = loop {
+                let (replica, address) = target;
+                // The final path, checked before dialing: a reserved one is refused for
+                // every replica without a connection.
+                let path = match &outgoing {
+                    Some((parts, rewrite)) => forward::upstream_target(
+                        &route,
+                        route.replica(replica),
+                        &parts.uri,
+                        rewrite,
+                    ),
+                    None => match exchange.read::<RequestHead>() {
+                        Ok(head) => forward::upstream_target(
+                            &route,
+                            route.replica(replica),
+                            &head.parts.uri,
+                            &head.rewrite,
+                        ),
+                        Err(_) => Err(ForwardError::InvalidTarget),
+                    },
+                }?;
+                if let Ok(mut timings) = exchange.write::<RequestTimings>() {
+                    timings.attempt_started(Instant::now());
+                }
+                let failure = match forward::connect(
+                    &pool,
+                    &upstream_tls,
+                    &route,
+                    route.replica(replica),
+                    address,
+                    key,
+                )
+                .await
+                {
+                    Ok(connection) => break (connection, path),
+                    Err(failure) => failure,
+                };
+                // Running out of local ports says nothing about the upstream's health.
+                if !matches!(&failure, ForwardError::Connect(error) if error.kind() == std::io::ErrorKind::AddrNotAvailable)
+                {
+                    health.borrow_mut().record_failure(address);
+                }
+                let matched = route.matched();
+                ::log::warn!(event = "proxy.upstream_connect_failed", service = matched.service.name.as_str(), route = matched.route, address:% = address, attempt = attempt, category = failure.category(), error:% = failure; "could not connect to upstream replica");
+                if !failure.before_sending() || attempt >= retries {
+                    return Err(failure);
+                }
+                attempt += 1;
+                target = self.next_target(exchange, world, failure).await?;
+            };
+            let (parts, rewrite) = match outgoing.take() {
+                Some(outgoing) => outgoing,
+                None => match exchange.write::<RequestHead>() {
+                    Ok(mut head) => (head.take_parts(), std::mem::take(&mut head.rewrite)),
+                    Err(_) => return Err(ForwardError::InvalidTarget),
+                },
+            };
+            let facts = match exchange.read::<RequestHead>() {
+                Ok(head) => GatewayFacts {
+                    client_ip: head.client_ip(),
+                    request_id: head.id,
+                    route: route.matched().route,
+                    listener: head.listener,
+                },
+                Err(_) => return Err(ForwardError::InvalidTarget),
+            };
+            // A new connection's replica may refuse its hello, reading none of the request;
+            // keep what it takes to send the request again. That includes a new HTTP/2
+            // connection other requests already share. Connections the replica answered
+            // never retry, so they copy nothing.
+            let replay = if connection.is_unanswered() {
+                body.replay()
+                    .map(|body| ((replay_head(&parts), rewrite.clone()), body))
+            } else {
+                None
+            };
             let (replica, address) = target;
-            if let Ok(mut timings) = exchange.write::<RequestTimings>() {
-                timings.attempt_started(Instant::now());
-            }
-            let failure = match forward::connect(
+            let response = forward::send(
                 &pool,
-                &upstream_tls,
+                connection,
                 &route,
                 route.replica(replica),
-                address,
+                parts,
+                path,
+                &rewrite,
+                body,
+                facts,
             )
-            .await
-            {
-                Ok(connection) => break connection,
-                Err(failure) => failure,
-            };
-            // Running out of local ports says nothing about the upstream's health.
-            if !matches!(&failure, ForwardError::Connect(error) if error.kind() == std::io::ErrorKind::AddrNotAvailable)
-            {
-                health.borrow_mut().record_failure(address);
+            .await;
+            match &response {
+                Ok(_) => {
+                    health.borrow_mut().record_success(address);
+                    if let Ok(mut timings) = exchange.write::<RequestTimings>() {
+                        timings.upstream_head_received(Instant::now());
+                    }
+                }
+                Err(ForwardError::Timeout) => health.borrow_mut().record_failure(address),
+                Err(ForwardError::HelloRefused(refusal)) => {
+                    health.borrow_mut().record_failure(address);
+                    let matched = route.matched();
+                    let replica_id = &*route.replica(replica).id;
+                    if let Some(suppressed) =
+                        crate::repeats::admit("upstream.hello_refused", replica_id)
+                    {
+                        ::log::warn!(event = "upstream.hello_refused", service = matched.service.name.as_str(), route = matched.route, replica = replica_id, address:% = address, attempt = attempt, reason = refusal.reason(), suppressed = suppressed; "the replica refused the connection hello");
+                    }
+                }
+                Err(_) => {}
             }
-            let matched = route.matched();
-            ::log::warn!(event = "proxy.upstream_connect_failed", service = matched.service.name.as_str(), route = matched.route, address:% = address, attempt = attempt, category = failure.category(), error:% = failure; "could not connect to upstream replica");
-            if !failure.before_sending() || attempt >= retries {
+            let failure = match response {
+                Err(failure @ ForwardError::HelloRefused(_)) => failure,
+                response => return response,
+            };
+            let Some((request, replay_body)) = replay else {
+                return Err(failure);
+            };
+            if attempt >= retries {
                 return Err(failure);
             }
             attempt += 1;
-            // Nothing was sent: let Balance choose again without this address.
-            if let Ok(mut current) = exchange.write::<UpstreamTarget>() {
-                current.reject_current();
-            }
-            if self
-                .schedule
-                .dispatch(&Phase::Balance, exchange, world)
-                .await
-                .is_err()
-            {
-                return Err(failure);
-            }
-            let next = exchange.read::<UpstreamTarget>().ok().and_then(|t| t.get());
-            match next {
-                Some(next) => target = next,
-                None => {
-                    // No candidate is left; the last connect failure decides the status.
-                    if let Ok(mut local) = exchange.write::<LocalResponse>() {
-                        local.take();
-                    }
-                    return Err(failure);
-                }
-            }
-        };
-        let (parts, rewrite) = match exchange.write::<RequestHead>() {
-            Ok(mut head) => (head.take_parts(), std::mem::take(&mut head.rewrite)),
-            Err(_) => return Err(ForwardError::InvalidTarget),
-        };
-        let (replica, address) = target;
-        let response = forward::send(
-            &pool,
-            connection,
-            &route,
-            route.replica(replica),
-            parts,
-            &rewrite,
-            body,
-        )
-        .await;
-        if response.is_ok()
-            && let Ok(mut timings) = exchange.write::<RequestTimings>()
+            target = self.next_target(exchange, world, failure).await?;
+            outgoing = Some(request);
+            body = replay_body;
+        }
+    }
+
+    /// Lets `Balance` choose again without the address that failed; `failure` decides the
+    /// answer when no candidate is left.
+    async fn next_target(
+        &self,
+        exchange: &mut Components,
+        world: &sec::World,
+        failure: ForwardError,
+    ) -> Result<(ReplicaIndex, SocketAddr), ForwardError> {
+        if let Ok(mut current) = exchange.write::<UpstreamTarget>() {
+            current.reject_current();
+        }
+        if self
+            .schedule
+            .dispatch(&Phase::Balance, exchange, world)
+            .await
+            .is_err()
         {
-            timings.upstream_head_received(Instant::now());
+            return Err(failure);
         }
-        match &response {
-            Ok(_) => health.borrow_mut().record_success(address),
-            Err(ForwardError::Timeout) => health.borrow_mut().record_failure(address),
-            Err(_) => {}
-        }
-        response
+        let next = exchange.read::<UpstreamTarget>().ok().and_then(|t| t.get());
+        next.ok_or_else(|| {
+            // No candidate is left; the last failure decides the status.
+            if let Ok(mut local) = exchange.write::<LocalResponse>() {
+                local.take();
+            }
+            failure
+        })
     }
 
     /// Stores the response head in the exchange, lets `Response` handlers edit it for a
@@ -392,11 +517,24 @@ fn local(reply: LocalReply) -> (ResponseHead, ResponseBody) {
     (head, ResponseBody::Local(Full::new(reply.body)))
 }
 
+/// The client's request head again, for a second send after a replica refused the first
+/// connection's hello. Extensions stay behind: nothing upstream reads them.
+fn replay_head(parts: &request::Parts) -> request::Parts {
+    let mut request = Request::new(());
+    *request.method_mut() = parts.method.clone();
+    *request.uri_mut() = parts.uri.clone();
+    *request.version_mut() = parts.version;
+    *request.headers_mut() = parts.headers.clone();
+    request.into_parts().0
+}
+
 fn answer_for(error: &ForwardError) -> Answer {
     match error {
         ForwardError::Timeout => Answer::Timeout,
+        ForwardError::ReservedPath | ForwardError::NoSigningKey => Answer::Gateway,
         ForwardError::Connect(_)
         | ForwardError::Upstream(_)
+        | ForwardError::HelloRefused(_)
         | ForwardError::UnexpectedUpgrade
         | ForwardError::InvalidTarget => Answer::UpstreamFailed,
     }
@@ -409,17 +547,44 @@ fn forward_error(error: ForwardError, route_id: &str) -> LocalReply {
             StatusCode::GATEWAY_TIMEOUT,
             "The upstream server is timing out",
         ),
-        ForwardError::Connect(_) | ForwardError::Upstream(_) | ForwardError::UnexpectedUpgrade => (
+        ForwardError::Connect(_)
+        | ForwardError::Upstream(_)
+        | ForwardError::HelloRefused(_)
+        | ForwardError::UnexpectedUpgrade => (
             StatusCode::BAD_GATEWAY,
             "An invalid response was received from the upstream server",
         ),
         ForwardError::InvalidTarget => return unexpected_error(),
+        ForwardError::ReservedPath => {
+            if let Some(suppressed) = crate::repeats::admit("proxy.reserved_path", route_id) {
+                ::log::warn!(event = "proxy.reserved_path", route_id = route_id, status = 404, suppressed = suppressed; "refused a request whose upstream path is under /_vanguard/");
+            }
+            // The same answer as an unmatched route, so the namespace is not advertised.
+            let mut local = LocalResponse::default();
+            local.message(StatusCode::NOT_FOUND, route::NOT_FOUND);
+            return local.take().expect("message sets a reply");
+        }
+        ForwardError::NoSigningKey => return no_signing_key(),
     };
     if let Some(suppressed) = crate::repeats::admit("proxy.upstream_failed", route_id) {
         ::log::warn!(event = "proxy.upstream_failed", route_id = route_id, status = status.as_u16(), category = error.category(), suppressed = suppressed, error:% = error; "upstream request failed");
     }
     let mut local = LocalResponse::default();
     local.message(status, message);
+    local.take().expect("message sets a reply")
+}
+
+/// The answer to every request whose connection hello the snapshot cannot sign: `503`,
+/// nothing dialed. Logged at error level, at most once per window on each worker.
+pub(crate) fn no_signing_key() -> LocalReply {
+    if let Some(suppressed) = crate::repeats::admit("signing.key_unavailable", "") {
+        ::log::error!(event = "signing.key_unavailable", status = 503, suppressed = suppressed; "the gateway has no usable signing key; the request was not sent");
+    }
+    let mut local = LocalResponse::default();
+    local.message(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "The gateway has no signing key",
+    );
     local.take().expect("message sets a reply")
 }
 

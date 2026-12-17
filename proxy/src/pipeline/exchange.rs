@@ -23,12 +23,15 @@ use std::{
 /// logging.
 pub struct RequestHead {
     pub parts: request::Parts,
-    pub peer: IpAddr,
     pub listener: Listener,
     /// Changes plugins made to the upstream request beyond its method and headers.
     pub rewrite: UpstreamRewrite,
-    /// The gateway's own ID for this request, for logs.
+    /// The gateway's own ID for this request, for logs and `vanguard-request-id`.
     pub id: RequestId,
+    /// Canonical; resolved once at ingress (`crate::client_ip`). Handlers only read it.
+    client_ip: IpAddr,
+    /// The TCP peer, canonical. Logged next to the client IP.
+    peer: IpAddr,
     method: Method,
     version: Version,
 }
@@ -39,6 +42,13 @@ pub struct RequestHead {
 pub struct RequestId {
     worker: u64,
     sequence: u64,
+}
+
+#[cfg(test)]
+impl RequestId {
+    pub fn new(worker: u64, sequence: u64) -> Self {
+        Self { worker, sequence }
+    }
 }
 
 impl fmt::Display for RequestId {
@@ -74,7 +84,7 @@ impl RequestIds {
 }
 
 /// Upstream path and host set by a plugin, applied when the forwarder builds the request.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct UpstreamRewrite {
     /// Replaces the whole upstream path, service path and stripping included.
     pub path: Option<Box<str>>,
@@ -82,7 +92,8 @@ pub struct UpstreamRewrite {
     pub host: Option<HeaderValue>,
 }
 
-/// Where a request came from: the client's address and the listener that accepted it.
+/// The TCP connection a request arrived on: its peer address and the listener that
+/// accepted it. The peer is the client IP only when it is not a trusted proxy.
 #[derive(Clone, Copy, Debug)]
 pub struct Client {
     pub peer: IpAddr,
@@ -100,18 +111,32 @@ impl From<IpAddr> for Client {
 }
 
 impl RequestHead {
-    pub fn new(parts: request::Parts, client: Client, id: RequestId) -> Self {
+    /// `client_ip` is the address `crate::client_ip::resolve` found for this request.
+    pub fn new(parts: request::Parts, client: Client, client_ip: IpAddr, id: RequestId) -> Self {
         let method = parts.method.clone();
         let version = parts.version;
         Self {
             parts,
-            peer: client.peer,
             listener: client.listener,
             rewrite: UpstreamRewrite::default(),
             id,
+            client_ip: client_ip.to_canonical(),
+            peer: client.peer.to_canonical(),
             method,
             version,
         }
+    }
+
+    /// The client IP every handler uses: caller groups, `ip-restriction`,
+    /// `rate-limiting`, the callback payload, logs and `vanguard-client-ip`. The TCP
+    /// peer, unless the peer is a trusted proxy that forwarded the client's address.
+    pub fn client_ip(&self) -> IpAddr {
+        self.client_ip
+    }
+
+    /// The TCP peer, for logs only.
+    pub fn peer(&self) -> IpAddr {
+        self.peer
     }
 
     pub fn method(&self) -> &Method {
@@ -240,7 +265,8 @@ pub struct RequestTimings {
     upstream_head: Option<Instant>,
     /// When the response head, upstream or local, was ready for the client.
     responded: Option<Instant>,
-    /// How long the middleware callback took, when the service has one.
+    /// How long the route's middleware chain took, every callback included, when it has
+    /// one.
     middleware: Option<std::time::Duration>,
 }
 
@@ -249,7 +275,7 @@ pub struct RequestTimings {
 pub struct PhaseDurations {
     /// From receipt to the first upstream attempt, or to a local answer's readiness.
     pub gateway_us: Option<u64>,
-    /// The middleware callback, which `gateway_us` includes.
+    /// The whole middleware chain, which `gateway_us` includes.
     pub middleware_us: Option<u64>,
     /// From the start of the final upstream attempt to the upstream's response head.
     pub upstream_ttfb_us: Option<u64>,
@@ -416,6 +442,6 @@ pub struct PluginState {
     pub cors_preflight: bool,
     /// Rate-limit headers for the response.
     pub rate_limit_headers: Option<HeaderMap>,
-    /// Response headers the middleware callback approved.
+    /// Response headers the middleware chain approved, merged in chain order.
     pub middleware_response_headers: Option<HeaderMap>,
 }

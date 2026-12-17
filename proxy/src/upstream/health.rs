@@ -81,6 +81,16 @@ impl Health {
         }
     }
 
+    /// Consecutive failures counted against a healthy address.
+    #[cfg(test)]
+    pub fn failures(&self, address: SocketAddr) -> u8 {
+        match self.addresses.get(&address) {
+            Some(AddressHealth::Failing(failures)) => *failures,
+            Some(AddressHealth::Unhealthy { .. }) => FAILURES_TO_UNHEALTHY,
+            None => 0,
+        }
+    }
+
     #[cfg(test)]
     fn tracked(&self) -> usize {
         self.addresses.len()

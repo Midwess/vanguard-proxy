@@ -25,6 +25,7 @@ use hyper::{HeaderMap, Request, StatusCode, body::Bytes};
 use sec::{Flow, Mut, Read};
 use serde_json::{Map, Value};
 use std::{rc::Rc, sync::Arc};
+use vanguard_config::TrustedProxies;
 use vanguard_postgres::{
     models::{plugins, routes, services},
     routing::SnapshotRows,
@@ -83,6 +84,24 @@ pub(super) fn gateway_with(
     rows: Vec<PluginRow<'_>>,
     disabled: Disabled<'_>,
 ) -> Rc<RequestPipeline> {
+    pipeline(rows, disabled, TrustedProxies::default())
+}
+
+/// Like `gateway`, taking the client IP from `X-Forwarded-For` when the peer is in
+/// `list` (`VANGUARD_TRUSTED_IPS` syntax).
+pub(super) fn gateway_trusting(rows: Vec<PluginRow<'_>>, list: &str) -> Rc<RequestPipeline> {
+    pipeline(
+        rows,
+        Disabled(Vec::new()),
+        TrustedProxies::parse(list).expect("a valid trusted proxy list"),
+    )
+}
+
+fn pipeline(
+    rows: Vec<PluginRow<'_>>,
+    disabled: Disabled<'_>,
+    trusted_proxies: TrustedProxies,
+) -> Rc<RequestPipeline> {
     let route = |id: &str| routes::Model {
         id: id.into(),
         service_id: "orders".into(),
@@ -119,15 +138,16 @@ pub(super) fn gateway_with(
         routes: vec![route("a"), route("b")],
         plugins,
         networks: Vec::new(),
+        signing_key: Some(crate::fixtures::signing_key_row()),
         ..Default::default()
     })
     .expect("test snapshot compiles");
     let schedule =
         sec::Orchestrator::new(crate::pipeline::schedule!(echo_upstream_headers)).unwrap();
-    Rc::new(RequestPipeline::with_schedule(
-        Router::new(Arc::new(snapshot)),
-        schedule,
-    ))
+    Rc::new(
+        RequestPipeline::with_schedule(Router::new(Arc::new(snapshot)), schedule)
+            .with_trusted_proxies(Arc::new(trusted_proxies)),
+    )
 }
 
 pub(super) struct Reply {

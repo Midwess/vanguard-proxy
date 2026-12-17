@@ -241,31 +241,39 @@ async fn trailers_pass_in_both_directions() -> TestResult {
             for path in ["/chunked", "/h2/chunked"] {
                 let mut get = request(transport, "GET", path, empty());
                 get.headers_mut().insert("te", "trailers".parse()?);
-                let (bytes, trailers) = collect(client.send_request(get).await?).await;
+                let response = client.send_request(get).await?;
+                let declared: Vec<_> = response.headers().get_all("trailer").iter().collect();
+                assert_eq!(declared, ["x-trailer"], "{transport:?} {path}");
+                let (bytes, trailers) = collect(response).await;
                 assert_eq!(bytes, "first second third");
-                assert_eq!(
-                    trailers.expect("trailers")["x-trailer"],
-                    "end",
-                    "{transport:?} {path}"
-                );
+                let trailers = trailers.expect("trailers");
+                assert_eq!(trailers.len(), 1, "{transport:?} {path}: {trailers:?}");
+                assert_eq!(trailers["x-trailer"], "end", "{transport:?} {path}");
             }
             // Request trailers, to an h2c replica.
             let (sender, request_body) = channel();
             sender.send(Frame::data("body".into())).await?;
             let mut trailers = hyper::HeaderMap::new();
             trailers.insert("x-request-trailer", "sent".parse()?);
+            trailers.append("x-internal-user", "forged".parse()?);
+            trailers.append("x-internal-user", "also-forged".parse()?);
+            trailers.insert("x-internal", "bare".parse()?);
             sender.send(Frame::trailers(trailers)).await?;
             drop(sender);
-            let response = client
-                .send_request(request(transport, "POST", "/h2/describe", request_body))
-                .await?;
+            let mut post = request(transport, "POST", "/h2/describe", request_body);
+            post.headers_mut().insert(
+                "trailer",
+                "X-Internal, x-request-trailer, X-Internal-User".parse()?,
+            );
+            let response = client.send_request(post).await?;
             let seen = json(&collect(response).await.0);
             assert_eq!(seen["body_bytes"], 4);
             assert_eq!(
-                seen["trailers"]["x-request-trailer"],
-                json!(["sent"]),
+                seen["trailers"],
+                json!({"x-request-trailer": ["sent"]}),
                 "{transport:?}"
             );
+            assert_eq!(seen["headers"]["trailer"], json!(["x-request-trailer"]));
         }
         Ok(())
     })
@@ -341,6 +349,35 @@ async fn a_reset_stream_cancels_its_upstream_and_spares_the_connection() -> Test
                     "{transport:?}: connection lost"
                 );
                 collect(response).await;
+            }
+        }
+        Ok(())
+    })
+    .await
+}
+
+/// From an HTTP/1.1 replica (`/internal`) and an h2c replica (`/h2/internal`).
+#[tokio::test]
+async fn internal_headers_never_reach_the_client() -> TestResult {
+    with_gateway(async |h| {
+        for transport in BOTH {
+            let mut client = h.http2(transport).await;
+            for path in ["/internal", "/h2/internal"] {
+                let response = client
+                    .send_request(request(transport, "GET", path, empty()))
+                    .await?;
+                assert_eq!(response.status(), StatusCode::OK, "{transport:?} {path}");
+                assert_eq!(response.version(), Version::HTTP_2);
+                let headers = response.headers();
+                let internal: Vec<_> = headers
+                    .keys()
+                    .filter(|name| name.as_str().starts_with("x-internal"))
+                    .collect();
+                assert!(internal.is_empty(), "{transport:?} {path}: {internal:?}");
+                let cookies: Vec<_> = headers.get_all("set-cookie").iter().collect();
+                assert_eq!(cookies, ["a=1", "b=2"], "{transport:?} {path}");
+                assert_eq!(headers["x-public"], "kept");
+                assert_eq!(collect(response).await.0, "internal");
             }
         }
         Ok(())

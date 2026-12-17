@@ -1,9 +1,9 @@
 [package]
 name = "vanguard-sdk"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 license = "MIT"
-description = "Registers services, routes, replicas, plugins, and middleware with Vanguard, and serves middleware callbacks."
+description = "Registers versioned service rules and replicas with Vanguard, and serves middleware callbacks."
 repository = "https://github.com/Midwess/vanguard-proxy"
 keywords = ["gateway", "proxy", "grpc", "service-discovery"]
 categories = ["network-programming", "web-programming::http-client"]
@@ -14,23 +14,33 @@ include = ["src/**", "Cargo.toml", "HERO.md"]
 [features]
 # A tonic channel balanced over the proxy directory's instances.
 tonic = ["dep:tonic"]
+# `hello::incoming`: verified connections for a tonic server.
+tonic-server = ["dep:tonic", "tonic/server", "dep:futures-core"]
 
 [dependencies]
 axum = { version = "0.8", default-features = false }
+base64 = "0.22"
 fastrand = "2"
-tokio = { version = "1", default-features = false, features = ["sync", "time"] }
+futures-core = { version = "0.3", default-features = false, optional = true }
+# `net`, `rt` and `io-util`: `hello::serve` accepts connections and reads each hello.
+tokio = { version = "1", default-features = false, features = ["io-util", "macros", "net", "rt", "sync", "time"] }
 tonic = { version = "0.13", default-features = false, features = ["channel"], optional = true }
 http-body-util = "0.1"
-hyper = { version = "1", default-features = false, features = ["client", "http1"] }
-hyper-util = { version = "0.1", default-features = false, features = ["client-legacy", "http1", "tokio"] }
+# The server side serves Vanguard's connections after their hello, as HTTP/1.1 or h2c.
+hyper = { version = "1", default-features = false, features = ["client", "http1", "http2", "server"] }
+hyper-util = { version = "0.1", default-features = false, features = ["client-legacy", "http1", "http2", "server-auto", "server-graceful", "tokio"] }
+log = { version = "0.4", features = ["kv"] }
 serde = { version = "1", features = ["derive"] }
+# Verifies the connection hello's ed25519 signature.
 ring = "0.17"
+semver = "1.0.28"
 serde_json = "1"
 thiserror = "2"
 tower = { version = "0.5", default-features = false, features = ["util"] }
 
 [dev-dependencies]
 axum = { version = "0.8", default-features = false, features = ["http1", "http2", "tokio"] }
+bytes = "1"
 http = "1"
 tokio = { version = "1", default-features = false, features = ["io-util", "macros", "net", "rt", "rt-multi-thread", "time"] }
 tokio-util = { version = "0.7", default-features = false, features = ["rt"] }

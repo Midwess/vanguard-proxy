@@ -20,6 +20,7 @@ log = { version = "0.4", features = ["kv"] }
 # huge pages off. The admin is served by this binary, so it shares the allocator.
 midwess-hero = { version = "1.7", default-features = false, features = ["allocator"] }
 percent-encoding = "2.3"
+# Signs connection hellos with the gateway key.
 ring = "0.17"
 regex = { version = "1", default-features = false, features = ["std", "perf", "unicode-perl"] }
 sec = { path = "../libs/sec" }
@@ -38,15 +39,20 @@ vanguard-postgres = { path = "../libs/postgres" }
 webpki-roots = "1"
 webpki = { package = "rustls-webpki", version = "0.103", default-features = false, features = ["ring", "std"] }
 
-[target.'cfg(all(target_os = "linux", target_env = "gnu"))'.dependencies]
+# `getrlimit`/`setrlimit` for the open-file limit; `malloc_trim` on glibc.
+[target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
 [dev-dependencies]
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
-axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }
+axum = { version = "0.8", default-features = false, features = ["http1", "http2", "tokio"] }
+# Test replicas read the connection hello, then serve an Axum router per connection.
+hyper-util = { version = "0.1", default-features = false, features = ["server-auto", "service", "tokio"] }
 rcgen = { version = "0.13", default-features = false, features = ["crypto", "pem", "ring"] }
 tempfile = "3"
 tower = { version = "0.5", default-features = false }
-vanguard-sdk = { path = "../sdk" }
+# The real SDK verifies what the proxy sends; `tonic-server` so workspace tests run its
+# tonic test too.
+vanguard-sdk = { path = "../sdk", features = ["tonic-server"] }
 ulid = "3"
 tokio-tungstenite = { version = "0.30", default-features = false, features = ["handshake"] }

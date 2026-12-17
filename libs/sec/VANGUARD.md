@@ -25,8 +25,9 @@ Pin the next sync to an Osant commit once those changes are committed.
 | `src/orchestrator/schedule/executor.rs` | `finish` maps `Error::Stopped` to `Ok(())` | A stopped dispatch succeeded; callers never see `Stopped`. |
 | `src/lib.rs`, `src/orchestrator/mod.rs`, `src/orchestrator/system/mod.rs` | Export `Flow` | |
 | `src/orchestrator/state.rs` | Bundles of 9 to 12 components | Room for the request exchange to grow beyond its current eight components. |
-| `tests/flow.rs`, `tests/bundles.rs`, `tests/returned.rs` | Tests for the above | |
+| `src/orchestrator/system/function_system.rs` | Handlers with 10 and 11 parameters | The middleware chain's `Access` handler reads five exchange components and six worker resources. |
+| `tests/flow.rs`, `tests/bundles.rs`, `tests/returned.rs`, `tests/arity.rs` | Tests for the above | |
 | `Cargo.toml` | Explicit versions instead of Osant's workspace inheritance; this note | Vanguard's workspace does not share dependency versions. |
 
-Moving `Flow` and the larger bundles into Osant would remove every deviation except
-`Cargo.toml`.
+Moving `Flow`, the larger bundles and the wider handlers into Osant would remove every
+deviation except `Cargo.toml`.

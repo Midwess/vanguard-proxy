@@ -22,6 +22,12 @@ codegen-units = 1
 lto = "fat"
 opt-level = "s"
 
+# Vanguard signs a connection hello with ed25519 for every new upstream connection, and the
+# SDK verifies each one. At opt-level 3 ring signs in about 30% less time than at "s", for
+# 49 KB of stripped binary (research/measurements/2026-12-17-gateway-signing.md).
+[profile.release.package.ring]
+opt-level = 3
+
 # The load generator measures the gateway; keep it as fast as possible.
 [profile.release.package.vanguard-loadgen]
 opt-level = 3

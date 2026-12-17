@@ -26,6 +26,14 @@ impl Listener {
         }
     }
 
+    /// The name used in route `listeners` and in the `vanguard-listener` header.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Listener::Proxy => "proxy",
+            Listener::ProxyTls => "proxy_tls",
+        }
+    }
+
     pub(super) fn bit(self) -> u8 {
         match self {
             Listener::Proxy => 1,
@@ -133,7 +141,7 @@ impl Destination {
 /// One registered replica of a service.
 #[derive(Debug)]
 pub struct Replica {
-    /// The caller-supplied replica ULID.
+    /// The client-chosen replica ID: the same app instance has the same ID in every service.
     pub id: Box<str>,
     pub weight: u32,
     pub destination: Destination,
@@ -183,4 +191,18 @@ impl Tier {
 
 fn invalid(message: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Listener;
+
+    #[test]
+    fn listener_names_round_trip() {
+        for listener in [Listener::Proxy, Listener::ProxyTls] {
+            assert_eq!(Listener::parse(listener.as_str()), Some(listener));
+        }
+        assert_eq!(Listener::Proxy.as_str(), "proxy");
+        assert_eq!(Listener::ProxyTls.as_str(), "proxy_tls");
+    }
 }

@@ -3,14 +3,14 @@
 use crate::{
     connect, managed_tls,
     models::{
-        caller_group_networks, caller_groups, middleware_bindings, plugins,
-        replica_group_memberships, replica_groups, replicas, routes, services, tls_certificates,
+        caller_group_networks, caller_groups, plugins, replica_group_memberships, replica_groups,
+        replicas, routes, service_versions, services, tls_certificates,
     },
-    revision,
+    revision, signing_keys,
 };
 use sea_orm::{
-    AccessMode, ColumnTrait, DatabaseConnection, DbErr, EntityTrait, IsolationLevel, QueryFilter,
-    TransactionTrait, sqlx,
+    AccessMode, ColumnTrait, DatabaseConnection, DbErr, EntityTrait, IsolationLevel, JoinType,
+    QueryFilter, QuerySelect, RelationTrait, TransactionTrait, sqlx,
 };
 use vanguard_config::DatabaseConfig;
 
@@ -29,9 +29,14 @@ pub struct SnapshotRows {
     pub replica_groups: Vec<replica_groups::Model>,
     pub memberships: Vec<replica_group_memberships::Model>,
     pub replicas: Vec<replicas::Model>,
-    pub middleware: Vec<middleware_bindings::Model>,
+    /// Each service's current version. Its rules hold the middleware chains and the named
+    /// middleware the service provides; routes, plugins and replica groups are read from
+    /// their own tables, which hold the same version's rules.
+    pub current_versions: Vec<service_versions::Model>,
     /// Unexpired managed certificates, for the HTTPS listener.
     pub certificates: Vec<tls_certificates::Model>,
+    /// The active signing key, private key included. Never logged.
+    pub signing_key: Option<crate::models::signing_keys::Model>,
 }
 
 impl Reader {
@@ -66,8 +71,15 @@ impl Reader {
             replica_groups: replica_groups::Entity::find().all(&tx).await?,
             memberships: replica_group_memberships::Entity::find().all(&tx).await?,
             replicas: replicas::Entity::find().all(&tx).await?,
-            middleware: middleware_bindings::Entity::find().all(&tx).await?,
+            current_versions: service_versions::Entity::find()
+                .join(
+                    JoinType::InnerJoin,
+                    services::Relation::ServiceVersions.def().rev(),
+                )
+                .all(&tx)
+                .await?,
             certificates: managed_tls::current_certificates(&tx).await?,
+            signing_key: signing_keys::active(&tx).await?,
         };
         tx.commit().await?;
         Ok(Some(rows))

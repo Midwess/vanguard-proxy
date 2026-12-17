@@ -54,6 +54,7 @@ fn matches_priority_and_longest_cidr_without_leaking_a_group_rule() -> Result<()
                 caller_group_id: "partner".into(),
             },
         ],
+        signing_key: Some(crate::fixtures::signing_key_row()),
         ..Default::default()
     })?);
     let query = Request::builder()
@@ -107,6 +108,7 @@ fn rejects_an_invalid_candidate() {
         routes: vec![bad],
         plugins: Vec::new(),
         networks: Vec::new(),
+        signing_key: Some(crate::fixtures::signing_key_row()),
         ..Default::default()
     });
     assert!(result.is_err());
@@ -156,6 +158,7 @@ mod plugins_per_route {
             ],
             plugins,
             networks: Vec::new(),
+            signing_key: Some(crate::fixtures::signing_key_row()),
             ..Default::default()
         })
         .map(Arc::new)
@@ -297,14 +300,15 @@ mod tiers {
             ip: ip.map(|ip| ip.parse().unwrap()),
             url: url.into(),
             weight,
+            ..crate::fixtures::replica()
         }
     }
 
     fn member(replica: &str, group: &str) -> replica_group_memberships::Model {
         replica_group_memberships::Model {
-            service_id: "service".into(),
             replica_id: replica.into(),
             replica_group_id: group.into(),
+            ..crate::fixtures::membership()
         }
     }
 
@@ -333,8 +337,9 @@ mod tiers {
                 member("r3", "backup"),
             ],
             replicas,
-            middleware: Vec::new(),
+            current_versions: Vec::new(),
             certificates: Vec::new(),
+            signing_key: Some(crate::fixtures::signing_key_row()),
         }
     }
 
@@ -421,6 +426,94 @@ mod tiers {
         );
     }
 
+    fn with_status(mut replica: replicas::Model, status: &str) -> replicas::Model {
+        replica.status = status.into();
+        replica
+    }
+
+    /// Each route's tiers as `(priority, replica IDs)`.
+    fn tier_ids(route: &crate::routing::SelectedRoute) -> Vec<(i32, Vec<String>)> {
+        route
+            .tiers()
+            .iter()
+            .map(|tier| {
+                let ids = tier
+                    .replicas()
+                    .iter()
+                    .map(|&index| route.replica(index).id.to_string())
+                    .collect();
+                (tier.priority(), ids)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn only_current_replicas_receive_new_requests() {
+        let mut replicas = standard_replicas();
+        replicas[1] = with_status(replicas[1].clone(), "outdated");
+        replicas[2] = with_status(replicas[2].clone(), "conflict");
+        // Their memberships stay in the rows and do not make the snapshot invalid.
+        let snapshot = Arc::new(Snapshot::compile(rows(replicas)).unwrap());
+        let route = select(&snapshot, "/checkout");
+        assert_eq!(tier_ids(&route), [(10, vec!["r1".to_owned()])]);
+        let members: Vec<_> = snapshot.tier_members().collect();
+        assert_eq!(
+            members,
+            [(
+                crate::upstream::balance::RotationKey::Route("checkout"),
+                10,
+                "r1"
+            )]
+        );
+        assert_eq!(snapshot.replicas().len(), 1);
+        // r2 is the only replica dialed by name.
+        assert_eq!(snapshot.dial_names().count(), 0);
+        let all = Arc::new(Snapshot::compile(rows(standard_replicas())).unwrap());
+        assert_eq!(all.dial_names().collect::<Vec<_>>(), ["replica.internal"]);
+    }
+
+    #[test]
+    fn excluded_replicas_are_never_parsed() {
+        let mut replicas = standard_replicas();
+        replicas[0] = with_status(replica("r1", None, "not a url", 0), "outdated");
+        let snapshot = Arc::new(Snapshot::compile(rows(replicas)).unwrap());
+        assert_eq!(
+            tier_ids(&select(&snapshot, "/checkout")),
+            [(10, vec!["r2".to_owned()]), (0, vec!["r3".to_owned()])]
+        );
+        // An unknown status is not `current` either.
+        let mut replicas = standard_replicas();
+        replicas[0] = with_status(replicas[0].clone(), "draining");
+        let snapshot = Arc::new(Snapshot::compile(rows(replicas)).unwrap());
+        assert_eq!(snapshot.replicas().len(), 2);
+    }
+
+    #[test]
+    fn a_membership_of_an_unknown_replica_still_rejects_the_snapshot() {
+        let mut rows = rows(standard_replicas());
+        rows.memberships.push(member("r9", "backup"));
+        assert!(Snapshot::compile(rows).is_err());
+    }
+
+    #[test]
+    fn a_selected_route_keeps_its_replicas_across_a_reload() {
+        let before = Arc::new(Snapshot::compile(rows(standard_replicas())).unwrap());
+        let in_flight = select(&before, "/checkout");
+        let mut replicas = standard_replicas();
+        replicas[0] = with_status(replicas[0].clone(), "outdated");
+        let after = Arc::new(Snapshot::compile(rows(replicas)).unwrap());
+        drop(before);
+
+        let ids = |route: &crate::routing::SelectedRoute| -> Vec<String> {
+            tier_ids(route)
+                .into_iter()
+                .flat_map(|(_, ids)| ids)
+                .collect()
+        };
+        assert_eq!(ids(&in_flight), ["r1", "r2", "r3"]);
+        assert_eq!(ids(&select(&after, "/checkout")), ["r2", "r3"]);
+    }
+
     #[test]
     fn rejects_replicas_that_cannot_be_dialed() {
         for bad in [
@@ -450,6 +543,7 @@ mod listeners {
             revision: 1,
             services: vec![service()],
             routes: vec![only],
+            signing_key: Some(crate::fixtures::signing_key_row()),
             ..Default::default()
         })
         .map(Arc::new)
@@ -487,88 +581,315 @@ mod listeners {
 }
 
 mod middleware {
-    use crate::routing::{Listener, Snapshot};
-    use hyper::Request;
-    use std::{sync::Arc, time::Duration};
-    use vanguard_postgres::{
-        models::{middleware_bindings, routes},
-        routing::SnapshotRows,
+    use crate::{
+        middleware::testing::{Provider, declaration, version},
+        routing::{Listener, MiddlewareChain, SelectedRoute, Snapshot},
+        upstream::balance::RotationKey,
     };
+    use hyper::Request;
+    use serde_json::{Value, json};
+    use std::{io, sync::Arc, time::Duration};
+    use vanguard_postgres::{models::routes, routing::SnapshotRows};
 
-    fn rows(binding: Option<middleware_bindings::Model>) -> SnapshotRows {
-        SnapshotRows {
+    /// Consumer `service` with routes `orders` (`/orders`) and `health` (`/health`), whose
+    /// current rules are `rules`, and the given providers.
+    fn compile(rules: Value, providers: &[Provider]) -> io::Result<Arc<Snapshot>> {
+        let route = |id: &str| routes::Model {
+            id: id.into(),
+            name: id.into(),
+            path_prefix: Some(format!("/{id}")),
+            ..crate::fixtures::route()
+        };
+        let mut rows = SnapshotRows {
+            revision: 1,
+            services: vec![crate::fixtures::service()],
+            routes: vec![route("orders"), route("health")],
+            current_versions: vec![version("service", rules)],
+            signing_key: Some(crate::fixtures::signing_key_row()),
+            ..Default::default()
+        };
+        for provider in providers {
+            provider.add_to(&mut rows);
+        }
+        Snapshot::compile(rows).map(Arc::new)
+    }
+
+    fn select(snapshot: &Arc<Snapshot>, path: &str) -> SelectedRoute {
+        let (head, ()) = Request::builder().uri(path).body(()).unwrap().into_parts();
+        snapshot
+            .select(&head, "192.0.2.1".parse().unwrap(), Listener::Proxy)
+            .unwrap()
+    }
+
+    /// The names a route calls, in order, or the unregistered name.
+    fn chain(snapshot: &Arc<Snapshot>, path: &str) -> Result<Vec<String>, String> {
+        let route = select(snapshot, path);
+        match route.matched().middleware {
+            MiddlewareChain::Ready(chain) => Ok(chain
+                .iter()
+                .map(|&index| snapshot.named_middleware(index).name.to_string())
+                .collect()),
+            MiddlewareChain::Unregistered(name) => Err(name.to_string()),
+        }
+    }
+
+    fn providers() -> Vec<Provider> {
+        vec![
+            Provider::new("identity", "auth", ["http://10.0.0.5:8080/app".into()]),
+            Provider::new("audit-svc", "audit", ["http://10.0.0.6:8080/".into()]),
+            Provider::new("admin-svc", "admin-only", ["http://10.0.0.7:8080/".into()]),
+        ]
+    }
+
+    #[test]
+    fn routes_inherit_replace_or_turn_off_the_service_chain() {
+        let snapshot = compile(
+            json!({
+                "middleware": ["auth", "audit"],
+                "routes": [{"name": "health", "middleware": []}],
+            }),
+            &providers(),
+        )
+        .unwrap();
+        assert_eq!(chain(&snapshot, "/orders").unwrap(), ["auth", "audit"]);
+        assert!(chain(&snapshot, "/health").unwrap().is_empty());
+
+        let replaced = compile(
+            json!({
+                "middleware": ["auth", "audit"],
+                "routes": [{"name": "orders", "middleware": ["auth", "admin-only"]}],
+            }),
+            &providers(),
+        )
+        .unwrap();
+        assert_eq!(chain(&replaced, "/orders").unwrap(), ["auth", "admin-only"]);
+        assert_eq!(chain(&replaced, "/health").unwrap(), ["auth", "audit"]);
+    }
+
+    #[test]
+    fn services_without_a_chain_call_nothing() {
+        let snapshot = compile(json!({}), &providers()).unwrap();
+        assert!(chain(&snapshot, "/orders").unwrap().is_empty());
+        // No current version at all, as for a service whose first version was rejected.
+        let mut rows = SnapshotRows {
             revision: 1,
             services: vec![crate::fixtures::service()],
             routes: vec![routes::Model {
                 path_prefix: Some("/orders".into()),
                 ..crate::fixtures::route()
             }],
-            middleware: binding.into_iter().collect(),
+            signing_key: Some(crate::fixtures::signing_key_row()),
             ..Default::default()
-        }
-    }
-
-    fn binding(secret: Option<Vec<u8>>) -> middleware_bindings::Model {
-        middleware_bindings::Model {
-            service_id: "service".into(),
-            callback_url: "https://auth.internal:9443/vanguard/check".into(),
-            signing_secret: secret,
-            timeout_ms: 250,
-            forward_headers: vec!["authorization".into(), "cookie".into()],
-        }
-    }
-
-    fn matched_binding(snapshot: &Arc<Snapshot>) -> bool {
-        let (head, ()) = Request::builder()
-            .uri("/orders")
-            .body(())
-            .unwrap()
-            .into_parts();
-        let selected = snapshot
-            .select(&head, "192.0.2.1".parse().unwrap(), Listener::Proxy)
-            .unwrap();
-        let matched = selected.matched();
-        let Some(binding) = matched.middleware else {
-            return false;
         };
-        assert_eq!(binding.callback.authority.as_str(), "auth.internal:9443");
-        assert_eq!(&*binding.callback.base_path, "/vanguard/check");
-        assert_eq!(binding.timeout, Duration::from_millis(250));
-        let names: Vec<_> = binding
+        providers()[0].add_to(&mut rows);
+        let snapshot = Arc::new(Snapshot::compile(rows).unwrap());
+        assert!(chain(&snapshot, "/orders").unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_name_without_a_provider_marks_the_chain_unregistered() {
+        let snapshot = compile(
+            json!({"middleware": ["auth", "missing", "audit", "also-missing"]}),
+            &providers(),
+        )
+        .unwrap();
+        assert_eq!(chain(&snapshot, "/orders").unwrap_err(), "missing");
+    }
+
+    #[test]
+    fn a_named_middleware_carries_its_definition() {
+        let mut identity = Provider::new("identity", "auth", ["http://10.0.0.5:8080/app".into()]);
+        identity.provides = vec![declaration("auth", 250, &["authorization", "cookie"])];
+        let snapshot = compile(json!({"middleware": ["auth"]}), &[identity]).unwrap();
+        let route = select(&snapshot, "/orders");
+        let MiddlewareChain::Ready(chain) = route.matched().middleware else {
+            panic!("unregistered");
+        };
+        let named = snapshot.named_middleware(chain[0]);
+        assert_eq!(&*named.name, "auth");
+        assert_eq!(&*named.path, "/_vanguard/middleware/auth");
+        assert_eq!(named.timeout, Duration::from_millis(250));
+        let headers: Vec<_> = named
             .forward_headers
             .iter()
             .map(|name| name.as_str())
             .collect();
-        assert_eq!(names, ["authorization", "cookie"]);
-        true
+        assert_eq!(headers, ["authorization", "cookie"]);
+        assert_eq!(snapshot.service(named.provider).name, "identity");
+        let replica = snapshot.replica(named.tiers[0].replicas()[0]);
+        assert_eq!(&*replica.destination.base_path, "/app");
     }
 
     #[test]
-    fn a_bound_service_carries_its_compiled_binding() {
-        let snapshot = Arc::new(Snapshot::compile(rows(Some(binding(Some(vec![7; 32]))))).unwrap());
-        assert!(matched_binding(&snapshot));
-        // Callbacks are dialed like replicas, so their host names are resolved too.
-        assert!(snapshot.dial_names().any(|name| name == "auth.internal"));
+    fn provider_tiers_follow_the_declared_group_priorities() {
+        let mut identity = Provider::new("identity", "auth", []);
+        identity.provides = vec![json!({
+            "name": "auth", "path": "/_vanguard/middleware/auth", "timeout_ms": 1000,
+            "forward_headers": [],
+            "replica_groups": [{"name": "default", "priority": 10}, {"name": "backup", "priority": 0}],
+        })];
+        identity.replicas = vec![
+            ("a".into(), "http://10.0.0.1:80/".into(), 1, "current"),
+            ("b".into(), "http://10.0.0.2:80/".into(), 1, "current"),
+        ];
+        let mut rows = SnapshotRows {
+            revision: 1,
+            services: vec![crate::fixtures::service()],
+            current_versions: vec![version("service", json!({}))],
+            signing_key: Some(crate::fixtures::signing_key_row()),
+            ..Default::default()
+        };
+        identity.add_to(&mut rows);
+        // `b` serves only the backup group; `c` lists both groups and a route-only group.
+        rows.replicas[1].groups = vec!["backup".into()];
+        rows.replicas
+            .push(vanguard_postgres::models::replicas::Model {
+                service_id: "identity".into(),
+                id: "c".into(),
+                url: "http://10.0.0.3:80/".into(),
+                groups: vec!["default".into(), "backup".into(), "web".into()],
+                ..crate::fixtures::replica()
+            });
+        let snapshot = Arc::new(Snapshot::compile(rows).unwrap());
+        let named = snapshot.named_middleware(crate::routing::MiddlewareIndex::new(0).unwrap());
+        let tiers: Vec<(i32, Vec<&str>)> = named
+            .tiers
+            .iter()
+            .map(|tier| {
+                let ids = tier
+                    .replicas()
+                    .iter()
+                    .map(|&index| &*snapshot.replica(index).id)
+                    .collect();
+                (tier.priority(), ids)
+            })
+            .collect();
+        assert_eq!(tiers, [(10, vec!["a", "c"]), (0, vec!["b", "c"])]);
+        let members: Vec<_> = snapshot.tier_members().collect();
+        let key = RotationKey::Middleware {
+            provider: "identity",
+            name: "auth",
+        };
+        assert_eq!(
+            members,
+            [(key, 10, "a"), (key, 10, "c"), (key, 0, "b"), (key, 0, "c")]
+        );
     }
 
     #[test]
-    fn a_service_without_a_binding_has_none() {
-        let snapshot = Arc::new(Snapshot::compile(rows(None)).unwrap());
-        assert!(!matched_binding(&snapshot));
+    fn outdated_provider_replicas_are_never_called() {
+        let mut identity = Provider::new("identity", "auth", ["http://10.0.0.5:8080/".into()]);
+        identity
+            .replicas
+            .push(("old".into(), "http://10.0.0.9:8080/".into(), 1, "outdated"));
+        identity
+            .replicas
+            .push(("bad".into(), "http://10.0.0.8:8080/".into(), 1, "conflict"));
+        let snapshot = compile(json!({"middleware": ["auth"]}), &[identity]).unwrap();
+        let named = snapshot.named_middleware(crate::routing::MiddlewareIndex::new(0).unwrap());
+        let ids: Vec<_> = named
+            .tiers
+            .iter()
+            .flat_map(|tier| tier.replicas())
+            .map(|&index| &*snapshot.replica(index).id)
+            .collect();
+        assert_eq!(ids, ["r0"]);
     }
 
     #[test]
-    fn a_binding_without_a_secret_stays_bound_and_cannot_sign() {
-        let snapshot = Arc::new(Snapshot::compile(rows(Some(binding(None)))).unwrap());
-        assert!(matched_binding(&snapshot));
-        let (head, ()) = Request::builder()
-            .uri("/orders")
-            .body(())
-            .unwrap()
-            .into_parts();
+    fn a_provider_without_current_replicas_still_registers_its_names() {
+        let mut identity = Provider::new("identity", "auth", []);
+        identity
+            .replicas
+            .push(("old".into(), "http://10.0.0.9:8080/".into(), 1, "outdated"));
+        let snapshot = compile(json!({"middleware": ["auth"]}), &[identity]).unwrap();
+        assert_eq!(chain(&snapshot, "/orders").unwrap(), ["auth"]);
+        let named = snapshot.named_middleware(crate::routing::MiddlewareIndex::new(0).unwrap());
+        assert!(named.tiers.is_empty());
+    }
+
+    #[test]
+    fn a_name_two_services_provide_rejects_the_snapshot() {
+        let twice = [
+            Provider::new("identity", "auth", ["http://10.0.0.5:8080/".into()]),
+            Provider::new("billing", "auth", ["http://10.0.0.6:8080/".into()]),
+        ];
+        assert!(compile(json!({"middleware": ["auth"]}), &twice).is_err());
+    }
+
+    #[test]
+    fn provider_replicas_are_the_only_hosts_dialed_by_name() {
+        let identity = Provider::new("identity", "auth", ["http://auth.internal:8080/".into()]);
+        let snapshot = compile(json!({"middleware": ["auth"]}), &[identity]).unwrap();
+        assert_eq!(snapshot.dial_names().collect::<Vec<_>>(), ["auth.internal"]);
+    }
+}
+
+mod signing {
+    use super::*;
+    use crate::fixtures::signing_key_row;
+    use vanguard_postgres::models::signing_keys;
+
+    fn snapshot(signing_key: Option<signing_keys::Model>) -> Arc<Snapshot> {
+        let unversioned = services::Model {
+            id: "draft".into(),
+            name: "draft".into(),
+            current_version: None,
+            ..crate::fixtures::service()
+        };
+        Arc::new(
+            Snapshot::compile(SnapshotRows {
+                revision: 3,
+                services: vec![service(), unversioned],
+                routes: vec![route("checkout", "checkout", 0)],
+                signing_key,
+                ..Default::default()
+            })
+            .expect("a snapshot compiles with or without a usable key"),
+        )
+    }
+
+    #[test]
+    fn a_usable_key_is_compiled_with_the_snapshot() {
+        let snapshot = snapshot(Some(signing_key_row()));
+        assert_eq!(snapshot.signing_key().map(|key| key.generation()), Some(1));
+    }
+
+    #[test]
+    fn a_missing_or_rejected_key_leaves_the_snapshot_without_one() {
+        assert!(snapshot(None).signing_key().is_none());
+        let mismatched = signing_keys::Model {
+            public_key: vec![7; 32],
+            ..signing_key_row()
+        };
+        let rejected = snapshot(Some(mismatched));
+        assert!(rejected.signing_key().is_none());
+        // Routing still works; only hops fail closed.
+        assert_eq!(rejected.route_count(), 1);
+        let unknown = signing_keys::Model {
+            algorithm: "rsa".into(),
+            ..signing_key_row()
+        };
+        assert!(snapshot(Some(unknown)).signing_key().is_none());
+    }
+
+    #[test]
+    fn each_service_signs_as_its_current_version() {
+        let snapshot = snapshot(Some(signing_key_row()));
+        assert_eq!(snapshot.signed_service(0), "orders@1.0.0");
+        assert_eq!(
+            snapshot.signed_service(1),
+            "",
+            "no current version, nothing routed"
+        );
+        let request = Request::get("/").body(()).unwrap().into_parts().0;
         let selected = snapshot
-            .select(&head, "192.0.2.1".parse().unwrap(), Listener::Proxy)
-            .unwrap();
-        assert!(selected.matched().middleware.unwrap().key.is_none());
+            .select(
+                &request,
+                "192.0.2.10".parse().unwrap(),
+                crate::routing::Listener::Proxy,
+            )
+            .expect("the route matches");
+        assert_eq!(selected.matched().signed_service, "orders@1.0.0");
     }
 }

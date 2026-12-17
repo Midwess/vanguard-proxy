@@ -1,7 +1,11 @@
 //! A typed client for Vanguard's private admin API. Callers never write admin requests.
 
 use http_body_util::{BodyExt, Full};
-use hyper::{Method, Request, StatusCode, Uri, body::Bytes, header::CONTENT_TYPE};
+use hyper::{
+    Method, Request, StatusCode, Uri,
+    body::Bytes,
+    header::{CONTENT_TYPE, HeaderValue},
+};
 use hyper_util::{
     client::legacy::{Client, connect::HttpConnector},
     rt::TokioExecutor,
@@ -9,10 +13,21 @@ use hyper_util::{
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::Value;
 
+/// The request header that carries the client's replica ID.
+pub const REPLICA_ID_HEADER: &str = "vanguard-replica-id";
+
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
     #[error("invalid admin URL: {0}")]
     InvalidUrl(String),
+    #[error(
+        "invalid replica ID {0:?}: expected 1 to 128 characters of A-Z, a-z, 0-9, '.', '_', ':' or '-', other than \".\" and \"..\""
+    )]
+    InvalidReplicaId(String),
+    /// A service version that is not SemVer 2.0.0, or is longer than 128 bytes. Nothing
+    /// was sent.
+    #[error("invalid service version: {0}")]
+    InvalidVersion(String),
     #[error("admin request failed: {0}")]
     Transport(String),
     /// The admin API answered with an error; `message` is its explanation.
@@ -20,115 +35,145 @@ pub enum Error {
     Rejected { status: StatusCode, message: String },
     #[error("unexpected admin response: {0}")]
     Response(String),
+    /// A published gateway signing key this SDK cannot verify with.
+    #[error("invalid gateway signing key: {0}")]
+    InvalidSigningKey(String),
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
 
-/// A connection to the admin API, such as `http://vanguard-admin:8001`.
+/// A connection to the admin API, such as `http://vanguard-admin:8001`, on behalf of one
+/// app instance.
 #[derive(Clone)]
 pub struct AdminClient {
     base: String,
+    replica_id: Box<str>,
+    /// Built once from the validated ID; cloning shares its bytes.
+    replica_header: HeaderValue,
     client: Client<HttpConnector, Full<Bytes>>,
 }
 
 impl AdminClient {
-    pub fn new(base_url: &str) -> Result<Self> {
-        let base = base_url.trim_end_matches('/').to_owned();
+    /// `replica_id` names this app instance under every service it registers, for example
+    /// `RAILWAY_REPLICA_ID` or the pod name: 1 to 128 characters of `[A-Za-z0-9._:-]`,
+    /// other than `.` and `..`. It is validated here, after the URL; nothing is sent.
+    pub fn new(admin_url: &str, replica_id: &str) -> Result<Self> {
+        let base = admin_url.trim_end_matches('/').to_owned();
         let uri: Uri = base
             .parse()
-            .map_err(|_| Error::InvalidUrl(base_url.to_owned()))?;
+            .map_err(|_| Error::InvalidUrl(admin_url.to_owned()))?;
         if uri.scheme_str() != Some("http") || uri.authority().is_none() {
-            return Err(Error::InvalidUrl(base_url.to_owned()));
+            return Err(Error::InvalidUrl(admin_url.to_owned()));
         }
+        let invalid = || Error::InvalidReplicaId(replica_id.to_owned());
+        if !valid_replica_id(replica_id) {
+            return Err(invalid());
+        }
+        let replica_header = HeaderValue::from_str(replica_id).map_err(|_| invalid())?;
         Ok(Self {
             base,
+            replica_id: replica_id.into(),
+            replica_header,
             client: Client::builder(TokioExecutor::new()).build_http(),
         })
     }
 
-    /// Registers or replaces a service and all of its routes in one transaction.
-    pub async fn put_service(&self, name: &str, service: &ServiceDefinition) -> Result<Service> {
-        self.call(Method::PUT, &format!("/services/{name}"), Some(service))
-            .await
+    /// The replica ID this client registers and identifies itself with.
+    pub fn replica_id(&self) -> &str {
+        &self.replica_id
+    }
+
+    /// Registers this instance's replica of `service`, running `version`, with the version's
+    /// complete `rules`. Call it at every start, once per service the instance serves.
+    ///
+    /// `version` is the service version, SemVer 2.0.0 chosen by the app, normally
+    /// `env!("CARGO_PKG_VERSION")` written in the app's binary crate. Vanguard stores the
+    /// rules of a version the first time it sees them and never changes them, so raise the
+    /// version whenever the rules change. The highest version with matching rules becomes
+    /// the current version, whose rules Vanguard serves.
+    ///
+    /// Returns the replica's status. Only a `current` replica receives new requests. An
+    /// `outdated` or `conflict` replica is still registered, so neither is an error; this
+    /// method logs a warning or an error for them through `log`. A version that is not
+    /// SemVer fails with [`Error::InvalidVersion`] before anything is sent, and rules that
+    /// admin refuses fail with [`Error::Rejected`].
+    pub async fn register(
+        &self,
+        service: &str,
+        version: &str,
+        rules: &ServiceRules,
+        replica: &ReplicaDefinition,
+    ) -> Result<Registration> {
+        if !valid_version(version) {
+            return Err(Error::InvalidVersion(version.to_owned()));
+        }
+        #[derive(Serialize)]
+        struct Body<'a> {
+            version: &'a str,
+            rules: &'a ServiceRules,
+            replica: &'a ReplicaDefinition,
+        }
+        let mut registration: Registration = self
+            .call(
+                Method::PUT,
+                &format!("/services/{service}/replicas/{}", self.replica_id),
+                Some(&Body {
+                    version,
+                    rules,
+                    replica,
+                }),
+            )
+            .await?;
+        registration.service = service.to_owned();
+        registration.replica_id = self.replica_id.to_string();
+        registration.provided_middleware = rules
+            .provided_middleware
+            .iter()
+            .map(|middleware| middleware.name.clone())
+            .collect();
+        registration.log(service);
+        Ok(registration)
+    }
+
+    /// The gateway's public signing keys that are not retired, by generation
+    /// (`GET /signing-keys`). [`crate::HelloVerifier`] fetches them again itself when a
+    /// connection hello names a generation it does not know.
+    pub async fn signing_keys(&self) -> Result<Vec<GatewayPublicKey>> {
+        #[derive(Deserialize)]
+        struct Keys {
+            data: Vec<GatewayPublicKey>,
+        }
+        let keys: Keys = self.call(Method::GET, "/signing-keys", None::<&()>).await?;
+        Ok(keys.data)
     }
 
     pub async fn get_service(&self, name: &str) -> Result<Option<Service>> {
         self.optional(&format!("/services/{name}")).await
     }
 
-    /// Removes the service with its routes, replicas, plugins, and middleware binding.
+    /// Removes the service with its routes, replicas, plugins, and every stored version,
+    /// which also releases the middleware names it provides. The next registration of any
+    /// version becomes current.
     pub async fn delete_service(&self, name: &str) -> Result<()> {
         self.delete(&format!("/services/{name}")).await
     }
 
-    /// Registers or replaces a replica under its stable ID.
-    pub async fn put_replica(
-        &self,
-        service: &str,
-        replica_id: &str,
-        replica: &ReplicaDefinition,
-    ) -> Result<Value> {
-        self.call(
-            Method::PUT,
-            &format!("/services/{service}/replicas/{replica_id}"),
-            Some(replica),
-        )
-        .await
-    }
-
-    pub async fn delete_replica(&self, service: &str, replica_id: &str) -> Result<()> {
-        self.delete(&format!("/services/{service}/replicas/{replica_id}"))
+    /// Removes this instance's replica of `service`.
+    pub async fn delete_replica(&self, service: &str) -> Result<()> {
+        self.delete(&format!("/services/{service}/replicas/{}", self.replica_id))
             .await
     }
 
-    /// Enables a built-in plugin for the whole service, or for one of its routes.
-    pub async fn add_plugin(
-        &self,
-        service: &str,
-        route: Option<&str>,
-        plugin: &PluginDefinition,
-    ) -> Result<Value> {
-        let path = match route {
-            Some(route) => format!("/services/{service}/routes/{route}/plugins"),
-            None => format!("/services/{service}/plugins"),
-        };
-        self.call(Method::POST, &path, Some(plugin)).await
-    }
-
-    /// Binds the service to a middleware callback. The response carries a signing secret
-    /// only when Vanguard generated one, which happens once.
-    pub async fn put_middleware(
-        &self,
-        service: &str,
-        binding: &MiddlewareDefinition,
-    ) -> Result<MiddlewareBinding> {
-        self.call(
-            Method::PUT,
-            &format!("/services/{service}/middleware"),
-            Some(binding),
-        )
-        .await
-    }
-
-    /// Replaces the binding's signing secret and returns the new one, once.
-    pub async fn rotate_middleware_secret(&self, service: &str) -> Result<SigningSecret> {
-        #[derive(Deserialize)]
-        struct Rotated {
-            signing_secret: SigningSecret,
+    /// Removes this instance from every service it is registered under. Call it during
+    /// graceful shutdown. `Ok(false)` when admin had no registration for this replica ID.
+    pub async fn deregister(&self) -> Result<bool> {
+        let path = format!("/replicas/{}", self.replica_id);
+        let (status, bytes) = self.send(Method::DELETE, &path, None::<&()>).await?;
+        match status {
+            StatusCode::NO_CONTENT => Ok(true),
+            StatusCode::NOT_FOUND => Ok(false),
+            status => Err(rejected(status, &bytes)),
         }
-        let rotated: Rotated = self
-            .call(
-                Method::POST,
-                &format!("/services/{service}/middleware/secret"),
-                None::<&()>,
-            )
-            .await?;
-        Ok(rotated.signing_secret)
-    }
-
-    pub async fn delete_middleware(&self, service: &str) -> Result<()> {
-        self.delete(&format!("/services/{service}/middleware"))
-            .await
     }
 
     async fn call<T: DeserializeOwned>(
@@ -172,7 +217,8 @@ impl AdminClient {
     ) -> Result<(StatusCode, Bytes)> {
         let mut request = Request::builder()
             .method(method)
-            .uri(format!("{}{path}", self.base));
+            .uri(format!("{}{path}", self.base))
+            .header(REPLICA_ID_HEADER, self.replica_header.clone());
         let body = match body {
             Some(body) => {
                 request = request.header(CONTENT_TYPE, "application/json");
@@ -201,6 +247,21 @@ impl AdminClient {
     }
 }
 
+/// 1 to 128 bytes of `[A-Za-z0-9._:-]`, excluding `.` and `..` (dot segments in a path).
+/// Admin applies the same rule; this crate does not depend on admin, so it repeats it.
+fn valid_replica_id(value: &str) -> bool {
+    (1..=128).contains(&value.len())
+        && !matches!(value, "." | "..")
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b':' | b'-'))
+}
+
+/// SemVer 2.0.0 and at most 128 bytes. Admin applies the same rule.
+fn valid_version(value: &str) -> bool {
+    value.len() <= 128 && semver::Version::parse(value).is_ok()
+}
+
 fn rejected(status: StatusCode, body: &[u8]) -> Error {
     let message = serde_json::from_slice::<Value>(body)
         .ok()
@@ -209,18 +270,71 @@ fn rejected(status: StatusCode, body: &[u8]) -> Error {
     Error::Rejected { status, message }
 }
 
-/// A service and its complete route list.
+/// A service version's complete rules: its routes, service plugins, upstream limits, its
+/// middleware chain, and the named middleware it provides. The rules of a version never
+/// change once registered, so a build whose rules differ must use a higher version.
 #[derive(Clone, Debug, Default, Serialize)]
-pub struct ServiceDefinition {
+pub struct ServiceRules {
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub routes: Vec<RouteDefinition>,
+    /// Plugins for every route; a route plugin of the same name replaces one on its route.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub plugins: Vec<PluginDefinition>,
+    /// Kong's default, 5, when `None`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub retries: Option<u16>,
+    /// 60000 when `None`, like the other timeouts.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub connect_timeout_ms: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub write_timeout_ms: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub read_timeout_ms: Option<u32>,
+    /// The named middleware every route calls, in order, before forwarding, unless the
+    /// route lists its own. At most 8 distinct names; a name no service provides yet
+    /// answers `503` until one does.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub middleware: Vec<String>,
+    /// The named middleware this service provides. A name belongs to one service at a
+    /// time: a version that provides a name another service's current version provides
+    /// is rejected (`conflict`) until that service publishes a version without it.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub provided_middleware: Vec<NamedMiddleware>,
+}
+
+/// A named middleware a service provides. Mount [`crate::middleware::callback`] at `path`.
+#[derive(Clone, Debug, Serialize)]
+pub struct NamedMiddleware {
+    /// The global name consumers list in their chains: 1 to 128 characters of
+    /// `[A-Za-z0-9._~-]`.
+    pub name: String,
+    /// Where the callback is served: `/_vanguard/` followed by path segments, appended to
+    /// each replica's base path.
+    pub path: String,
+    /// The whole budget of one callback; 1000 when `None`, at most 600000.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub timeout_ms: Option<u32>,
+    /// Request headers copied into each callback, such as `authorization` and `cookie`;
+    /// at most 32.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub forward_headers: Vec<String>,
+    /// The replica groups whose current replicas serve the callbacks; at least one.
+    pub replica_groups: Vec<ReplicaGroupDefinition>,
+}
+
+impl NamedMiddleware {
+    /// `name`, served at `/_vanguard/middleware/{name}` by the replicas of
+    /// `replica_groups`, with the default timeout and no forwarded headers.
+    pub fn new(name: impl Into<String>, replica_groups: Vec<ReplicaGroupDefinition>) -> Self {
+        let name = name.into();
+        Self {
+            path: format!("/_vanguard/middleware/{name}"),
+            name,
+            timeout_ms: None,
+            forward_headers: Vec::new(),
+            replica_groups,
+        }
+    }
 }
 
 /// A route, matched by host, path prefix, methods, headers, and caller group.
@@ -238,23 +352,31 @@ pub struct RouteDefinition {
     pub headers: std::collections::BTreeMap<String, Vec<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub caller_group_id: Option<String>,
-    /// `None` keeps the route's existing groups; an empty list removes them.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub replica_groups: Option<Vec<ReplicaGroupDefinition>>,
+    /// The route's replica groups. A replica joins every group named in its `groups`.
+    pub replica_groups: Vec<ReplicaGroupDefinition>,
+    /// Plugins for this route only; they replace service plugins of the same name.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub plugins: Vec<PluginDefinition>,
     pub strip_path: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub strip_prefix: Option<String>,
     pub preserve_host: bool,
-    /// Listeners the route accepts; empty accepts every listener.
+    /// Listeners the route accepts. Empty means the internal listener only; list
+    /// `ProxyTls` for a public route.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub listeners: Vec<Listener>,
+    /// The route's own middleware chain. `None` inherits the service's chain;
+    /// `Some(vec![])` turns middleware off for the route; a list replaces the service's.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub middleware: Option<Vec<String>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Listener {
-    /// Cleartext HTTP/1.1 and h2c (`8000`).
+    /// Cleartext HTTP/1.1 and h2c (`8000`), for internal callers.
     Proxy,
-    /// TLS (`8443`).
+    /// TLS (`8443`), the public listener.
     ProxyTls,
 }
 
@@ -271,8 +393,9 @@ pub struct ReplicaDefinition {
     #[serde(flatten)]
     pub destination: ReplicaDestination,
     pub weight: i32,
-    /// Replica group IDs from [`Service::group_id`].
-    pub group_ids: Vec<String>,
+    /// Replica group names. Each must be declared by a route or a provided middleware in
+    /// the registered rules; the replica joins that group wherever it is declared.
+    pub groups: Vec<String>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -324,66 +447,100 @@ impl PluginDefinition {
     }
 }
 
-#[derive(Clone, Debug, Serialize)]
-pub struct MiddlewareDefinition {
-    pub callback_url: String,
-    pub timeout_ms: u32,
-    /// Request headers copied into each callback, such as `authorization` and `cookie`.
-    pub forward_headers: Vec<String>,
-    /// Supply one when several middleware instances share the callback URL; otherwise
-    /// Vanguard generates one when the binding is created.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub signing_secret: Option<SigningSecret>,
-}
-
-/// A 32-byte or longer HMAC key, as hex on the wire.
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(transparent)]
-pub struct SigningSecret(String);
-
-impl SigningSecret {
-    pub fn from_hex(hex: impl Into<String>) -> Self {
-        Self(hex.into())
-    }
-
-    pub fn as_hex(&self) -> &str {
-        &self.0
-    }
-
-    /// The key bytes, if the hex is well formed.
-    pub fn bytes(&self) -> Option<Vec<u8>> {
-        let (pairs, rest) = self.0.as_bytes().as_chunks::<2>();
-        if !rest.is_empty() {
-            return None;
-        }
-        let digit = |byte: u8| char::from(byte).to_digit(16);
-        pairs
-            .iter()
-            .map(|&[high, low]| u8::try_from(digit(high)? << 4 | digit(low)?).ok())
-            .collect()
-    }
-}
-
-impl std::fmt::Debug for SigningSecret {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("SigningSecret(..)")
-    }
-}
-
+/// What admin recorded for one startup registration. Build a
+/// [`crate::HelloVerifier`] from it.
 #[derive(Clone, Debug, Deserialize)]
-pub struct MiddlewareBinding {
-    pub callback_url: String,
-    pub timeout_ms: u32,
-    pub forward_headers: Vec<String>,
-    /// Present only in the response that generated it.
-    pub signing_secret: Option<SigningSecret>,
+pub struct Registration {
+    pub status: ReplicaStatus,
+    /// The registered version in its stored form, without build metadata.
+    pub version: String,
+    /// The version whose rules Vanguard serves; `None` only when a new service's first
+    /// version was rejected.
+    pub current_version: Option<String>,
+    /// Why the replica receives no new requests; absent for `current`.
+    pub reason: Option<String>,
+    /// The gateway's public signing keys, as `GET /signing-keys` lists them.
+    #[serde(default)]
+    pub signing_keys: Vec<GatewayPublicKey>,
+    // Filled by `register` from its arguments, for the verifier.
+    #[serde(skip)]
+    pub(crate) service: String,
+    #[serde(skip)]
+    pub(crate) replica_id: String,
+    #[serde(skip)]
+    pub(crate) provided_middleware: Vec<String>,
 }
 
-/// A registered service with the IDs its replicas reference.
+/// A gateway public key, from `GET /signing-keys` or the registration response.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+pub struct GatewayPublicKey {
+    /// The key generation a connection hello names.
+    pub generation: u32,
+    /// `ed25519`.
+    pub algorithm: String,
+    /// base64url without padding: 43 characters for ed25519.
+    pub public_key: String,
+    /// RFC 3339.
+    pub created_at: String,
+}
+
+impl Registration {
+    /// The registered service.
+    pub fn service(&self) -> &str {
+        &self.service
+    }
+
+    /// The replica ID of the client that registered.
+    pub fn replica_id(&self) -> &str {
+        &self.replica_id
+    }
+
+    /// The names of the named middleware the registered rules provide.
+    pub fn provided_middleware(&self) -> &[String] {
+        &self.provided_middleware
+    }
+
+    fn log(&self, service: &str) {
+        let version = &self.version;
+        let current = self.current_version.as_deref().unwrap_or("none");
+        match self.status {
+            ReplicaStatus::Current => {
+                log::info!("registered {service} {version}, the current version");
+            }
+            ReplicaStatus::Outdated => log::warn!(
+                "registered {service} {version} as outdated: version {current} is current, so this replica receives no new requests"
+            ),
+            ReplicaStatus::Conflict => log::error!(
+                "registered {service} {version} in conflict, so this replica receives no requests: {}. Raise the service version whenever the rules change",
+                self.reason
+                    .as_deref()
+                    .unwrap_or("its rules differ from the stored rules")
+            ),
+        }
+    }
+}
+
+/// Whether a registered replica receives new requests.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReplicaStatus {
+    /// It runs the current version with the stored rules, and receives new requests.
+    Current,
+    /// It runs a lower version than the current one, and receives no new requests.
+    Outdated,
+    /// Its rules differ from the rules stored for its version, or its version was rejected
+    /// or withdrawn. It receives no requests.
+    Conflict,
+}
+
+/// A registered service with its current version's routes.
 #[derive(Clone, Debug, Deserialize)]
 pub struct Service {
     pub id: String,
     pub name: String,
+    /// The version whose rules Vanguard serves.
+    pub current_version: Option<String>,
     pub routes: Vec<Route>,
 }
 
@@ -391,6 +548,7 @@ pub struct Service {
 pub struct Route {
     pub id: String,
     pub name: String,
+    pub listeners: Vec<Listener>,
     pub replica_groups: Vec<ReplicaGroup>,
 }
 
@@ -401,15 +559,134 @@ pub struct ReplicaGroup {
     pub priority: i32,
 }
 
-impl Service {
-    /// The ID of `group` on `route`, for [`ReplicaDefinition::group_ids`].
-    pub fn group_id(&self, route: &str, group: &str) -> Option<&str> {
-        self.routes
-            .iter()
-            .find(|candidate| candidate.name == route)?
-            .replica_groups
-            .iter()
-            .find(|candidate| candidate.name == group)
-            .map(|group| group.id.as_str())
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn a_route_without_listeners_leaves_them_to_the_internal_default() {
+        let route = RouteDefinition {
+            name: "orders".into(),
+            ..RouteDefinition::default()
+        };
+        let body = serde_json::to_value(&route).unwrap();
+        assert!(body.get("listeners").is_none(), "{body}");
+        assert_eq!(body["replica_groups"], json!([]));
+        let public = RouteDefinition {
+            listeners: vec![Listener::Proxy, Listener::ProxyTls],
+            ..route
+        };
+        assert_eq!(
+            serde_json::to_value(&public).unwrap()["listeners"],
+            json!(["proxy", "proxy_tls"])
+        );
+    }
+
+    #[test]
+    fn middleware_rules_serialize_only_what_is_set() {
+        let empty = serde_json::to_value(ServiceRules::default()).unwrap();
+        assert_eq!(empty, json!({}));
+        let inherit = serde_json::to_value(RouteDefinition::default()).unwrap();
+        assert!(inherit.get("middleware").is_none(), "{inherit}");
+        let off = RouteDefinition {
+            middleware: Some(Vec::new()),
+            ..RouteDefinition::default()
+        };
+        assert_eq!(serde_json::to_value(&off).unwrap()["middleware"], json!([]));
+
+        let auth = NamedMiddleware::new(
+            "auth",
+            vec![ReplicaGroupDefinition {
+                name: "default".into(),
+                priority: 0,
+            }],
+        );
+        let rules = ServiceRules {
+            middleware: vec!["auth".into(), "audit".into()],
+            provided_middleware: vec![auth],
+            ..ServiceRules::default()
+        };
+        assert_eq!(
+            serde_json::to_value(&rules).unwrap(),
+            json!({
+                "middleware": ["auth", "audit"],
+                "provided_middleware": [{
+                    "name": "auth",
+                    "path": "/_vanguard/middleware/auth",
+                    "replica_groups": [{"name": "default", "priority": 0}],
+                }],
+            })
+        );
+    }
+
+    #[test]
+    fn registrations_carry_their_status() {
+        let current: Registration = serde_json::from_value(
+            json!({"status": "current", "version": "1.5.0", "current_version": "1.5.0"}),
+        )
+        .unwrap();
+        assert_eq!(current.status, ReplicaStatus::Current);
+        assert_eq!(current.reason, None);
+        assert!(
+            current.signing_keys.is_empty(),
+            "absent before gateway signing"
+        );
+        let keyed: Registration = serde_json::from_value(json!({
+            "status": "current", "version": "1.5.0", "current_version": "1.5.0",
+            "signing_keys": [{"generation": 1, "algorithm": "ed25519",
+                "public_key": "11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo",
+                "created_at": "2026-12-16T09:00:00+00:00"}],
+        }))
+        .unwrap();
+        assert_eq!(
+            keyed.signing_keys,
+            [GatewayPublicKey {
+                generation: 1,
+                algorithm: "ed25519".into(),
+                public_key: "11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo".into(),
+                created_at: "2026-12-16T09:00:00+00:00".into(),
+            }]
+        );
+        // Filled only by `register`.
+        assert_eq!((keyed.service(), keyed.replica_id()), ("", ""));
+        let outdated: Registration = serde_json::from_value(json!({
+            "status": "outdated", "version": "1.4.0", "current_version": "1.5.0",
+            "reason": "version 1.5.0 is current; this replica receives no new requests",
+        }))
+        .unwrap();
+        assert_eq!(outdated.status, ReplicaStatus::Outdated);
+        assert_eq!(outdated.current_version.as_deref(), Some("1.5.0"));
+        let conflict: Registration = serde_json::from_value(
+            json!({"status": "conflict", "version": "1.0.0", "current_version": null, "reason": "x"}),
+        )
+        .unwrap();
+        assert_eq!(conflict.status, ReplicaStatus::Conflict);
+        assert_eq!(conflict.current_version, None);
+        assert!(
+            serde_json::from_value::<Registration>(
+                json!({"status": "draining", "version": "1.0.0", "current_version": null})
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn versions_are_semver_of_at_most_128_bytes() {
+        for version in ["1.0.0", "1.4.0-rc.1", "1.4.0+build.7", "0.0.0"] {
+            assert!(valid_version(version), "{version}");
+        }
+        let longest = format!("1.0.0-{}", "a".repeat(122));
+        assert!(valid_version(&longest));
+        for version in [
+            "latest",
+            "1.2",
+            "v1.2.0",
+            "01.2.0",
+            "",
+            &format!("{longest}a"),
+        ] {
+            assert!(!valid_version(version), "{version}");
+        }
     }
 }
