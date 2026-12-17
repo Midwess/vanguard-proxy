@@ -90,7 +90,10 @@ impl Sender {
 
 #[derive(Clone, Copy, Debug)]
 pub struct PoolLimits {
+    /// HTTP/1.1 connections one origin keeps, idle or with a request in flight.
     pub max_idle_per_origin: usize,
+    /// Idle HTTP/1.1 connections across origins; one with a request in flight does not
+    /// count.
     pub max_idle_total: usize,
     /// Idle connections close after this long, except each origin's most recent one…
     pub idle_timeout: Duration,
@@ -105,7 +108,9 @@ impl Default for PoolLimits {
         // signs a hello for each). An origin may use the whole worker's allowance: at 64,
         // 128 requests in flight to one origin opened 333 connections a second and 256
         // opened 922 (2026-12-17-connection-capacity.md). The idle trim releases them
-        // within a second after load falls (2026-12-15-memory.md).
+        // within a second after load falls (2026-12-15-memory.md). Connections with a
+        // request in flight do not count against the total, so a busy origin leaves other
+        // origins their idle connections.
         Self {
             max_idle_per_origin: 256,
             max_idle_total: 256,
@@ -257,7 +262,7 @@ impl Pool {
                 }
             }
             Sender::Http1(sender) => {
-                if sender.is_closed() || self.idle_total() >= self.limits.max_idle_total {
+                if sender.is_closed() || self.idle_full() {
                     return;
                 }
                 let idle = self.http1.entry(origin).or_default();
@@ -292,6 +297,23 @@ impl Pool {
             });
             !idle.is_empty()
         });
+        // Connections that were in flight when they came back may since have left more idle
+        // ones than the total; the oldest go.
+        let mut idle_since: Vec<Instant> = self
+            .http1
+            .values()
+            .flatten()
+            .filter(|entry| entry.sender.is_ready())
+            .map(|entry| entry.since)
+            .collect();
+        if idle_since.len() > limits.max_idle_total {
+            idle_since.sort_unstable();
+            let kept_from = idle_since[idle_since.len() - limits.max_idle_total];
+            self.http1.retain(|_, idle| {
+                idle.retain(|entry| !entry.sender.is_ready() || entry.since >= kept_from);
+                !idle.is_empty()
+            });
+        }
         self.http2.retain(|_, entries| {
             entries.retain(|entry| {
                 !entry.sender.is_closed()
@@ -304,6 +326,21 @@ impl Pool {
 
     fn idle_total(&self) -> usize {
         self.http1.values().map(Vec::len).sum()
+    }
+
+    /// Whether the worker keeps its maximum of idle HTTP/1.1 connections. A connection
+    /// whose request is still in flight is in the pool but not idle, so a busy origin does
+    /// not keep other origins from keeping theirs; in-flight connections are bounded by the
+    /// client connections. Readiness is counted only at the cap.
+    fn idle_full(&self) -> bool {
+        self.idle_total() >= self.limits.max_idle_total
+            && self
+                .http1
+                .values()
+                .flatten()
+                .filter(|entry| entry.sender.is_ready())
+                .count()
+                >= self.limits.max_idle_total
     }
 
     fn multiplexed_total(&self) -> usize {
@@ -579,6 +616,106 @@ mod tests {
                 }
                 assert_eq!(upstream.observed.accepted.get(), 128);
                 assert_eq!(pool.borrow().idle(origin), 128);
+            })
+            .await;
+    }
+
+    /// One request the way forwarding sends it: the sender goes back to the pool as soon as
+    /// the request is sent, and becomes idle when the response body ends.
+    async fn forward(pool: &RefCell<Pool>, origin: Origin) {
+        let checked_out = pool.borrow_mut().checkout(origin, ORDERS, Instant::now());
+        let mut sender = match checked_out {
+            Some(sender) => sender,
+            None => connect(origin, hello(ORDERS), None, CONNECT, CONNECT)
+                .await
+                .unwrap(),
+        };
+        sender.sender.ready().await.unwrap();
+        let request = Request::builder()
+            .uri("/")
+            .header("host", "upstream")
+            .body(RequestBody::Empty)
+            .unwrap();
+        let response = sender.sender.send(request);
+        pool.borrow_mut().checkin(origin, sender, Instant::now());
+        response.await.unwrap().into_body().collect().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_busy_origin_does_not_keep_another_origin_from_pooling() {
+        LocalSet::new()
+            .run_until(async {
+                let busy = TestUpstream::start(Speaks::Http1, Duration::from_millis(200)).await;
+                let quiet = TestUpstream::start(Speaks::Http1, Duration::ZERO).await;
+                let pool = Rc::new(RefCell::new(Pool::new(PoolLimits {
+                    max_idle_per_origin: 4,
+                    max_idle_total: 4,
+                    ..PoolLimits::default()
+                })));
+                let (busy_origin, quiet_origin) = (
+                    origin(&busy, Protocol::Http1),
+                    origin(&quiet, Protocol::Http1),
+                );
+                // Four requests in flight to the busy origin: their connections are back
+                // in the pool, but none is idle.
+                let sends: Vec<_> = (0..4)
+                    .map(|_| {
+                        let pool = Rc::clone(&pool);
+                        tokio::task::spawn_local(async move { forward(&pool, busy_origin).await })
+                    })
+                    .collect();
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                forward(&pool, quiet_origin).await;
+                assert_eq!(pool.borrow().idle(quiet_origin), 1, "dropped");
+                // The next request to the quiet origin reuses it.
+                forward(&pool, quiet_origin).await;
+                assert_eq!(quiet.observed.accepted.get(), 1);
+                for send in sends {
+                    send.await.unwrap();
+                }
+                assert_eq!(busy.observed.accepted.get(), 4);
+            })
+            .await;
+    }
+
+    #[tokio::test]
+    async fn trimming_brings_idle_connections_back_to_the_total() {
+        LocalSet::new()
+            .run_until(async {
+                let slow = TestUpstream::start(Speaks::Http1, Duration::from_millis(50)).await;
+                let other = TestUpstream::start(Speaks::Http1, Duration::from_millis(50)).await;
+                let pool = Rc::new(RefCell::new(Pool::new(PoolLimits {
+                    max_idle_per_origin: 2,
+                    max_idle_total: 2,
+                    ..PoolLimits::default()
+                })));
+                // Two requests in flight to each origin: none idle while they run, so all
+                // four connections go back to the pool.
+                let origins = [
+                    origin(&slow, Protocol::Http1),
+                    origin(&other, Protocol::Http1),
+                ];
+                let sends: Vec<_> = origins
+                    .into_iter()
+                    .flat_map(|origin| [origin, origin])
+                    .map(|origin| {
+                        let pool = Rc::clone(&pool);
+                        tokio::task::spawn_local(async move { forward(&pool, origin).await })
+                    })
+                    .collect();
+                for send in sends {
+                    send.await.unwrap();
+                }
+                settle().await;
+                let idle = |pool: &Pool| {
+                    origins
+                        .iter()
+                        .map(|&origin| pool.idle(origin))
+                        .sum::<usize>()
+                };
+                assert_eq!(idle(&pool.borrow()), 4);
+                pool.borrow_mut().trim(Instant::now());
+                assert_eq!(idle(&pool.borrow()), 2, "more idle than the total");
             })
             .await;
     }
