@@ -63,8 +63,8 @@ fn main() -> io::Result<()> {
 }
 
 fn serve_from_env() -> io::Result<()> {
-    let config = ProxyConfig::from_env()?;
-    open_file_limit(&config)?;
+    let mut config = ProxyConfig::from_env()?;
+    open_file_limit(&mut config)?;
     let instance = InstanceConfig::from_env()?;
     let database = DatabaseConfig::for_proxy()
         .map_err(|_| io::Error::other("invalid proxy database configuration"))?;
@@ -91,15 +91,24 @@ fn serve_from_env() -> io::Result<()> {
         })
 }
 
-/// Raises the open-file limit to what the connection limit needs, or stops when the hard
-/// limit cannot hold the client connections.
-fn open_file_limit(config: &ProxyConfig) -> io::Result<()> {
-    let connections = config.max_connections.get();
+/// Raises the open-file limit to what the connection limit needs. When the hard limit
+/// cannot hold the client connections, lowers the default connection limit to fit, or stops
+/// for an explicit `VANGUARD_MAX_CONNECTIONS`.
+fn open_file_limit(config: &mut ProxyConfig) -> io::Result<()> {
+    let requested = config.max_connections.get();
     let workers = config.proxy_workers.get();
-    let limits = descriptors::ensure(
-        descriptors::needed(connections, workers),
-        descriptors::minimum(connections),
-    )?;
+    let limit = if config.max_connections_explicit {
+        descriptors::ConnectionLimit::Explicit(requested)
+    } else {
+        descriptors::ConnectionLimit::Default(requested)
+    };
+    let limits = descriptors::ensure(limit, workers)?;
+    let connections = limits.max_connections;
+    if let Some(default) = limits.lowered_from {
+        log::warn!(event = "gateway.max_connections_lowered", max_connections = connections, default = default, soft = limits.soft, hard = limits.hard; "the open-file limit cannot hold the default client connections; serving fewer. Raise the hard limit (ulimit -n) or set VANGUARD_MAX_CONNECTIONS");
+        config.max_connections =
+            std::num::NonZeroUsize::new(connections).expect("at least one per worker");
+    }
     if limits.soft < limits.needed {
         log::warn!(event = "gateway.open_file_limit", soft = limits.soft, hard = limits.hard, needed = limits.needed, max_connections = connections; "the open-file limit covers the client connections but not an upstream connection for each; raise the hard limit (ulimit -n) or lower VANGUARD_MAX_CONNECTIONS");
     } else if limits.soft != limits.previous {

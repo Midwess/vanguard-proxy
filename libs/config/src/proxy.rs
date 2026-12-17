@@ -26,6 +26,9 @@ pub struct ProxyConfig {
     /// the cleartext and HTTPS listeners together, divided among the workers. At least one
     /// per worker.
     pub max_connections: NonZeroUsize,
+    /// Whether `VANGUARD_MAX_CONNECTIONS` was set. A default limit is lowered when the
+    /// open-file limit cannot hold it; an explicit one stops startup instead.
+    pub max_connections_explicit: bool,
     pub tls: TlsSettings,
     /// `VANGUARD_TRUSTED_IPS`; empty by default, so the client IP is the TCP peer.
     pub trusted_proxies: TrustedProxies,
@@ -38,6 +41,7 @@ impl Default for ProxyConfig {
             admin_addr: Some(([127, 0, 0, 1], 8001).into()),
             proxy_workers: NonZeroUsize::MIN,
             max_connections: NonZeroUsize::new(DEFAULT_MAX_CONNECTIONS).expect("positive default"),
+            max_connections_explicit: false,
             tls: TlsSettings::default(),
             trusted_proxies: TrustedProxies::default(),
         }
@@ -75,6 +79,10 @@ impl ProxyConfig {
             admin_addr,
             proxy_workers,
             max_connections,
+            max_connections_explicit: !matches!(
+                env::var(MAX_CONNECTIONS_VAR),
+                Err(VarError::NotPresent)
+            ),
             tls: TlsSettings::from_env()?,
             trusted_proxies: TrustedProxies::from_env()?,
         })

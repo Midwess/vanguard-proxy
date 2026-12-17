@@ -3,8 +3,9 @@
 //! Every client connection is a descriptor, and so is the upstream connection a request in
 //! flight uses. A process that runs out answers nothing new: `accept` and `connect` fail
 //! with `EMFILE`. At startup the gateway raises its soft `RLIMIT_NOFILE` toward what
-//! `VANGUARD_MAX_CONNECTIONS` needs, up to the hard limit, and refuses to start when the
-//! hard limit cannot hold even the client connections.
+//! `VANGUARD_MAX_CONNECTIONS` needs, up to the hard limit. When the limit cannot hold even
+//! the client connections it refuses to start for an explicit `VANGUARD_MAX_CONNECTIONS`,
+//! and lowers the default connection limit to what fits instead.
 
 use std::io;
 
@@ -47,29 +48,51 @@ pub fn plan(soft: u64, hard: u64, needed: u64) -> Plan {
     }
 }
 
+/// The client connection limit, and whether the operator set it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ConnectionLimit {
+    /// `VANGUARD_MAX_CONNECTIONS` was set: startup fails rather than serve fewer.
+    Explicit(usize),
+    /// The default: lowered to what the open-file limit holds.
+    Default(usize),
+}
+
 /// The limit in effect after [`ensure`], and what the configuration asked for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Descriptors {
     pub soft: u64,
     pub hard: u64,
+    /// What `max_connections` needs ([`needed`]).
     pub needed: u64,
     /// The soft limit before startup changed it.
     pub previous: u64,
+    /// The client connections to serve.
+    pub max_connections: usize,
+    /// The default connection limit, when it was lowered to `max_connections`.
+    pub lowered_from: Option<usize>,
 }
 
-/// Raises the soft open-file limit toward `needed`. Fails when the resulting limit is
-/// below `minimum`, naming the setting to change.
-pub fn ensure(needed: u64, minimum: u64) -> io::Result<Descriptors> {
-    ensure_with(needed, minimum, limits, raise)
+/// Raises the soft open-file limit toward what `limit` client connections over `workers`
+/// workers need. When the resulting limit is below their [`minimum`], fails for an explicit
+/// limit, naming the setting to change, and lowers a default one to what fits; it fails
+/// too when that leaves a worker without a connection.
+pub fn ensure(limit: ConnectionLimit, workers: usize) -> io::Result<Descriptors> {
+    ensure_with(limit, workers, limits, raise)
 }
 
 /// [`ensure`] over the given ways to read and raise the limits.
 fn ensure_with(
-    needed: u64,
-    minimum: u64,
+    limit: ConnectionLimit,
+    workers: usize,
     limits: impl Fn() -> io::Result<(u64, u64)>,
     raise: impl FnOnce(u64, u64) -> io::Result<()>,
 ) -> io::Result<Descriptors> {
+    let (requested, explicit) = match limit {
+        ConnectionLimit::Explicit(count) => (count, true),
+        ConnectionLimit::Default(count) => (count, false),
+    };
+    let needed = self::needed(requested, workers);
+    let minimum = self::minimum(requested);
     let (previous, hard) = limits()?;
     let soft = match plan(previous, hard, needed) {
         Plan::Enough => previous,
@@ -82,22 +105,28 @@ fn ensure_with(
             }
         },
     };
-    if soft < minimum {
+    let fits = usize::try_from(soft.saturating_sub(RESERVED)).unwrap_or(usize::MAX);
+    let max_connections = if soft >= minimum {
+        requested
+    } else if !explicit && fits >= workers.max(1) {
+        fits
+    } else {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             format!(
                 "the open-file limit is {soft} (hard limit {hard}), below the {minimum} that \
-                 {} client connections need; lower {} or raise the limit (ulimit -n)",
-                minimum - RESERVED,
+                 {requested} client connections need; lower {} or raise the limit (ulimit -n)",
                 vanguard_config::MAX_CONNECTIONS_VAR,
             ),
         ));
-    }
+    };
     Ok(Descriptors {
         soft,
         hard,
-        needed,
+        needed: self::needed(max_connections, workers),
         previous,
+        max_connections,
+        lowered_from: (max_connections != requested).then_some(requested),
     })
 }
 
@@ -187,18 +216,19 @@ mod tests {
     #[test]
     fn startup_keeps_a_limit_that_is_already_enough() {
         let (soft, hard) = limits().unwrap();
-        let descriptors = ensure(soft.min(64), 1).unwrap();
-        assert_eq!(descriptors.soft, soft);
+        let descriptors = ensure(ConnectionLimit::Explicit(1), 1).unwrap();
         assert_eq!(descriptors.hard, hard);
         assert_eq!(descriptors.previous, soft);
+        assert!(descriptors.soft >= soft);
+        assert_eq!(descriptors.max_connections, 1);
     }
 
     #[test]
     fn startup_raises_the_soft_limit() {
         let raised = std::cell::Cell::new(None);
         let descriptors = ensure_with(
-            3_136,
-            1_088,
+            ConnectionLimit::Default(1_024),
+            4,
             || Ok((1_024, 524_288)),
             |to, hard| {
                 raised.set(Some((to, hard)));
@@ -209,18 +239,33 @@ mod tests {
         assert_eq!(raised.get(), Some((3_136, 524_288)));
         assert_eq!(descriptors.soft, 3_136);
         assert_eq!(descriptors.previous, 1_024);
+        assert_eq!(descriptors.max_connections, 1_024);
+        assert_eq!(descriptors.lowered_from, None);
     }
 
     #[test]
     fn startup_continues_when_the_hard_limit_covers_only_the_clients() {
-        let descriptors = ensure_with(3_136, 1_088, || Ok((1_024, 2_000)), |_, _| Ok(())).unwrap();
+        let descriptors = ensure_with(
+            ConnectionLimit::Explicit(1_024),
+            4,
+            || Ok((1_024, 2_000)),
+            |_, _| Ok(()),
+        )
+        .unwrap();
         assert_eq!(descriptors.soft, 2_000);
         assert!(descriptors.soft < descriptors.needed);
+        assert_eq!(descriptors.max_connections, 1_024);
     }
 
     #[test]
-    fn startup_refuses_a_hard_limit_below_the_client_connections() {
-        let error = ensure_with(3_136, 1_088, || Ok((1_024, 1_024)), |_, _| Ok(())).unwrap_err();
+    fn startup_refuses_an_explicit_limit_the_hard_limit_cannot_hold() {
+        let error = ensure_with(
+            ConnectionLimit::Explicit(1_024),
+            4,
+            || Ok((1_024, 1_024)),
+            |_, _| Ok(()),
+        )
+        .unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
         let message = error.to_string();
         assert!(message.contains("VANGUARD_MAX_CONNECTIONS"), "{message}");
@@ -229,11 +274,40 @@ mod tests {
     }
 
     #[test]
+    fn the_default_limit_is_lowered_to_fit_a_hard_limit_of_1024() {
+        // A host whose hard limit is 1,024: the default 1,024 clients need 1,088.
+        let descriptors = ensure_with(
+            ConnectionLimit::Default(1_024),
+            4,
+            || Ok((1_024, 1_024)),
+            |_, _| Ok(()),
+        )
+        .unwrap();
+        assert_eq!(descriptors.soft, 1_024);
+        assert_eq!(descriptors.max_connections, 960);
+        assert_eq!(descriptors.lowered_from, Some(1_024));
+        assert_eq!(descriptors.needed, needed(960, 4));
+    }
+
+    #[test]
+    fn the_default_limit_is_never_lowered_below_one_connection_per_worker() {
+        let error = ensure_with(
+            ConnectionLimit::Default(1_024),
+            8,
+            || Ok((70, 70)),
+            |_, _| Ok(()),
+        )
+        .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        assert!(error.to_string().contains("ulimit -n"), "{error}");
+    }
+
+    #[test]
     fn a_refused_raise_keeps_the_current_limit() {
         let reads = std::cell::Cell::new(0);
         let descriptors = ensure_with(
-            3_136,
-            100,
+            ConnectionLimit::Explicit(36),
+            1,
             || {
                 reads.set(reads.get() + 1);
                 Ok((256, u64::MAX))
