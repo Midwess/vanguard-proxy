@@ -14,6 +14,7 @@
 import http from 'node:http';
 import http2 from 'node:http2';
 import type net from 'node:net';
+import { Duplex } from 'node:stream';
 import { attachHello, type GatewayFacts, gatewayFacts, helloOf } from '../facts.js';
 import type { ConnectionHello, HelloVerifier } from '../hello.js';
 import type { Endpoint } from '../ip.js';
@@ -279,13 +280,20 @@ export async function serveH2c(
   });
   return start(verifier, server, connections, options, (socket, hello) => {
     attachHello(socket, hello);
+    // The native HTTP/2 reader skips bytes already in the socket's JavaScript buffer.
+    // Use a stream adapter when the listener read HTTP/2 bytes along with the hello.
+    const stream = socket.readableLength
+      ? Duplex.from({ readable: socket, writable: socket })
+      : socket;
     emitting = hello;
     try {
-      server.emit('connection', socket);
+      server.emit('connection', stream);
     } finally {
       emitting = undefined;
     }
-    socket.resume();
+    if (stream === socket) {
+      socket.resume();
+    }
   });
 }
 

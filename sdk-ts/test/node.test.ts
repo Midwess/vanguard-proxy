@@ -289,13 +289,14 @@ describe('serveH2c (HTTP/2 without TLS)', { skip }, () => {
     );
     const socket = net.connect({ port: server.address.port, host: '127.0.0.1' });
     await new Promise((resolve) => socket.once('connect', resolve));
-    socket.write(
-      await helloFor(
-        signer,
-        { address: socket.localAddress ?? '', port: socket.localPort ?? 0 },
-        { address: socket.remoteAddress ?? '', port: socket.remotePort ?? 0 },
-      ),
+    const hello = await helloFor(
+      signer,
+      { address: socket.localAddress ?? '', port: socket.localPort ?? 0 },
+      { address: socket.remoteAddress ?? '', port: socket.remotePort ?? 0 },
     );
+    // Exercise Node's handoff with the first HTTP/2 frames in the hello read.
+    if (runtime === 'node') socket.cork();
+    socket.write(hello);
     const session = http2.connect(`http://127.0.0.1:${server.address.port}`, {
       createConnection: () => socket,
     });
@@ -310,15 +311,20 @@ describe('serveH2c (HTTP/2 without TLS)', { skip }, () => {
         stream.on('end', () => resolve(body));
         stream.on('error', reject);
       });
-    assert.deepEqual(JSON.parse(await ask('/a')), {
-      path: '/a',
-      service: 'orders',
-      route: 'orders',
-    });
-    // A second stream on the same connection.
-    assert.equal(JSON.parse(await ask('/b')).path, '/b');
-    session.close();
-    await server.close();
+    try {
+      const first = ask('/a');
+      if (runtime === 'node') socket.uncork();
+      assert.deepEqual(JSON.parse(await first), {
+        path: '/a',
+        service: 'orders',
+        route: 'orders',
+      });
+      assert.equal(JSON.parse(await ask('/b')).path, '/b');
+    } finally {
+      session.destroy();
+      socket.destroy();
+      await server.close();
+    }
   });
 });
 
