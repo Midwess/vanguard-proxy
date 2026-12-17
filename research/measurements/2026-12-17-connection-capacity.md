@@ -133,10 +133,32 @@ Requests to one origin with more in flight than its pool kept idle (`/slow`, eac
 - **Churn above 64 requests in flight is gone with `max_idle_per_origin` 256** (`idle`): 333 new connections a second at 128 in flight and 922 at 256 become 0 and 5, each a TCP connect and a signed hello saved, and gateway CPU per request at that origin halves (156 → 84 µs, 177 → 84 µs; these per-request numbers include each worker wakeup at only 600–1,200 requests a second). Memory is unchanged: at 128 and 256 in flight the connections exist either way, open or reopened, and the idle trim closes them 500 ms after load falls. The pool's whole-worker allowance stays 256 idle connections, which the open-file limit already counts.
 - **Coalescing the hello with the first write** (`hello`) saves 4.3 µs of gateway CPU per new connection at 32 concurrent connections (35.7 against 39.9–40.1 µs, no overlap) and raises that worst case's throughput by 12%. At one connection, where the run is latency-bound, it is within spread.
 
+### Only idle connections against the pool total (re-run, macOS)
+
+A code review found that the pool counted HTTP/1.1 connections with a request in flight against the worker's 256: a connection goes back to the pool when its request is sent, so one busy origin filled the total and every other origin's connections were closed on return. `43ae200` counts only idle (ready) connections at the total, checked only there, and the trim brings idle connections back under 256 once in-flight ones finish. The churn phase was re-run for the affected case, one origin with 128 and 256 requests in flight, plus `mixed`: 256 in flight to the slow origin while 8 connections send to a second, fast origin.
+
+- **Not the setup above.** Containers were off limits for this re-run, so it ran natively on the macOS host (Apple M4 Pro, 12 cores, 48 GB, macOS 27.2.1) with the gateway, the load generator and both upstreams on loopback: rustc 1.100.0, workspace `release` profile, `aarch64-apple-darwin`, one worker, `VANGUARD_MAX_CONNECTIONS=1024`, PostgreSQL 18.1 on loopback. Builds: `base` = `02f7332` (in-flight connections count), `new` = `43ae200`, each from its own worktree and target directory. Script: `2026-12-17-pool-idle-total.py` (the `churn` phase ported to `ps` for CPU and RSS, with per-upstream connection counts). CPU comes from `ps -o time` (10 ms resolution, about 3 µs per request at these rates); compare the builds with each other, not with the Linux numbers above.
+- **Round 2 of `mixed` is excluded from the reading below**: in `base` it exhausted the host's ephemeral ports (`local_ports_exhausted`, 7,543 errors, 3,262 new fast-origin connections), and `new`, run right after it, met the ports still in `TIME_WAIT` (1,775 client errors, none in the gateway's log). Both are in the table's ranges.
+
+Three rounds, rotated order; `median (min–max)`; connections per second over the 5 s run.
+
+| Shape | Build | rps | New slow-origin connections per second | New fast-origin connections per second | CPU µs per request | RSS KB |
+|---|---|---|---|---|---|---|
+| `slow-128` | `base` | 614 | 0 | 0 | 65.10 (55.34–68.36) | 21,536 (20,352–22,592) |
+| | `new` | 614 | 0 | 0 | 58.59 (55.34–65.10) | 20,896 (20,560–22,544) |
+| `slow-256` | `base` | 1,229 | 6 (5.6–5.8) | 0 | 61.85 (52.08–68.36) | 27,488 (25,952–30,400) |
+| | `new` | 1,229 | 0 (0–0.2) | 0 | 60.22 (56.97–60.22) | 30,624 (29,552–30,624) |
+| `mixed` | `base` | 1,229 (1,229–2,714) + 38,424 (80–38,693) | 40 (4–40) | 0 (0–652) | 25.02 (24.85–245.53) | 24,272 (19,040–34,224) |
+| | `new` | 1,229 (1,208–1,229) + 36,637 (35,018–38,167) | 2 (0–4) | 0 (0–3) | 25.29 (25.23–26.04) | 28,976 (28,896–29,792) |
+
+- **The churn win holds:** one origin with 128 in flight opens no connections with either build, and with 256 in flight `new` opens 0–1 in 5 s against `base`'s 28–29 (the 5 a second of the Linux run): at 256 entries the in-flight ones no longer fill the total.
+- **Two origins no longer evict each other's connections:** in rounds 1 and 3 of `mixed`, `base` reopened 40 slow-origin connections a second, because the fast origin's 8 idle connections took 8 of the 256 the slow origin's in-flight connections already filled; `new` reopened at most 8 in 5 s (round 3) and kept the fast origin's connections (15 new in round 1's 5 s, 0 in round 3).
+- **CPU per request** is within spread in every shape. **RSS** after the run is 1–3 MB higher with `new` at 256 in flight: the connections stay open instead of being closed and reopened, and the trim closes them 500 ms after load falls.
+
 ## Conclusions
 
 - **Capacity:** an instance now serves `VANGUARD_MAX_CONNECTIONS` client connections, 1,024 by default, across its cleartext and HTTPS listeners; 4,096 were held open on one worker in every run without an error. It was 128 per listener.
 - **Memory per idle connection** is 12.4 KB (HTTP/1.1), 19.0 KB (HTTPS) and 25.3 KB (h2c), from 35.3, 41.8 and 29.5 KB: the request pipeline's state is no longer kept in every idle HTTP/1.1 connection, and HTTP/2 clients no longer pin upstream read buffers. What remains is mostly Hyper's, h2's and rustls's fixed buffers, which have no settings. An instance's memory is base (about 9.3 MB with one worker, 7.6 MB of it the binary) + 0.2–0.43 MB per worker + those amounts per open connection.
 - **CPU per request is unchanged** within spread on every forwarding path.
-- **Upstream churn:** one origin may now keep up to 256 idle connections per worker, which removed the 333–922 reconnects a second seen with 128–256 requests in flight; the hello now shares its connection's first write (4 µs less per new connection).
+- **Upstream churn:** one origin may now keep up to 256 idle connections per worker, which removed the 333–922 reconnects a second seen with 128–256 requests in flight, and only idle connections count against that 256, so a busy origin no longer makes another origin's connections close (40 reconnects a second to 0–2 in the macOS re-run); the hello now shares its connection's first write (4 µs less per new connection).
 - Rerun on a quiet Linux host with the load generator on another machine before quoting saturated throughput; memory and CPU per request are the robust results here.
