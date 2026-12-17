@@ -2,11 +2,14 @@
 
 mod body;
 mod calendar;
+#[cfg(test)]
+mod capacity_tests;
 mod client_ip;
 #[cfg(test)]
 mod client_ip_tests;
 #[cfg(test)]
 mod conformance;
+mod descriptors;
 #[cfg(test)]
 mod discovery_tests;
 #[cfg(test)]
@@ -61,6 +64,7 @@ fn main() -> io::Result<()> {
 
 fn serve_from_env() -> io::Result<()> {
     let config = ProxyConfig::from_env()?;
+    open_file_limit(&config)?;
     let instance = InstanceConfig::from_env()?;
     let database = DatabaseConfig::for_proxy()
         .map_err(|_| io::Error::other("invalid proxy database configuration"))?;
@@ -87,6 +91,23 @@ fn serve_from_env() -> io::Result<()> {
         })
 }
 
+/// Raises the open-file limit to what the connection limit needs, or stops when the hard
+/// limit cannot hold the client connections.
+fn open_file_limit(config: &ProxyConfig) -> io::Result<()> {
+    let connections = config.max_connections.get();
+    let workers = config.proxy_workers.get();
+    let limits = descriptors::ensure(
+        descriptors::needed(connections, workers),
+        descriptors::minimum(connections),
+    )?;
+    if limits.soft < limits.needed {
+        log::warn!(event = "gateway.open_file_limit", soft = limits.soft, hard = limits.hard, needed = limits.needed, max_connections = connections; "the open-file limit covers the client connections but not an upstream connection for each; raise the hard limit (ulimit -n) or lower VANGUARD_MAX_CONNECTIONS");
+    } else if limits.soft != limits.previous {
+        log::info!(event = "gateway.open_file_limit", soft = limits.soft, previous = limits.previous, hard = limits.hard, max_connections = connections; "raised the open-file limit for the connection limit");
+    }
+    Ok(())
+}
+
 /// Every listener is bound before any begins serving requests.
 struct Gateway {
     proxy: StdListener,
@@ -99,6 +120,8 @@ struct Gateway {
     /// This instance's row in the proxy instance registry, when it registers.
     registry: Option<Registry>,
     workers: usize,
+    /// Client connections across the proxy listeners (`VANGUARD_MAX_CONNECTIONS`).
+    max_connections: std::num::NonZeroUsize,
 }
 
 /// The bound HTTPS socket, the TLS configuration built from validated certificates, and
@@ -141,6 +164,7 @@ impl Gateway {
                 None => None,
             },
             workers: config.proxy_workers.get(),
+            max_connections: config.max_connections,
             registry: None,
         })
     }
@@ -189,9 +213,9 @@ impl Gateway {
         let proxy = self.proxy_addr()?;
         let admin = self.admin_addr()?;
         if let Some(admin) = admin {
-            log::info!(event = "gateway.start", proxy_addr:% = proxy, admin_addr:% = admin, workers = self.workers; "gateway listeners bound");
+            log::info!(event = "gateway.start", proxy_addr:% = proxy, admin_addr:% = admin, workers = self.workers, max_connections = self.max_connections.get(); "gateway listeners bound");
         } else {
-            log::info!(event = "gateway.start", proxy_addr:% = proxy, workers = self.workers; "proxy listener bound (admin disabled)");
+            log::info!(event = "gateway.start", proxy_addr:% = proxy, workers = self.workers, max_connections = self.max_connections.get(); "proxy listener bound (admin disabled)");
         }
         // Unset `VANGUARD_PROXY_WORKERS` follows this count; without a cgroup CPU quota a
         // container reports the host's CPUs.
@@ -249,6 +273,7 @@ impl Gateway {
                     worker::WorkerSettings {
                         upstream_tls: self.upstream_tls,
                         trusted_proxies: self.trusted_proxies,
+                        max_connections: self.max_connections,
                     },
                     self.workers,
                     worker::Updates {

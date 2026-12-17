@@ -39,7 +39,8 @@ vanguard-postgres = { path = "../libs/postgres" }
 webpki-roots = "1"
 webpki = { package = "rustls-webpki", version = "0.103", default-features = false, features = ["ring", "std"] }
 
-[target.'cfg(all(target_os = "linux", target_env = "gnu"))'.dependencies]
+# `getrlimit`/`setrlimit` for the open-file limit; `malloc_trim` on glibc.
+[target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
 [dev-dependencies]

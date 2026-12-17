@@ -7,7 +7,7 @@ use crate::{
     upstream::{dns::AddressBook, tls::UpstreamTls},
 };
 use futures_util::{StreamExt, stream::FuturesUnordered};
-use std::{io, net::TcpListener as StdListener, rc::Rc, sync::Arc, thread};
+use std::{io, net::TcpListener as StdListener, num::NonZeroUsize, rc::Rc, sync::Arc, thread};
 use tokio::{
     net::TcpListener,
     sync::{oneshot, watch},
@@ -15,6 +15,7 @@ use tokio::{
 };
 use tokio_util::sync::CancellationToken;
 use vanguard_config::TrustedProxies;
+use vanguard_connection::listener::ConnectionBudget;
 
 /// Immutable settings every worker shares.
 #[derive(Clone)]
@@ -23,6 +24,9 @@ pub struct WorkerSettings {
     pub upstream_tls: Arc<UpstreamTls>,
     /// Proxies whose `X-Forwarded-For` names the client (`VANGUARD_TRUSTED_IPS`).
     pub trusted_proxies: Arc<TrustedProxies>,
+    /// Client connections the instance holds open at once (`VANGUARD_MAX_CONNECTIONS`),
+    /// across its listeners, divided among the workers.
+    pub max_connections: NonZeroUsize,
 }
 
 /// Configuration each worker follows: routing snapshots and resolved replica addresses.
@@ -62,8 +66,8 @@ impl Workers {
         updates: Updates,
         stop: &CancellationToken,
     ) -> io::Result<()> {
-        let budget = http::MAX_CONNECTIONS;
-        if !(1..=budget).contains(&count) {
+        let limit = settings.max_connections.get();
+        if !(1..=limit).contains(&count) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "invalid proxy worker count",
@@ -75,7 +79,7 @@ impl Workers {
             let settings = settings.clone();
             let updates = updates.clone();
             let stop = stop.clone();
-            let limit = budget / count + usize::from(index < budget % count);
+            let limit = worker_share(limit, count, index);
             let (done, result) = oneshot::channel();
             thread::Builder::new()
                 .name(format!("vanguard-proxy-{index}"))
@@ -107,6 +111,12 @@ impl Workers {
     }
 }
 
+/// Worker `index`'s part of an instance limit divided among `count` workers: equal parts,
+/// the first workers taking one more each until the remainder is used.
+fn worker_share(limit: usize, count: usize, index: usize) -> usize {
+    limit / count + usize::from(index < limit % count)
+}
+
 fn run(
     socket: StdListener,
     https: Option<HttpsListener>,
@@ -133,20 +143,21 @@ fn run(
                 .with_trusted_proxies(settings.trusted_proxies),
         );
         log::debug!(event = "proxy.worker_started", worker = thread::current().name().unwrap_or("proxy"), connection_limit = limit; "proxy worker started");
+        // Both listeners count against the worker's one share of the instance limit.
+        let budget = ConnectionBudget::new(limit);
         let cleartext = http::serve(
             socket,
             stop.clone(),
             Rc::clone(&pipeline),
-            limit,
+            Rc::clone(&budget),
             http::Transport::Cleartext,
         );
-        // The HTTPS listener has its own connection budget of the same size.
         let tls_stop = stop.clone();
         let tls = async move {
             match https {
                 Some((socket, configs)) => {
                     let transport = http::Transport::Tls(configs);
-                    http::serve(socket, tls_stop, pipeline, limit, transport).await
+                    http::serve(socket, tls_stop, pipeline, budget, transport).await
                 }
                 None => Ok(()),
             }
@@ -164,4 +175,30 @@ fn run(
             _ = async { tokio::select! { () = follow => {}, () = maintain => {} } } => serve.await,
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::worker_share;
+
+    fn shares(limit: usize, count: usize) -> Vec<usize> {
+        (0..count)
+            .map(|index| worker_share(limit, count, index))
+            .collect()
+    }
+
+    #[test]
+    fn the_instance_limit_is_divided_among_the_workers() {
+        assert_eq!(shares(1_024, 1), [1_024]);
+        assert_eq!(shares(1_024, 4), [256; 4]);
+        assert_eq!(shares(1_024, 3), [342, 341, 341]);
+        assert_eq!(shares(10, 4), [3, 3, 2, 2]);
+        assert_eq!(shares(32, 32), [1; 32]);
+        for (limit, count) in [(1_024, 12), (4_096, 32), (33, 32), (1, 1), (1 << 20, 7)] {
+            let shares = shares(limit, count);
+            assert_eq!(shares.iter().sum::<usize>(), limit, "{limit} / {count}");
+            assert!(shares.iter().all(|&share| share >= 1));
+            assert!(shares.iter().max().unwrap() - shares.iter().min().unwrap() <= 1);
+        }
+    }
 }

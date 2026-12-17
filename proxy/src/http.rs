@@ -16,9 +16,8 @@ use std::{
 use tokio::{net::TcpListener, sync::watch};
 use tokio_rustls::TlsAcceptor;
 use tokio_util::sync::CancellationToken;
-use vanguard_connection::listener;
+use vanguard_connection::listener::{self, ConnectionBudget};
 
-pub(super) const MAX_CONNECTIONS: usize = 128;
 /// A client that has not finished its TLS handshake by then is disconnected, like one that
 /// is slow to send its request head.
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -44,14 +43,14 @@ pub async fn serve(
     socket: TcpListener,
     stop: CancellationToken,
     pipeline: Rc<RequestPipeline>,
-    limit: usize,
+    budget: Rc<ConnectionBudget>,
     transport: Transport,
 ) -> io::Result<()> {
     let builder = Rc::new(builder());
     let shutdown = stop.clone();
     let transport = Rc::new(transport);
 
-    listener::serve(socket, stop, limit, move |stream, peer| {
+    listener::serve(socket, stop, budget, move |stream, peer| {
         let builder = Rc::clone(&builder);
         let shutdown = shutdown.clone();
         let pipeline = Rc::clone(&pipeline);

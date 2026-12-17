@@ -82,7 +82,8 @@ pub async fn serve_with(
         .map_err(|_| io::Error::other("could not initialize the admin service"))?;
     let service = Rc::new(service);
 
-    let served = listener::serve(socket, stop, MAX_CONNECTIONS, move |stream, peer| {
+    let budget = listener::ConnectionBudget::new(MAX_CONNECTIONS);
+    let served = listener::serve(socket, stop, budget, move |stream, peer| {
         let service = Rc::clone(&service);
         async move {
             if let Err(error) = service.call((stream, Some(peer))).await {
