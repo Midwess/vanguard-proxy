@@ -207,6 +207,46 @@ describe('key generations', () => {
     assert.equal(source.fetches, 1);
   });
 
+  test('concurrent hellos of a new generation all wait for one fetch', async () => {
+    const first = await TestSigner.rfc8032();
+    const rotated = await TestSigner.generate(2);
+    const source = new FakeKeys([first.published(), rotated.published()]);
+    source.delayMs = 50;
+    const verifier = ordersVerifier({ source });
+    const hello = await rotated.hello();
+    const results = await Promise.all(
+      Array.from({ length: 50 }, () => verifier.verify(hello, VANGUARD, REPLICA)),
+    );
+    assert.deepEqual(
+      results.map((result) => result.keyGeneration),
+      Array.from({ length: 50 }, () => 2),
+    );
+    assert.equal(source.fetches, 1);
+  });
+
+  test('a bogus generation does not delay a real rotation', async () => {
+    const first = await TestSigner.rfc8032();
+    const source = new FakeKeys([first.published()]);
+    const verifier = ordersVerifier({ source });
+    // Any peer can name a generation; one newer than any known is fetched once.
+    const bogus = await (await TestSigner.generate(999)).hello();
+    await refused(verifier.verify(bogus, VANGUARD, REPLICA), 'unknown_key');
+    assert.equal(source.fetches, 1);
+    // Again within the interval: not fetched again.
+    await refused(verifier.verify(bogus, VANGUARD, REPLICA), 'unknown_key');
+    assert.equal(source.fetches, 1);
+    // A generation no newer than the newest known is never fetched.
+    const older = await (await TestSigner.generate(0)).hello();
+    await refused(verifier.verify(older, VANGUARD, REPLICA), 'unknown_key');
+    assert.equal(source.fetches, 1);
+    // The gateway rotates: the new generation is fetched at once and accepted.
+    const rotated = await TestSigner.generate(2);
+    source.keys = [first.published(), rotated.published()];
+    const hello = await verifier.verify(await rotated.hello(), VANGUARD, REPLICA);
+    assert.equal(hello.keyGeneration, 2);
+    assert.equal(source.fetches, 2);
+  });
+
   test('published keys must be 32-byte ed25519 keys of a positive generation', () => {
     const good = {
       generation: 1,

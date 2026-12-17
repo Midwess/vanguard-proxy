@@ -288,8 +288,9 @@ gateway-wide key published by `GET /signing-keys` and in the registration respon
 
 Before any HTTP byte, the SDK reads exactly the preamble (at most 1,024 bytes, within 3 s)
 and keeps the connection only when, in this order: it is a PROXY v2 header with exactly one
-hello TLV; the key generation is known (an unknown one triggers one key refetch, at most
-every 30 s); the signature verifies; the signing time is within 30 s of the local clock; the
+hello TLV; the key generation is known (one newer than every known key is fetched from admin, one
+fetch at a time that concurrent hellos wait for; an older one never is, and one a fetch did
+not bring is not fetched again for 30 s); the signature verifies; the signing time is within 30 s of the local clock; the
 service version is one this instance registered; the replica ID is its own; the source is
 the TCP peer; and the destination is the address the connection arrived at. Anything else
 gets a refusal and no HTTP answer, is closed, counted (`server.refused`), and logged at most

@@ -20,7 +20,7 @@
 //!
 //! [`HelloVerifier::accept`] reads at most [`MAX_HELLO_BYTES`] within its timeout
 //! ([`HELLO_TIMEOUT`] by default), and accepts the connection only when the signature
-//! verifies with a published key (refetched once when the generation is unknown), the
+//! verifies with a published key (fetched when the generation is newer than any known), the
 //! service version and replica ID are this replica's, the source is the TCP peer, the
 //! destination is the address the connection arrived at, and the signing time is within
 //! [`HELLO_WINDOW`] of the local clock. Anything else refuses the connection before a byte

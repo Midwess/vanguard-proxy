@@ -309,6 +309,83 @@ async fn an_unknown_generation_is_accepted_after_one_key_refetch() {
     assert_eq!(admin.key_requests(), 1);
 }
 
+/// A hello signed by `signer` for `orders@1.8.0` replica `orders-7f9c` from `source`.
+fn verify_from(
+    verifier: &HelloVerifier,
+    signer: &TestSigner,
+    source: SocketAddr,
+) -> impl Future<Output = Result<ConnectionHello, vanguard_sdk::HelloError>> + 'static {
+    let destination = SocketAddr::from(([10, 0, 0, 9], 8080));
+    let hello = signer.hello(
+        source,
+        destination,
+        "orders@1.8.0",
+        "orders-7f9c",
+        unix_now(),
+    );
+    let verifier = verifier.clone();
+    async move { verifier.verify(&hello, source, destination).await }
+}
+
+#[tokio::test]
+async fn concurrent_hellos_of_a_new_generation_all_wait_for_one_fetch() {
+    let first = TestSigner::rfc8032();
+    let second = TestSigner::generate(2);
+    let admin = SigningAdmin::start(vec![first.published()]).await;
+    let verifier = orders(&admin).await;
+    *admin.state.keys.lock().unwrap() = vec![first.published(), second.published()];
+    admin
+        .state
+        .delay_ms
+        .store(100, std::sync::atomic::Ordering::SeqCst);
+    let checks: Vec<_> = (0..50u16)
+        .map(|index| {
+            let source = SocketAddr::from(([10, 0, 0, 5], 40_000 + index));
+            tokio::spawn(verify_from(&verifier, &second, source))
+        })
+        .collect();
+    for (index, check) in checks.into_iter().enumerate() {
+        let hello = check.await.unwrap();
+        assert_eq!(
+            hello.map(|hello| hello.key_generation()),
+            Ok(2),
+            "hello {index}"
+        );
+    }
+    assert_eq!(admin.key_requests(), 1);
+}
+
+#[tokio::test]
+async fn a_bogus_generation_does_not_delay_a_real_rotation() {
+    let first = TestSigner::rfc8032();
+    let admin = SigningAdmin::start(vec![first.published()]).await;
+    let verifier = orders(&admin).await;
+    let source = SocketAddr::from(([10, 0, 0, 5], 40_000));
+    // Any peer can name a generation; one newer than any known is fetched once.
+    let bogus = TestSigner::generate(999);
+    assert_eq!(
+        verify_from(&verifier, &bogus, source).await.unwrap_err(),
+        vanguard_sdk::HelloError::UnknownKey(999)
+    );
+    assert_eq!(admin.key_requests(), 1);
+    // Again within the interval: not fetched again.
+    verify_from(&verifier, &bogus, source).await.unwrap_err();
+    assert_eq!(admin.key_requests(), 1);
+    // A generation no newer than the newest known is never fetched.
+    let older = TestSigner::generate(0);
+    assert_eq!(
+        verify_from(&verifier, &older, source).await.unwrap_err(),
+        vanguard_sdk::HelloError::UnknownKey(0)
+    );
+    assert_eq!(admin.key_requests(), 1);
+    // The gateway rotates: the new generation is fetched at once and accepted.
+    let second = TestSigner::generate(2);
+    *admin.state.keys.lock().unwrap() = vec![first.published(), second.published()];
+    let hello = verify_from(&verifier, &second, source).await.unwrap();
+    assert_eq!(hello.key_generation(), 2);
+    assert_eq!(admin.key_requests(), 2);
+}
+
 #[tokio::test]
 async fn shutdown_stops_accepting_and_returns_once_connections_close() {
     let signer = TestSigner::rfc8032();

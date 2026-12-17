@@ -214,11 +214,16 @@ export function registration(
 /** A key source that counts fetches and answers with `keys`, or fails when it is undefined. */
 export class FakeKeys implements SigningKeySource {
   fetches = 0;
+  /** How long each fetch takes. */
+  delayMs = 0;
 
   constructor(public keys: GatewayPublicKey[] | undefined = undefined) {}
 
   async signingKeys(): Promise<GatewayPublicKey[]> {
     this.fetches += 1;
+    if (this.delayMs > 0) {
+      await sleep(this.delayMs);
+    }
     if (!this.keys) {
       throw new Error('admin is unreachable');
     }
