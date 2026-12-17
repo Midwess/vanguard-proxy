@@ -8,7 +8,7 @@ Since `proxy-workers-per-core`, a gateway starts one worker per CPU. A connectio
 
 - Every worker accepts from a clone of one listening socket (`proxy/src/worker.rs`, `Workers::start`) and keeps accepting while connections are queued and it is under its share of the connection budget (`libs/connection/src/listener.rs`, `serve_from`). The kernel wakes the waiting workers and the first one to run takes what is queued.
 - `research/measurements/2026-12-17-cost-budget.md`, "Scaling" (Linux aarch64, release, 6 runs of each case): with 16 h2c connections, 2 to 6 of 8 workers served no request in every run, and 1 or 2 of 4 workers in several runs. With 64 HTTP/1.1 connections and 8 workers, the least busy worker used 0–60% of a core while the busiest used 84–96%.
-- The per-worker share of the connection budget (`http::MAX_CONNECTIONS` 128 divided by the worker count) bounds the imbalance once connections exceed a worker's share, for example 16 per worker at 8 workers, 4 at 32.
+- The per-worker share of the instance's connection limit (`VANGUARD_MAX_CONNECTIONS`, 1,024 by default, divided by the worker count; `proxy/src/worker.rs`, `worker_share`) bounds the imbalance once connections exceed a worker's share, for example 128 per worker at 8 workers, 32 at 32. A worker at its share stops accepting, so the others take the queued connections and the instance still reaches its whole limit. Until 2026-12-17 the budget was 128 per listener, 16 per worker at 8 workers.
 - Kong (nginx) has the same accept pattern by default and offers `reuseport` on its listen directives to let the kernel spread new connections.
 
 ## Open Questions
