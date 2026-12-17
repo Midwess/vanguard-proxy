@@ -96,11 +96,13 @@ pub struct PoolLimits {
 impl Default for PoolLimits {
     fn default() -> Self {
         // Enough idle connections for the concurrency one origin sees, so a busy origin
-        // does not close and reopen connections every cycle (which exhausts local ports).
-        // The idle trim releases them within a second after load falls, so their memory
-        // is back before the one-second post-burst sample (2026-12-15-memory.md).
+        // does not close and reopen connections every cycle (which exhausts local ports and
+        // signs a hello for each). An origin may use the whole worker's allowance: at 64,
+        // 128 requests in flight to one origin opened 333 connections a second and 256
+        // opened 922 (2026-12-17-connection-capacity.md). The idle trim releases them
+        // within a second after load falls (2026-12-15-memory.md).
         Self {
-            max_idle_per_origin: 64,
+            max_idle_per_origin: 256,
             max_idle_total: 256,
             idle_timeout: Duration::from_millis(500),
             retain_timeout: Duration::from_secs(30),
@@ -516,6 +518,35 @@ mod tests {
                     2,
                     "extra connections stayed open"
                 );
+            })
+            .await;
+    }
+
+    #[tokio::test]
+    async fn a_busy_origin_keeps_a_connection_for_each_request_it_had_in_flight() {
+        LocalSet::new()
+            .run_until(async {
+                let upstream = TestUpstream::start(Speaks::Http1, Duration::from_millis(50)).await;
+                let pool = Rc::new(RefCell::new(Pool::default()));
+                let origin = origin(&upstream, Protocol::Http1);
+                // Two waves of 128 concurrent requests, more than the 64 a busy origin
+                // used to keep: the second wave reuses every connection of the first.
+                for _ in 0..2 {
+                    let sends: Vec<_> = (0..128)
+                        .map(|_| {
+                            let pool = Rc::clone(&pool);
+                            tokio::task::spawn_local(
+                                async move { send(&pool, origin, false).await },
+                            )
+                        })
+                        .collect();
+                    for send in sends {
+                        send.await.unwrap();
+                    }
+                    settle().await;
+                }
+                assert_eq!(upstream.observed.accepted.get(), 128);
+                assert_eq!(pool.borrow().idle(origin), 128);
             })
             .await;
     }
