@@ -225,10 +225,11 @@ pub async fn connect(
     })
 }
 
-/// Sends the request on `connection` and waits for the response head. From here on the
-/// upstream may have received request bytes, so only [`ForwardError::HelloRefused`] is
-/// retried: the replica refused the connection's hello and read nothing. Vanguard's
-/// headers are the last change to its head.
+/// Sends the request on `connection` to `target`, the path and query
+/// [`upstream_target`] computed for the replica, and waits for the response head. From
+/// here on the upstream may have received request bytes, so only
+/// [`ForwardError::HelloRefused`] is retried: the replica refused the connection's hello
+/// and read nothing. Vanguard's headers are the last change to its head.
 #[allow(clippy::too_many_arguments)]
 pub async fn send(
     pool: &RefCell<Pool>,
@@ -236,25 +237,30 @@ pub async fn send(
     route: &SelectedRoute,
     replica: &Replica,
     parts: request::Parts,
+    target: String,
     rewrite: &UpstreamRewrite,
     body: RequestBody,
     facts: GatewayFacts<'_>,
 ) -> Result<Response<ReadTimeout>, ForwardError> {
-    let Connection {
-        origin, mut sender, ..
-    } = connection;
+    let Connection { origin, mut sender } = connection;
     let answer = Arc::clone(&sender.answer);
-    let request =
-        match upstream_request(route, replica, origin.protocol, parts, rewrite, body, facts) {
-            Ok(request) => request,
-            Err(error) => {
-                // Nothing was sent, so the connection stays usable.
-                if matches!(error, ForwardError::ReservedPath) {
-                    pool.borrow_mut().checkin(origin, sender, Instant::now());
-                }
-                return Err(error);
-            }
-        };
+    let request = match upstream_request(
+        route,
+        replica,
+        origin.protocol,
+        parts,
+        target,
+        rewrite,
+        body,
+        facts,
+    ) {
+        Ok(request) => request,
+        Err(error) => {
+            // Nothing was sent, so the connection stays usable.
+            pool.borrow_mut().checkin(origin, sender, Instant::now());
+            return Err(error);
+        }
+    };
     let upgrading = is_websocket_upgrade(request.version(), request.headers());
     let read_timeout = millis(route.matched().service.read_timeout_ms);
     let response = sender.sender.send(request);
@@ -348,24 +354,22 @@ fn millis(value: i32) -> Duration {
     Duration::from_millis(u64::try_from(value).unwrap_or(1))
 }
 
-/// Rewrites the client's head for the replica: path, authority, and protocol version.
-/// A plugin's `rewrite` replaces the computed path or authority. Sets Vanguard's headers
-/// last.
-fn upstream_request(
+/// The path and query the request goes to on `replica`: the client's `uri` with the
+/// route's prefix stripped behind the replica's base path, or a plugin's rewritten path.
+/// [`ForwardError::ReservedPath`] when that path is under `/_vanguard/`, which no replica
+/// is ever dialed for.
+pub fn upstream_target(
     route: &SelectedRoute,
     replica: &Replica,
-    protocol: Protocol,
-    mut parts: request::Parts,
+    uri: &Uri,
     rewrite: &UpstreamRewrite,
-    body: RequestBody,
-    facts: GatewayFacts<'_>,
-) -> Result<Request<RequestBody>, ForwardError> {
+) -> Result<String, ForwardError> {
     let matched = route.matched();
-    let query = parts.uri.query();
+    let query = uri.query();
     let mut target = match &rewrite.path {
         Some(path) => String::with_capacity(path.len() + query.map_or(0, str::len) + 1) + path,
         None => {
-            let path = parts.uri.path();
+            let path = uri.path();
             let remaining = match matched.strip {
                 Some(prefix) => path.strip_prefix(prefix).unwrap_or(path),
                 None => path,
@@ -388,7 +392,24 @@ fn upstream_request(
         target.push('?');
         target.push_str(query);
     }
+    Ok(target)
+}
 
+/// Rewrites the client's head for the replica: the path and query `target`, the
+/// authority, and the protocol version. A plugin's `rewrite` replaces the authority. Sets
+/// Vanguard's headers last.
+#[allow(clippy::too_many_arguments)]
+fn upstream_request(
+    route: &SelectedRoute,
+    replica: &Replica,
+    protocol: Protocol,
+    mut parts: request::Parts,
+    target: String,
+    rewrite: &UpstreamRewrite,
+    body: RequestBody,
+    facts: GatewayFacts<'_>,
+) -> Result<Request<RequestBody>, ForwardError> {
+    let matched = route.matched();
     let authority = match &rewrite.host {
         Some(host) => {
             Authority::try_from(host.as_bytes()).map_err(|_| ForwardError::InvalidTarget)?

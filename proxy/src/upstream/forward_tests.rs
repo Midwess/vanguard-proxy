@@ -1299,6 +1299,32 @@ mod reserved_path {
     }
 
     #[tokio::test]
+    async fn the_reserved_path_is_refused_without_dialing_a_replica() {
+        LocalSet::new()
+            .run_until(async {
+                // A replica that is down: dialing it would answer 502.
+                let down = std::net::TcpListener::bind("127.0.0.1:0")
+                    .unwrap()
+                    .local_addr()
+                    .unwrap();
+                // A replica that counts the connections it is dialed with.
+                let (counting, accepted) = super::super::testing::refusing_hellos().await;
+                for url in [format!("http://{down}/"), format!("http://{counting}/")] {
+                    let gateway = Setup {
+                        path_prefix: "/".into(),
+                        ..Setup::to(url.clone())
+                    }
+                    .gateway();
+                    let reply = send(&gateway, get("/_vanguard/middleware/auth")).await;
+                    assert_eq!(reply.status, StatusCode::NOT_FOUND, "{url}: {}", reply.body);
+                    assert_eq!(reply.body, not_found(), "{url}");
+                }
+                assert_eq!(accepted.get(), 0, "a replica was dialed");
+            })
+            .await;
+    }
+
+    #[tokio::test]
     async fn a_catch_all_route_never_forwards_the_reserved_path() {
         LocalSet::new()
             .run_until(async {

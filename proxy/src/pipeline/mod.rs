@@ -294,8 +294,27 @@ impl RequestPipeline {
         let mut outgoing: Option<(request::Parts, UpstreamRewrite)> = None;
         let mut body = body;
         loop {
-            let connection = loop {
+            let (connection, path) = loop {
                 let (replica, address) = target;
+                // The final path, checked before dialing: a reserved one is refused for
+                // every replica without a connection.
+                let path = match &outgoing {
+                    Some((parts, rewrite)) => forward::upstream_target(
+                        &route,
+                        route.replica(replica),
+                        &parts.uri,
+                        rewrite,
+                    ),
+                    None => match exchange.read::<RequestHead>() {
+                        Ok(head) => forward::upstream_target(
+                            &route,
+                            route.replica(replica),
+                            &head.parts.uri,
+                            &head.rewrite,
+                        ),
+                        Err(_) => Err(ForwardError::InvalidTarget),
+                    },
+                }?;
                 if let Ok(mut timings) = exchange.write::<RequestTimings>() {
                     timings.attempt_started(Instant::now());
                 }
@@ -309,7 +328,7 @@ impl RequestPipeline {
                 )
                 .await
                 {
-                    Ok(connection) => break connection,
+                    Ok(connection) => break (connection, path),
                     Err(failure) => failure,
                 };
                 // Running out of local ports says nothing about the upstream's health.
@@ -358,6 +377,7 @@ impl RequestPipeline {
                 &route,
                 route.replica(replica),
                 parts,
+                path,
                 &rewrite,
                 body,
                 facts,
