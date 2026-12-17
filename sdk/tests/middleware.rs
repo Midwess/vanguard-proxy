@@ -230,6 +230,22 @@ async fn a_layer_response_short_circuits_even_when_it_is_2xx() {
 }
 
 #[tokio::test]
+async fn a_short_circuit_body_over_48_kib_is_cut_to_48_kib() {
+    let early = middleware::from_fn(|_: Request, _: Next| async {
+        let body = [vec![b'a'; 40 * 1024], vec![b'b'; 40 * 1024]].concat();
+        (StatusCode::FORBIDDEN, body).into_response()
+    });
+    let router = callback(&verifier().await, ServiceBuilder::new().layer(early));
+    let (_, decision) = decision(router, &metadata()).await;
+    assert_eq!(decision["decision"], "respond");
+    assert_eq!(decision["status"], 403);
+    let body = decision["body"].as_str().unwrap();
+    assert_eq!(body.len(), 48 * 1024);
+    assert_eq!(body[..40 * 1024], "a".repeat(40 * 1024));
+    assert_eq!(body[40 * 1024..], "b".repeat(8 * 1024));
+}
+
+#[tokio::test]
 async fn a_rejecting_layer_responds_with_its_status() {
     let mut rejected = metadata();
     rejected["headers"]["authorization"] = json!(["Bearer bad"]);

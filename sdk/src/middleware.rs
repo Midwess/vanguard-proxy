@@ -213,11 +213,26 @@ async fn decide(original: &HeaderMap, response: Response) -> Value {
     }
     let status = response.status().as_u16();
     let headers = header_object(response.headers());
-    let body = to_bytes(response.into_body(), MAX_RESPONSE_BYTES)
-        .await
-        .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
-        .unwrap_or_default();
+    let body = body_prefix(response.into_body(), MAX_RESPONSE_BYTES).await;
+    let body = String::from_utf8_lossy(&body).into_owned();
     json!({"decision": "respond", "status": status, "headers": headers, "body": body})
+}
+
+/// The first `limit` bytes of `body`; the rest is not read. A body that fails partway
+/// gives what arrived before the failure.
+async fn body_prefix(mut body: Body, limit: usize) -> Vec<u8> {
+    use http_body_util::BodyExt;
+    let mut prefix = Vec::new();
+    while prefix.len() < limit {
+        let Some(Ok(frame)) = body.frame().await else {
+            break;
+        };
+        if let Ok(data) = frame.into_data() {
+            let take = data.len().min(limit - prefix.len());
+            prefix.extend_from_slice(&data[..take]);
+        }
+    }
+    prefix
 }
 
 /// Headers the layers added or changed (all their values), and headers they removed.
