@@ -24,7 +24,7 @@ pub use phase::Phase;
 use crate::{
     body::{Completion, OpenExchange, RequestBody, ResponseBody},
     client_ip,
-    routing::Router,
+    routing::{ReplicaIndex, Router},
     tunnel::UpstreamUpgrade,
     upstream::{
         forward::{self, ForwardError},
@@ -39,13 +39,13 @@ use crate::{
 };
 use exchange::{
     Answer, LocalReply, LocalResponse, MatchedRoute, Outcome, PluginState, RequestHead, RequestIds,
-    RequestTimings, ResponseHead, Termination, UpstreamTarget,
+    RequestTimings, ResponseHead, Termination, UpstreamRewrite, UpstreamTarget,
 };
 use futures_util::FutureExt;
 use http_body_util::Full;
-use hyper::{Method, Request, Response, StatusCode};
+use hyper::{Method, Request, Response, StatusCode, http::request};
 use sec::{Components, Orchestrator};
-use std::{cell::RefCell, mem, rc::Rc, sync::Arc, time::Instant};
+use std::{cell::RefCell, mem, net::SocketAddr, rc::Rc, sync::Arc, time::Instant};
 use vanguard_config::TrustedProxies;
 
 /// The built-in schedule. Handler order within a phase follows Kong plugin priorities.
@@ -286,94 +286,142 @@ impl RequestPipeline {
         };
         let retries = u16::try_from(route.matched().service.retries).unwrap_or(0);
         let mut attempt = 0;
-        let connection = loop {
-            let (replica, address) = target;
-            if let Ok(mut timings) = exchange.write::<RequestTimings>() {
-                timings.attempt_started(Instant::now());
-            }
-            let failure = match forward::connect(
-                &pool,
-                &upstream_tls,
-                &route,
-                route.replica(replica),
-                address,
-                key,
-            )
-            .await
-            {
-                Ok(connection) => break connection,
-                Err(failure) => failure,
-            };
-            // Running out of local ports says nothing about the upstream's health.
-            if !matches!(&failure, ForwardError::Connect(error) if error.kind() == std::io::ErrorKind::AddrNotAvailable)
-            {
-                health.borrow_mut().record_failure(address);
-            }
-            let matched = route.matched();
-            ::log::warn!(event = "proxy.upstream_connect_failed", service = matched.service.name.as_str(), route = matched.route, address:% = address, attempt = attempt, category = failure.category(), error:% = failure; "could not connect to upstream replica");
-            if !failure.before_sending() || attempt >= retries {
-                return Err(failure);
-            }
-            attempt += 1;
-            // Nothing was sent: let Balance choose again without this address.
-            if let Ok(mut current) = exchange.write::<UpstreamTarget>() {
-                current.reject_current();
-            }
-            if self
-                .schedule
-                .dispatch(&Phase::Balance, exchange, world)
+        // The request as the client sent it, taken from the exchange on the first send.
+        let mut outgoing: Option<(request::Parts, UpstreamRewrite)> = None;
+        let mut body = body;
+        loop {
+            let connection = loop {
+                let (replica, address) = target;
+                if let Ok(mut timings) = exchange.write::<RequestTimings>() {
+                    timings.attempt_started(Instant::now());
+                }
+                let failure = match forward::connect(
+                    &pool,
+                    &upstream_tls,
+                    &route,
+                    route.replica(replica),
+                    address,
+                    key,
+                )
                 .await
-                .is_err()
-            {
-                return Err(failure);
-            }
-            let next = exchange.read::<UpstreamTarget>().ok().and_then(|t| t.get());
-            match next {
-                Some(next) => target = next,
-                None => {
-                    // No candidate is left; the last connect failure decides the status.
-                    if let Ok(mut local) = exchange.write::<LocalResponse>() {
-                        local.take();
-                    }
+                {
+                    Ok(connection) => break connection,
+                    Err(failure) => failure,
+                };
+                // Running out of local ports says nothing about the upstream's health.
+                if !matches!(&failure, ForwardError::Connect(error) if error.kind() == std::io::ErrorKind::AddrNotAvailable)
+                {
+                    health.borrow_mut().record_failure(address);
+                }
+                let matched = route.matched();
+                ::log::warn!(event = "proxy.upstream_connect_failed", service = matched.service.name.as_str(), route = matched.route, address:% = address, attempt = attempt, category = failure.category(), error:% = failure; "could not connect to upstream replica");
+                if !failure.before_sending() || attempt >= retries {
                     return Err(failure);
                 }
-            }
-        };
-        let (parts, rewrite, facts) = match exchange.write::<RequestHead>() {
-            Ok(mut head) => {
-                let facts = GatewayFacts {
+                attempt += 1;
+                target = self.next_target(exchange, world, failure).await?;
+            };
+            let (parts, rewrite) = match outgoing.take() {
+                Some(outgoing) => outgoing,
+                None => match exchange.write::<RequestHead>() {
+                    Ok(mut head) => (head.take_parts(), std::mem::take(&mut head.rewrite)),
+                    Err(_) => return Err(ForwardError::InvalidTarget),
+                },
+            };
+            let facts = match exchange.read::<RequestHead>() {
+                Ok(head) => GatewayFacts {
                     client_ip: head.client_ip(),
                     request_id: head.id,
                     route: route.matched().route,
                     listener: head.listener,
-                };
-                (head.take_parts(), std::mem::take(&mut head.rewrite), facts)
+                },
+                Err(_) => return Err(ForwardError::InvalidTarget),
+            };
+            // A new connection's replica may refuse its hello and close before reading the
+            // request; keep what it takes to send the request again. Pooled connections
+            // never retry, so they copy nothing.
+            let replay = if connection.is_fresh() {
+                body.replay()
+                    .map(|body| ((replay_head(&parts), rewrite.clone()), body))
+            } else {
+                None
+            };
+            let (replica, address) = target;
+            let response = forward::send(
+                &pool,
+                connection,
+                &route,
+                route.replica(replica),
+                parts,
+                &rewrite,
+                body,
+                facts,
+            )
+            .await;
+            match &response {
+                Ok(_) => {
+                    health.borrow_mut().record_success(address);
+                    if let Ok(mut timings) = exchange.write::<RequestTimings>() {
+                        timings.upstream_head_received(Instant::now());
+                    }
+                }
+                Err(ForwardError::Timeout) => health.borrow_mut().record_failure(address),
+                Err(failure @ ForwardError::HelloRefused(_)) => {
+                    health.borrow_mut().record_failure(address);
+                    let matched = route.matched();
+                    let replica_id = &*route.replica(replica).id;
+                    if let Some(suppressed) =
+                        crate::repeats::admit("upstream.hello_refused", replica_id)
+                    {
+                        ::log::warn!(event = "upstream.hello_refused", service = matched.service.name.as_str(), route = matched.route, replica = replica_id, address:% = address, attempt = attempt, suppressed = suppressed, error:% = failure; "the replica closed a new connection before answering; it refused the connection hello");
+                    }
+                }
+                Err(_) => {}
             }
-            Err(_) => return Err(ForwardError::InvalidTarget),
-        };
-        let (replica, address) = target;
-        let response = forward::send(
-            &pool,
-            connection,
-            &route,
-            route.replica(replica),
-            parts,
-            &rewrite,
-            body,
-            facts,
-        )
-        .await;
-        if response.is_ok()
-            && let Ok(mut timings) = exchange.write::<RequestTimings>()
+            let failure = match response {
+                Err(failure @ ForwardError::HelloRefused(_)) => failure,
+                response => return response,
+            };
+            let Some((request, replay_body)) = replay else {
+                return Err(failure);
+            };
+            if attempt >= retries {
+                return Err(failure);
+            }
+            attempt += 1;
+            target = self.next_target(exchange, world, failure).await?;
+            outgoing = Some(request);
+            body = replay_body;
+        }
+    }
+
+    /// Lets `Balance` choose again without the address that failed; `failure` decides the
+    /// answer when no candidate is left.
+    async fn next_target(
+        &self,
+        exchange: &mut Components,
+        world: &sec::World,
+        failure: ForwardError,
+    ) -> Result<(ReplicaIndex, SocketAddr), ForwardError> {
+        if let Ok(mut current) = exchange.write::<UpstreamTarget>() {
+            current.reject_current();
+        }
+        if self
+            .schedule
+            .dispatch(&Phase::Balance, exchange, world)
+            .await
+            .is_err()
         {
-            timings.upstream_head_received(Instant::now());
+            return Err(failure);
         }
-        match &response {
-            Ok(_) => health.borrow_mut().record_success(address),
-            Err(ForwardError::Timeout) => health.borrow_mut().record_failure(address),
-            Err(_) => {}
-        }
-        response
+        let next = exchange.read::<UpstreamTarget>().ok().and_then(|t| t.get());
+        next.ok_or_else(|| {
+            // No candidate is left; the last failure decides the status.
+            if let Ok(mut local) = exchange.write::<LocalResponse>() {
+                local.take();
+            }
+            failure
+        })
     }
 
     /// Stores the response head in the exchange, lets `Response` handlers edit it for a
@@ -441,12 +489,24 @@ fn local(reply: LocalReply) -> (ResponseHead, ResponseBody) {
     (head, ResponseBody::Local(Full::new(reply.body)))
 }
 
+/// The client's request head again, for a second send after a replica refused the first
+/// connection's hello. Extensions stay behind: nothing upstream reads them.
+fn replay_head(parts: &request::Parts) -> request::Parts {
+    let mut request = Request::new(());
+    *request.method_mut() = parts.method.clone();
+    *request.uri_mut() = parts.uri.clone();
+    *request.version_mut() = parts.version;
+    *request.headers_mut() = parts.headers.clone();
+    request.into_parts().0
+}
+
 fn answer_for(error: &ForwardError) -> Answer {
     match error {
         ForwardError::Timeout => Answer::Timeout,
         ForwardError::ReservedPath | ForwardError::NoSigningKey => Answer::Gateway,
         ForwardError::Connect(_)
         | ForwardError::Upstream(_)
+        | ForwardError::HelloRefused(_)
         | ForwardError::UnexpectedUpgrade
         | ForwardError::InvalidTarget => Answer::UpstreamFailed,
     }
@@ -459,7 +519,10 @@ fn forward_error(error: ForwardError, route_id: &str) -> LocalReply {
             StatusCode::GATEWAY_TIMEOUT,
             "The upstream server is timing out",
         ),
-        ForwardError::Connect(_) | ForwardError::Upstream(_) | ForwardError::UnexpectedUpgrade => (
+        ForwardError::Connect(_)
+        | ForwardError::Upstream(_)
+        | ForwardError::HelloRefused(_)
+        | ForwardError::UnexpectedUpgrade => (
             StatusCode::BAD_GATEWAY,
             "An invalid response was received from the upstream server",
         ),

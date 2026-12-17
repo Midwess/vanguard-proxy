@@ -616,31 +616,62 @@ mod failures {
         LocalSet::new()
             .run_until(async {
                 let upstream = TestUpstream::start(Speaks::Http1, Duration::ZERO).await;
-                // Reads the request, then drops the connection without answering.
-                let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-                let addr = listener.local_addr().unwrap();
-                let accepted = Rc::new(Cell::new(0));
-                let counted = Rc::clone(&accepted);
-                tokio::task::spawn_local(async move {
-                    while let Ok((mut stream, _)) = listener.accept().await {
-                        counted.set(counted.get() + 1);
-                        let mut buffer = [0; 4096];
-                        let _ = tokio::io::AsyncReadExt::read(&mut stream, &mut buffer).await;
-                    }
-                });
+                // Approves the first callback on a connection, then reads the second and
+                // closes without answering it.
+                let (addr, callbacks) = crate::upstream::testing::closing_after_first_answer(
+                    r#"{"decision":"approve"}"#,
+                )
+                .await;
                 let other = Callback::approving().await;
                 let identity =
                     Provider::new("identity", "auth", [format!("http://{addr}/"), other.url()]);
                 let gateway = Setup::to(base(&upstream, "http"))
                     .with_chain(&["auth"], vec![identity])
                     .gateway();
+                // The first pick dials `addr`; the second pick goes to `other`, the third
+                // back to `addr` on its pooled connection.
+                for _ in 0..2 {
+                    assert_eq!(send(&gateway, get("/r")).await.status, StatusCode::OK);
+                }
                 assert_eq!(
                     send(&gateway, get("/r")).await.status,
                     StatusCode::BAD_GATEWAY
                 );
-                assert_eq!(accepted.get(), 1);
-                assert_eq!(other.calls(), 0, "the callback was resent");
-                assert_eq!(upstream.observed.requests.get(), 0);
+                assert_eq!(callbacks.get(), 2);
+                assert_eq!(other.calls(), 1, "the callback was resent");
+                assert_eq!(upstream.observed.requests.get(), 2);
+            })
+            .await;
+    }
+
+    #[tokio::test]
+    async fn a_refused_hello_is_retried_on_another_provider_replica() {
+        LocalSet::new()
+            .run_until(async {
+                let upstream = TestUpstream::start(Speaks::Http1, Duration::ZERO).await;
+                let (refusing, accepted) = crate::upstream::testing::refusing_hellos().await;
+                let callback = Callback::approving().await;
+                // `r0` refuses hellos and sorts first, so the first pick dials it.
+                let identity = Provider::new(
+                    "identity",
+                    "auth",
+                    [format!("http://{refusing}/"), callback.url()],
+                );
+                let gateway = Setup::to(base(&upstream, "http"))
+                    .with_chain(&["auth"], vec![identity])
+                    .gateway();
+                for _ in 0..10 {
+                    assert_eq!(send(&gateway, get("/r")).await.status, StatusCode::OK);
+                }
+                // Three refusals in a row take the replica out, like connect failures.
+                assert_eq!(accepted.get(), 3);
+                assert_eq!(callback.calls(), 10);
+                let hellos = callback.hellos.borrow();
+                assert_eq!(
+                    hellos[0].replica, "r1",
+                    "a hello for the replica that served"
+                );
+                assert_eq!(upstream.observed.requests.get(), 10);
             })
             .await;
     }

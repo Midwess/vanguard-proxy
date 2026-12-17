@@ -43,6 +43,8 @@ pub(crate) struct Setup {
     /// Named middleware the service itself provides (stored declarations), served by its
     /// replica in group `default`.
     pub provides: Vec<serde_json::Value>,
+    /// More replicas in the route's group, as `(id, url)`, after `replica` at `url`.
+    pub other_replicas: Vec<(String, String)>,
 }
 
 impl Setup {
@@ -64,6 +66,7 @@ impl Setup {
             trusted_proxies: Default::default(),
             signing_key: Some(crate::fixtures::signing_key_row()),
             provides: Vec::new(),
+            other_replicas: Vec::new(),
         }
     }
 
@@ -135,6 +138,20 @@ impl Setup {
                 replica_id: "replica".into(),
                 replica_group_id: "g".into(),
             });
+            for (id, url) in self.other_replicas {
+                rows.replicas.push(replicas::Model {
+                    service_id: "service".into(),
+                    id: id.clone(),
+                    url,
+                    weight: 1,
+                    ..crate::fixtures::replica()
+                });
+                rows.memberships.push(replica_group_memberships::Model {
+                    service_id: "service".into(),
+                    replica_id: id,
+                    replica_group_id: "g".into(),
+                });
+            }
         }
         let router = Router::new(Arc::new(Snapshot::compile(rows).unwrap()));
         if let Some(upstream_tls) = self.upstream_tls {
@@ -637,21 +654,13 @@ mod retries {
     }
 
     #[tokio::test]
-    async fn a_failure_after_the_request_was_sent_is_not_retried() {
+    async fn a_reused_connection_that_closes_mid_request_is_not_retried() {
         LocalSet::new()
             .run_until(async {
-                // Reads the request, then drops the connection without answering.
-                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-                let addr = listener.local_addr().unwrap();
-                let accepted = Rc::new(std::cell::Cell::new(0));
-                let counted = Rc::clone(&accepted);
-                tokio::task::spawn_local(async move {
-                    while let Ok((mut stream, _)) = listener.accept().await {
-                        counted.set(counted.get() + 1);
-                        let mut buffer = [0; 1024];
-                        let _ = tokio::io::AsyncReadExt::read(&mut stream, &mut buffer).await;
-                    }
-                });
+                // Answers the first request on a connection, then reads the second and
+                // closes without answering it.
+                let (addr, requests) =
+                    super::super::testing::closing_after_first_answer("{}").await;
                 let backup = TestUpstream::start(Speaks::Http1, Duration::ZERO).await;
                 let gateway = gateway(
                     &[
@@ -660,16 +669,136 @@ mod retries {
                     ],
                     5,
                 );
+                assert_eq!(send(&gateway, get("/r")).await.status, StatusCode::OK);
+                // The pooled connection carries the second request, which the replica read.
                 assert_eq!(
                     send(&gateway, get("/r")).await.status,
                     StatusCode::BAD_GATEWAY
                 );
-                assert_eq!(accepted.get(), 1);
+                assert_eq!(requests.get(), 2);
                 assert_eq!(
                     backup.observed.requests.get(),
                     0,
                     "the request was replayed"
                 );
+            })
+            .await;
+    }
+
+    #[tokio::test]
+    async fn a_refused_hello_is_retried_on_another_replica_with_its_own_hello() {
+        LocalSet::new()
+            .run_until(async {
+                let (refusing, accepted) = super::super::testing::refusing_hellos().await;
+                let upstream = TestUpstream::start(Speaks::Http1, Duration::ZERO).await;
+                // The refusing replica sorts first, so the first pick dials it.
+                let gateway = gateway(
+                    &[
+                        (format!("http://{refusing}/"), 0),
+                        (format!("http://{}/", upstream.addr), 0),
+                    ],
+                    5,
+                );
+                let reply = send(&gateway, get("/r")).await;
+                assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+                assert_eq!(accepted.get(), 1);
+                assert_eq!(upstream.observed.requests.get(), 1);
+                let hellos = upstream.observed.hellos.borrow();
+                assert_eq!(hellos.len(), 1);
+                assert_eq!(hellos[0].replica, "replica-1");
+            })
+            .await;
+    }
+
+    #[tokio::test]
+    async fn a_request_with_a_body_is_replayed_after_a_refused_hello() {
+        LocalSet::new()
+            .run_until(async {
+                let (refusing, _) = super::super::testing::refusing_hellos().await;
+                let upstream = TestUpstream::start(Speaks::Http1, Duration::ZERO).await;
+                let gateway = gateway(
+                    &[
+                        (format!("http://{refusing}/"), 0),
+                        (format!("http://{}/", upstream.addr), 0),
+                    ],
+                    5,
+                );
+                let request = Request::builder()
+                    .method("POST")
+                    .uri("/r")
+                    .header("host", "client.example")
+                    .body(Bytes::from_static(b"twelve bytes"))
+                    .unwrap();
+                let reply = send(&gateway, request).await;
+                assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+                assert_eq!(reply.body["method"], "POST");
+                assert_eq!(reply.body["body_bytes"], 12);
+            })
+            .await;
+    }
+
+    #[tokio::test]
+    async fn a_replica_that_refuses_hellos_is_marked_unhealthy() {
+        LocalSet::new()
+            .run_until(async {
+                let (refusing, accepted) = super::super::testing::refusing_hellos().await;
+                let upstream = TestUpstream::start(Speaks::Http1, Duration::ZERO).await;
+                let gateway = gateway(
+                    &[
+                        (format!("http://{refusing}/"), 0),
+                        (format!("http://{}/", upstream.addr), 0),
+                    ],
+                    5,
+                );
+                for _ in 0..10 {
+                    assert_eq!(send(&gateway, get("/r")).await.status, StatusCode::OK);
+                }
+                // Three refusals in a row, like three connect failures, take it out.
+                assert_eq!(accepted.get(), 3);
+                assert_eq!(upstream.observed.requests.get(), 10);
+            })
+            .await;
+    }
+
+    #[tokio::test]
+    async fn a_refused_hello_without_retries_answers_502() {
+        LocalSet::new()
+            .run_until(async {
+                let (refusing, _) = super::super::testing::refusing_hellos().await;
+                let upstream = TestUpstream::start(Speaks::Http1, Duration::ZERO).await;
+                let gateway = gateway(
+                    &[
+                        (format!("http://{refusing}/"), 0),
+                        (format!("http://{}/", upstream.addr), 0),
+                    ],
+                    0,
+                );
+                assert_eq!(
+                    send(&gateway, get("/r")).await.status,
+                    StatusCode::BAD_GATEWAY
+                );
+                assert_eq!(upstream.observed.requests.get(), 0);
+            })
+            .await;
+    }
+
+    #[tokio::test]
+    async fn a_refused_hello_on_an_h2c_replica_is_retried() {
+        LocalSet::new()
+            .run_until(async {
+                let (refusing, accepted) = super::super::testing::refusing_hellos().await;
+                let upstream = TestUpstream::start(Speaks::H2c, Duration::ZERO).await;
+                let gateway = gateway(
+                    &[
+                        (format!("grpc://{refusing}/"), 0),
+                        (format!("grpc://{}/", upstream.addr), 0),
+                    ],
+                    5,
+                );
+                let reply = send(&gateway, get("/r")).await;
+                assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+                assert_eq!(accepted.get(), 1);
+                assert_eq!(upstream.observed.requests.get(), 1);
             })
             .await;
     }

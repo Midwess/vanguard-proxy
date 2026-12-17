@@ -84,7 +84,7 @@ impl RequestIds {
 }
 
 /// Upstream path and host set by a plugin, applied when the forwarder builds the request.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct UpstreamRewrite {
     /// Replaces the whole upstream path, service path and stripping included.
     pub path: Option<Box<str>>,

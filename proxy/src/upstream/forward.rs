@@ -43,6 +43,10 @@ pub enum ForwardError {
     Timeout,
     /// The connection failed after the request started.
     Upstream(hyper::Error),
+    /// A connection opened for this request closed before any response byte: the replica
+    /// refused its connection hello, which it checks before reading any HTTP. Counted and
+    /// retried like a connect failure.
+    HelloRefused(hyper::Error),
     /// The upstream switched protocols although the request did not ask it to.
     UnexpectedUpgrade,
     /// The forwarded URI could not be built.
@@ -64,6 +68,10 @@ impl std::fmt::Display for ForwardError {
             ForwardError::Upstream(error) => {
                 write!(formatter, "upstream connection failed: {error}")
             }
+            ForwardError::HelloRefused(error) => write!(
+                formatter,
+                "the replica closed a new connection before answering (hello refused): {error}"
+            ),
             ForwardError::UnexpectedUpgrade => {
                 formatter.write_str("the upstream switched protocols unasked")
             }
@@ -82,9 +90,16 @@ impl std::fmt::Display for ForwardError {
 pub struct Connection {
     origin: Origin,
     sender: HelloSender,
+    /// Opened for this request, so its hello was just sent and no request has used it.
+    fresh: bool,
 }
 
 impl Connection {
+    /// Whether the connection was opened for this request rather than taken from the pool.
+    pub fn is_fresh(&self) -> bool {
+        self.fresh
+    }
+
     /// How the connection speaks: HTTP/1.1 or HTTP/2.
     pub fn protocol(&self) -> Protocol {
         self.origin.protocol
@@ -98,7 +113,9 @@ impl Connection {
         pool: &RefCell<Pool>,
         request: Request<RequestBody>,
     ) -> impl Future<Output = hyper::Result<Response<hyper::body::Incoming>>> + use<> {
-        let Connection { origin, mut sender } = self;
+        let Connection {
+            origin, mut sender, ..
+        } = self;
         let response = sender.sender.send(request);
         pool.borrow_mut().checkin(origin, sender, Instant::now());
         response
@@ -148,6 +165,7 @@ pub async fn acquire(
         };
         (origin, pool.checkout(origin, hello.target, Instant::now()))
     };
+    let fresh = checked_out.is_none();
     let mut sender = match checked_out {
         Some(sender) => sender,
         None => {
@@ -163,7 +181,11 @@ pub async fn acquire(
     };
     // A pooled connection the upstream closed fails here, still before any request bytes.
     sender.sender.ready().await.map_err(io::Error::other)?;
-    Ok(Connection { origin, sender })
+    Ok(Connection {
+        origin,
+        sender,
+        fresh,
+    })
 }
 
 /// Takes a pooled connection to `address` or opens one with the matched service's limits,
@@ -201,9 +223,10 @@ pub async fn connect(
     })
 }
 
-/// Sends the request on `connection` and waits for the response head. Never retried:
-/// from here on the upstream may have received request bytes. Vanguard's headers are the
-/// last change to its head.
+/// Sends the request on `connection` and waits for the response head. From here on the
+/// upstream may have received request bytes, so only [`ForwardError::HelloRefused`] is
+/// retried: a fresh connection the replica closed before answering. Vanguard's headers
+/// are the last change to its head.
 #[allow(clippy::too_many_arguments)]
 pub async fn send(
     pool: &RefCell<Pool>,
@@ -215,7 +238,11 @@ pub async fn send(
     body: RequestBody,
     facts: GatewayFacts<'_>,
 ) -> Result<Response<ReadTimeout>, ForwardError> {
-    let Connection { origin, mut sender } = connection;
+    let Connection {
+        origin,
+        mut sender,
+        fresh,
+    } = connection;
     let request =
         match upstream_request(route, replica, origin.protocol, parts, rewrite, body, facts) {
             Ok(request) => request,
@@ -241,7 +268,12 @@ pub async fn send(
     let mut response = timeout(read_timeout, response)
         .await
         .map_err(|_| ForwardError::Timeout)?
-        .map_err(upstream_error)?;
+        .map_err(|error| match upstream_error(error) {
+            ForwardError::Upstream(error) if fresh && closed_before_answering(&error) => {
+                ForwardError::HelloRefused(error)
+            }
+            other => other,
+        })?;
     drop(upgrading_on);
     let switched = response.status() == StatusCode::SWITCHING_PROTOCOLS;
     if switched && !upgrading {
@@ -290,6 +322,7 @@ impl ForwardError {
                 "upstream_closed"
             }
             ForwardError::Upstream(_) => "upstream_failed",
+            ForwardError::HelloRefused(_) => "hello_refused",
             ForwardError::UnexpectedUpgrade => "upstream_protocol",
             ForwardError::InvalidTarget => "invalid_target",
             ForwardError::ReservedPath => "reserved_path",
@@ -306,6 +339,32 @@ fn upstream_error(error: hyper::Error) -> ForwardError {
     } else {
         ForwardError::Upstream(error)
     }
+}
+
+/// Whether `error` says the peer closed or reset the connection before a response head
+/// arrived, rather than sending something Vanguard could not parse.
+pub fn closed_before_answering(error: &hyper::Error) -> bool {
+    if error.is_parse() || error.is_timeout() {
+        return false;
+    }
+    if error.is_closed() || error.is_incomplete_message() || error.is_canceled() {
+        return true;
+    }
+    let mut source = std::error::Error::source(error);
+    while let Some(cause) = source {
+        if let Some(io) = cause.downcast_ref::<io::Error>() {
+            return matches!(
+                io.kind(),
+                io::ErrorKind::ConnectionReset
+                    | io::ErrorKind::ConnectionAborted
+                    | io::ErrorKind::BrokenPipe
+                    | io::ErrorKind::UnexpectedEof
+                    | io::ErrorKind::NotConnected
+            );
+        }
+        source = cause.source();
+    }
+    false
 }
 
 fn millis(value: i32) -> Duration {

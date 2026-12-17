@@ -228,3 +228,63 @@ impl<F: Future + 'static> hyper::rt::Executor<F> for LocalExec {
         tokio::task::spawn_local(future);
     }
 }
+
+/// A replica that refuses every connection hello the way the SDK does: it reads the
+/// hello, then closes the connection before reading any HTTP. Counts accepted connections.
+pub async fn refusing_hellos() -> (SocketAddr, Rc<Cell<usize>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let accepted = Rc::new(Cell::new(0));
+    let counted = Rc::clone(&accepted);
+    tokio::task::spawn_local(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            counted.set(counted.get() + 1);
+            let _ = crate::hello::testing::try_read_hello(&mut stream).await;
+            drop(stream);
+        }
+    });
+    (addr, accepted)
+}
+
+/// An HTTP/1.1 replica that answers the first request on each connection with `200` and
+/// `body`, then reads the next request and closes without answering it. Counts the
+/// requests it read.
+pub async fn closing_after_first_answer(body: &'static str) -> (SocketAddr, Rc<Cell<usize>>) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let requests = Rc::new(Cell::new(0));
+    let counted = Rc::clone(&requests);
+    tokio::task::spawn_local(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let counted = Rc::clone(&counted);
+            tokio::task::spawn_local(async move {
+                read_hello(&mut stream).await;
+                // Requests here have no body: the head ends the request.
+                let read_head = async |stream: &mut tokio::net::TcpStream| {
+                    let mut head = Vec::new();
+                    let mut byte = [0; 1];
+                    while !head.ends_with(b"\r\n\r\n") {
+                        if stream.read(&mut byte).await.unwrap_or(0) == 0 {
+                            return false;
+                        }
+                        head.push(byte[0]);
+                    }
+                    counted.set(counted.get() + 1);
+                    true
+                };
+                if !read_head(&mut stream).await {
+                    return;
+                }
+                let answer = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(answer.as_bytes()).await;
+                read_head(&mut stream).await;
+                drop(stream);
+            });
+        }
+    });
+    (addr, requests)
+}

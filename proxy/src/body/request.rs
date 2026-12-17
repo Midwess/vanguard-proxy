@@ -33,6 +33,18 @@ impl From<Bytes> for RequestBody {
     }
 }
 
+impl RequestBody {
+    /// The same body to send again, if it can be: an empty body, or bytes the gateway
+    /// owns. A client's streamed body cannot be read twice.
+    pub fn replay(&self) -> Option<RequestBody> {
+        match self {
+            RequestBody::Empty => Some(RequestBody::Empty),
+            RequestBody::Incoming(body) => body.is_end_stream().then_some(RequestBody::Empty),
+            RequestBody::Buffered(bytes) => Some(RequestBody::Buffered(bytes.clone())),
+        }
+    }
+}
+
 impl Body for RequestBody {
     type Data = Bytes;
     type Error = BoxError;

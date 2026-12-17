@@ -176,6 +176,32 @@ mod forward {
             })
             .await;
     }
+
+    #[tokio::test]
+    async fn a_hello_the_sdk_refuses_is_retried_on_another_replica() {
+        LocalSet::new()
+            .run_until(async {
+                for scheme in ["http", "grpc"] {
+                    let app = App::start().await;
+                    // Serves another version as another replica: every hello is refused.
+                    let refusing = App::registered_at("2.0.0").await;
+                    let gateway = Setup {
+                        other_replicas: vec![(
+                            "other".into(),
+                            format!("{scheme}://{}/", refusing.addr),
+                        )],
+                        ..Setup::to(format!("{scheme}://{}/", app.addr))
+                    }
+                    .gateway();
+                    for _ in 0..4 {
+                        let reply = send_from(&gateway, get_items(), tls_client()).await;
+                        assert_eq!(reply.status, StatusCode::OK, "{scheme}: {}", reply.body);
+                        assert_eq!(reply.body["replica"], "replica");
+                    }
+                }
+            })
+            .await;
+    }
 }
 
 mod callbacks {

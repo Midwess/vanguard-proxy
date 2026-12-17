@@ -4,7 +4,8 @@
 //! A callback goes to a current replica of the provider, chosen like an upstream request:
 //! the middleware's own weighted rotation over its tiers, address health and rotation, and
 //! the per-worker pool. A connect failure sends no byte, so it is retried once on another
-//! replica; anything after that is never resent.
+//! replica, as is a callback on a new connection the replica closed before answering (it
+//! refused the connection hello); anything else after sending is never resent.
 
 use crate::{
     body::RequestBody,
@@ -141,6 +142,8 @@ pub enum CallbackError {
     NoReplica,
     Connect(io::Error),
     Exchange(hyper::Error),
+    /// The replica closed a new connection before answering: it refused the hello.
+    HelloRefused(hyper::Error),
     Status(StatusCode),
     Invalid(&'static str),
     Timeout,
@@ -152,6 +155,7 @@ impl CallbackError {
             CallbackError::NoReplica => "no_replica",
             CallbackError::Connect(_) => "connect_failed",
             CallbackError::Exchange(_) => "exchange_failed",
+            CallbackError::HelloRefused(_) => "hello_refused",
             CallbackError::Status(_) => "unexpected_status",
             CallbackError::Invalid(_) => "invalid_decision",
             CallbackError::Timeout => "timeout",
@@ -165,6 +169,10 @@ impl fmt::Display for CallbackError {
             CallbackError::NoReplica => f.write_str("the provider has no eligible replica"),
             CallbackError::Connect(error) => write!(f, "connect failed: {error}"),
             CallbackError::Exchange(error) => write!(f, "callback exchange failed: {error}"),
+            CallbackError::HelloRefused(error) => write!(
+                f,
+                "the replica closed a new connection before answering (hello refused): {error}"
+            ),
             CallbackError::Status(status) => write!(f, "callback answered {status}"),
             CallbackError::Invalid(problem) => write!(f, "invalid decision: {problem}"),
             CallbackError::Timeout => f.write_str("no decision within the middleware's timeout"),
@@ -234,8 +242,9 @@ impl WorkerUpstreams<'_> {
 }
 
 /// Calls one named middleware within its timeout, which covers selection, connect, the
-/// retry and the exchange. A connect failure is retried once on another replica. A new
-/// connection's hello is signed with `key` for the replica it goes to.
+/// retry and the exchange. A connect failure, or a refused hello on a new connection, is
+/// retried once on another replica. A new connection's hello is signed with `key` for the
+/// replica it goes to.
 pub async fn call(
     upstreams: &WorkerUpstreams<'_>,
     snapshot: &Snapshot,
@@ -246,13 +255,11 @@ pub async fn call(
     let named = snapshot.named_middleware(index);
     let limits = ConnectLimits::of(snapshot.service(named.provider));
     let deadline = Instant::now() + named.timeout;
-    let mut failed: Option<(ReplicaIndex, io::Error)> = None;
-    let (replica, address, connection) = loop {
+    let mut failed: Option<(ReplicaIndex, CallbackError)> = None;
+    loop {
         let excluded = failed.as_ref().map(|(replica, _)| *replica);
         let Some((replica, address)) = upstreams.select(snapshot, named, excluded) else {
-            return Err(failed.map_or(CallbackError::NoReplica, |(_, error)| {
-                CallbackError::Connect(error)
-            }));
+            return Err(failed.map_or(CallbackError::NoReplica, |(_, error)| error));
         };
         let candidate = snapshot.replica(replica);
         let hello = Hello {
@@ -274,25 +281,44 @@ pub async fn call(
             ),
         )
         .await;
-        match acquired {
-            Ok(Ok(connection)) => break (replica, address, connection),
+        let connection = match acquired {
+            Ok(Ok(connection)) => connection,
             Ok(Err(error)) => {
                 upstreams.connect_failed(address, &error);
                 log::debug!(event = "middleware.connect_failed", middleware = &*named.name, address:% = address, error:% = error; "could not connect to a middleware provider replica");
                 if failed.is_some() {
                     return Err(CallbackError::Connect(error));
                 }
-                failed = Some((replica, error));
+                failed = Some((replica, CallbackError::Connect(error)));
+                continue;
             }
             Err(_) => {
                 upstreams.health.borrow_mut().record_failure(address);
                 return Err(CallbackError::Timeout);
             }
+        };
+        let request = callback_request(
+            &candidate.destination,
+            named,
+            connection.protocol(),
+            body.clone(),
+        )?;
+        match exchange(upstreams, connection, address, request, deadline).await {
+            Err(CallbackError::HelloRefused(error)) => {
+                upstreams.health.borrow_mut().record_failure(address);
+                if let Some(suppressed) =
+                    crate::repeats::admit("upstream.hello_refused", &candidate.id)
+                {
+                    log::warn!(event = "upstream.hello_refused", middleware = &*named.name, replica = &*candidate.id, address:% = address, suppressed = suppressed, error:% = error; "the provider replica closed a new connection before answering; it refused the connection hello");
+                }
+                if failed.is_some() {
+                    return Err(CallbackError::HelloRefused(error));
+                }
+                failed = Some((replica, CallbackError::HelloRefused(error)));
+            }
+            decided => return decided,
         }
-    };
-    let chosen = snapshot.replica(replica);
-    let request = callback_request(&chosen.destination, named, connection.protocol(), body)?;
-    exchange(upstreams, connection, address, request, deadline).await
+    }
 }
 
 /// The callback request for the chosen replica: `POST` to the replica's base path followed
@@ -328,7 +354,8 @@ fn callback_request(
 }
 
 /// Sends the callback and reads its decision before `deadline`. Bytes may have reached the
-/// provider, so nothing here is retried.
+/// provider, so nothing here is retried; a new connection closed before any answer comes
+/// back as [`CallbackError::HelloRefused`] for the caller to retry.
 async fn exchange(
     upstreams: &WorkerUpstreams<'_>,
     connection: Connection,
@@ -336,9 +363,16 @@ async fn exchange(
     request: Request<RequestBody>,
     deadline: Instant,
 ) -> Result<Decision, CallbackError> {
+    let fresh = connection.is_fresh();
     let response = connection.send(upstreams.pool, request);
     let response = match timeout_at(deadline, response).await {
-        Ok(response) => response.map_err(CallbackError::Exchange)?,
+        Ok(response) => response.map_err(|error| {
+            if fresh && forward::closed_before_answering(&error) {
+                CallbackError::HelloRefused(error)
+            } else {
+                CallbackError::Exchange(error)
+            }
+        })?,
         Err(_) => {
             upstreams.health.borrow_mut().record_failure(address);
             return Err(CallbackError::Timeout);
