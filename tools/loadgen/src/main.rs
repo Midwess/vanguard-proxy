@@ -128,7 +128,14 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Options, String> {
             }
             "--connections" => options.connections = number(&value()?)?,
             "--streams" => options.streams = number(&value()?)?,
-            "--duration" => options.duration = Duration::from_secs(number(&value()?)? as u64),
+            // Fractional seconds allowed, for short bursts.
+            "--duration" => {
+                options.duration = value()?
+                    .parse::<f64>()
+                    .ok()
+                    .and_then(|seconds| Duration::try_from_secs_f64(seconds).ok())
+                    .ok_or("--duration takes seconds")?
+            }
             "--warmup" => options.warmup = Duration::from_secs(number(&value()?)? as u64),
             "--http2" => options.http2 = true,
             "--body-bytes" => options.body = Bytes::from(vec![b'x'; number(&value()?)?]),
@@ -467,14 +474,24 @@ fn report(options: &Options, samples: &mut Samples) {
     println!("statuses {}", statuses.join(" "));
 }
 
-/// `vanguard-loadgen serve --listen ADDR [--body-bytes N] [--delay-ms N]`: a fixed-response upstream for
-/// measurements, speaking HTTP/1.1 and h2c on one port until killed.
+/// `vanguard-loadgen serve --listen ADDR [--body-bytes N] [--delay-ms N] [--close]`: a
+/// fixed-response upstream for measurements, speaking HTTP/1.1 and h2c on one port until
+/// killed. A connection that starts with a PROXY protocol v2 header (Vanguard's connection
+/// hello) has it skipped, unverified, so one upstream serves builds with and without it.
+/// `--close` answers HTTP/1.1 with `Connection: close`, so every request needs a new
+/// connection. Every second it prints `accepted=N hellos=M` when either changed.
 async fn serve(mut args: impl Iterator<Item = String>) -> Result<(), BoxError> {
+    use std::sync::atomic::{AtomicU64, Ordering};
     let mut listen: std::net::SocketAddr = "127.0.0.1:19000".parse()?;
     let mut body = Bytes::from_static(b"ok");
     // Holds each response back, as a slow upstream does.
     let mut delay = Duration::ZERO;
+    let mut close = false;
     while let Some(flag) = args.next() {
+        if flag == "--close" {
+            close = true;
+            continue;
+        }
         let value = args.next().ok_or_else(|| format!("{flag} needs a value"))?;
         match flag.as_str() {
             "--listen" => listen = value.parse()?,
@@ -485,11 +502,35 @@ async fn serve(mut args: impl Iterator<Item = String>) -> Result<(), BoxError> {
     }
     let listener = tokio::net::TcpListener::bind(listen).await?;
     println!("serving on {}", listener.local_addr()?);
+    static ACCEPTED: AtomicU64 = AtomicU64::new(0);
+    static HELLOS: AtomicU64 = AtomicU64::new(0);
+    tokio::spawn(async {
+        let mut printed = (0, 0);
+        loop {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            let now = (
+                ACCEPTED.load(Ordering::Relaxed),
+                HELLOS.load(Ordering::Relaxed),
+            );
+            if now != printed {
+                println!("accepted={} hellos={}", now.0, now.1);
+                printed = now;
+            }
+        }
+    });
     loop {
-        let (stream, _) = listener.accept().await?;
+        let (mut stream, _) = listener.accept().await?;
+        ACCEPTED.fetch_add(1, Ordering::Relaxed);
         stream.set_nodelay(true)?;
         let body = body.clone();
         tokio::spawn(async move {
+            match skip_proxy_header(&mut stream).await {
+                Ok(true) => {
+                    HELLOS.fetch_add(1, Ordering::Relaxed);
+                }
+                Ok(false) => {}
+                Err(_) => return,
+            }
             let service =
                 hyper::service::service_fn(move |request: Request<hyper::body::Incoming>| {
                     let body = body.clone();
@@ -499,7 +540,14 @@ async fn serve(mut args: impl Iterator<Item = String>) -> Result<(), BoxError> {
                         if !delay.is_zero() {
                             tokio::time::sleep(delay).await;
                         }
-                        Ok::<_, std::convert::Infallible>(hyper::Response::new(Full::new(body)))
+                        let mut response = hyper::Response::new(Full::new(body));
+                        if close {
+                            response.headers_mut().insert(
+                                hyper::header::CONNECTION,
+                                hyper::header::HeaderValue::from_static("close"),
+                            );
+                        }
+                        Ok::<_, std::convert::Infallible>(response)
                     }
                 });
             let _ = hyper_util::server::conn::auto::Builder::new(TokioExecutor::new())
@@ -507,4 +555,30 @@ async fn serve(mut args: impl Iterator<Item = String>) -> Result<(), BoxError> {
                 .await;
         });
     }
+}
+
+/// Reads past a PROXY protocol v2 header at the start of `stream`, if there is one.
+async fn skip_proxy_header(stream: &mut tokio::net::TcpStream) -> std::io::Result<bool> {
+    use tokio::io::AsyncReadExt;
+    const SIGNATURE: &[u8; 12] = b"\r\n\r\n\0\r\nQUIT\n";
+    let mut header = [0; 16];
+    // Peek until 16 bytes are there or the peer has sent less and waits (a client that
+    // speaks first with a short request never gets here: HTTP requests are longer).
+    loop {
+        let seen = stream.peek(&mut header).await?;
+        if seen == 0 {
+            return Err(std::io::ErrorKind::UnexpectedEof.into());
+        }
+        if header[..seen.min(12)] != SIGNATURE[..seen.min(12)] {
+            return Ok(false);
+        }
+        if seen >= 16 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    let length = usize::from(u16::from_be_bytes([header[14], header[15]]));
+    let mut preamble = vec![0; 16 + length];
+    stream.read_exact(&mut preamble).await?;
+    Ok(true)
 }
