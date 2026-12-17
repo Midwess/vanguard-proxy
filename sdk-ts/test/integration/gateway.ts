@@ -21,9 +21,18 @@ export const skipReason = configured
  * A non-loopback IPv4 address of this host, for the proxy to advertise in the instance
  * registry (it refuses loopback addresses); `undefined` when the host has none.
  */
-export const advertiseAddress: string | undefined = Object.values(networkInterfaces())
-  .flat()
-  .find((entry) => entry && entry.family === 'IPv4' && !entry.internal)?.address;
+export const advertiseAddress: string | undefined = configured ? firstLanAddress() : undefined;
+
+function firstLanAddress(): string | undefined {
+  try {
+    return Object.values(networkInterfaces())
+      .flat()
+      .find((entry) => entry && entry.family === 'IPv4' && !entry.internal)?.address;
+  } catch {
+    // Deno without --allow-sys.
+    return undefined;
+  }
+}
 
 export async function freePort(): Promise<number> {
   const server = net.createServer();
