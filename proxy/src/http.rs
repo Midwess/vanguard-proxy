@@ -131,7 +131,10 @@ async fn connection<I>(
             },
         );
         let tunnel = Rc::clone(&tunnel);
-        async move {
+        // Hyper keeps room for one in-flight service future in every HTTP/1.1 connection
+        // from its first request until it closes, idle or not. Boxed, that room is a
+        // pointer and the pipeline's state is allocated only while a request runs.
+        Box::pin(async move {
             let mut response = handling.await;
             let upstream_upgrade = response.extensions_mut().remove::<UpstreamUpgrade>();
             if response.status() == StatusCode::SWITCHING_PROTOCOLS
@@ -140,7 +143,7 @@ async fn connection<I>(
                 tunnel.set(Some(Tunnel::new(client, upstream)));
             }
             Ok::<_, Infallible>(response)
-        }
+        })
     });
     let mut connection = pin!(builder.serve_connection_with_upgrades(io, service));
     let result = tokio::select! {
