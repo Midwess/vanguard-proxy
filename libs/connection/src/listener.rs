@@ -59,6 +59,32 @@ impl ConnectionBudget {
 /// One open connection's share of its [`ConnectionBudget`].
 struct Slot(Rc<ConnectionBudget>);
 
+pin_project_lite::pin_project! {
+    /// A connection's future holding its slot until it completes. A struct rather than an
+    /// `async` block, which would store the connection's future twice in the task.
+    struct Counted<F> {
+        #[pin]
+        connection: F,
+        slot: Option<Slot>,
+    }
+}
+
+impl<F: Future<Output = ()>> Future for Counted<F> {
+    type Output = ();
+
+    fn poll(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<()> {
+        let this = self.project();
+        let done = this.connection.poll(cx);
+        if done.is_ready() {
+            this.slot.take();
+        }
+        done
+    }
+}
+
 impl Drop for Slot {
     fn drop(&mut self) {
         let budget = &self.0;
@@ -127,10 +153,9 @@ where
                         _ = stop.cancelled() => break,
                         slot = budget.take() => slot,
                     };
-                    let connection = connect(stream, peer);
-                    connections.spawn_local(async move {
-                        connection.await;
-                        drop(slot);
+                    connections.spawn_local(Counted {
+                        connection: connect(stream, peer),
+                        slot: Some(slot),
                     });
                 }
                 Err(error) => {

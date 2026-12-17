@@ -3860,6 +3860,7 @@ dependencies = [
  "crossbeam-queue",
  "http 1.6.0",
  "log",
+ "pin-project-lite",
  "socket2 0.6.7",
  "tempfile",
  "tokio",
