@@ -710,6 +710,51 @@ mod failures {
             .await;
     }
 
+    /// Accepts connections and holds them open without sending a byte, so a TLS handshake
+    /// with it waits until the connect timeout.
+    async fn silent() -> SocketAddr {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::task::spawn_local(async move {
+            let mut held = Vec::new();
+            while let Ok((stream, _)) = listener.accept().await {
+                held.push(stream);
+            }
+        });
+        addr
+    }
+
+    #[tokio::test]
+    async fn a_retry_left_without_a_connect_budget_does_not_count_against_its_replica() {
+        LocalSet::new()
+            .run_until(async {
+                let upstream = TestUpstream::start(Speaks::Http1, Duration::ZERO).await;
+                let (first, second) = (silent().await, silent().await);
+                // `r0` sorts first. Its connect times out after 900 ms of the callback's
+                // 1,000, so the retry on `r1` has 100 ms.
+                let mut identity = Provider::new(
+                    "identity",
+                    "auth",
+                    [format!("https://{first}/"), format!("https://{second}/")],
+                );
+                identity.connect_timeout_ms = 900;
+                identity.provides = vec![declaration("auth", 1_000, &["authorization"])];
+                let gateway = Setup::to(base(&upstream, "http"))
+                    .with_chain(&["auth"], vec![identity])
+                    .gateway();
+                assert_eq!(
+                    send(&gateway, get("/r")).await.status,
+                    StatusCode::GATEWAY_TIMEOUT
+                );
+                let failures =
+                    |address| crate::upstream::forward_tests::failures(&gateway, address);
+                assert_eq!(failures(first), 1, "a full connect timeout counts");
+                assert_eq!(failures(second), 0, "the retry had only what was left");
+                assert_eq!(upstream.observed.requests.get(), 0);
+            })
+            .await;
+    }
+
     #[tokio::test]
     async fn a_slow_callback_answers_504() {
         LocalSet::new()

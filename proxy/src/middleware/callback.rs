@@ -267,6 +267,9 @@ pub async fn call(
                 replica: &candidate.id,
             },
         };
+        // What the callback's timeout leaves for this connect; a retry may get less than the
+        // provider's connect timeout.
+        let budget = deadline.saturating_duration_since(Instant::now());
         let acquired = timeout_at(
             deadline,
             forward::acquire(
@@ -291,7 +294,11 @@ pub async fn call(
                 continue;
             }
             Err(_) => {
-                upstreams.health.borrow_mut().record_failure(address);
+                // Cut short by the callback's deadline: a failure of the replica only if
+                // the attempt had its whole connect timeout.
+                if budget >= limits.connect {
+                    upstreams.health.borrow_mut().record_failure(address);
+                }
                 return Err(CallbackError::Timeout);
             }
         };

@@ -18,6 +18,8 @@ pub(crate) struct Provider {
     pub provides: Vec<Value>,
     /// Replicas as `(id, url, weight, status)`, in group `default`.
     pub replicas: Vec<(String, String, i32, &'static str)>,
+    /// The provider service's connect timeout, which callbacks use too.
+    pub connect_timeout_ms: i32,
 }
 
 impl Provider {
@@ -32,6 +34,7 @@ impl Provider {
                 .enumerate()
                 .map(|(index, url)| (format!("r{index}"), url, 1, "current"))
                 .collect(),
+            connect_timeout_ms: crate::fixtures::service().connect_timeout_ms,
         }
     }
 
@@ -40,6 +43,7 @@ impl Provider {
         rows.services.push(services::Model {
             id: self.service.clone(),
             name: self.service.clone(),
+            connect_timeout_ms: self.connect_timeout_ms,
             ..crate::fixtures::service()
         });
         rows.current_versions.push(version(
