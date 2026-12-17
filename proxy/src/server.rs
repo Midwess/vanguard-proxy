@@ -274,6 +274,7 @@ impl Gateway {
                 let (snapshots, updates) = watch::channel(Arc::new(snapshot));
                 let (address_book, address_updates) = watch::channel(Arc::new(addresses));
                 let resolving = snapshots.subscribe();
+                let rate_limits = snapshots.subscribe();
                 let certificate_snapshots = snapshots.subscribe();
                 let mut workers = worker::Workers::default();
                 if let Err(error) = workers.start(
@@ -296,7 +297,7 @@ impl Gateway {
                     return Err(error);
                 }
                 let mut listeners = pin!(async {
-                    let (workers, admin, (), (), (), ()) = tokio::join!(
+                    let (workers, admin, (), (), (), (), ()) = tokio::join!(
                         workers.wait(&stop),
                         async {
                             let result = match self.admin {
@@ -316,6 +317,11 @@ impl Gateway {
                             }
                         },
                         dns::run(resolving, address_book, stop.clone()),
+                        crate::plugins::rate_limiting::warn_per_worker_limits(
+                            rate_limits,
+                            self.workers,
+                            stop.clone(),
+                        ),
                         memory::release_free_heap(stop.clone()),
                         async {
                             match certificate_reloads {

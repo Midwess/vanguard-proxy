@@ -46,6 +46,9 @@ pub struct Snapshot {
     /// `name@current_version` by service index, the service a connection hello names.
     /// Empty for a service with no current version, which has no routes or middleware.
     signed_services: Box<[Box<str>]>,
+    /// The IDs of the enabled `rate-limiting` plugins, whose `local` counters are per
+    /// worker.
+    rate_limiting_plugins: Box<[Box<str>]>,
 }
 
 struct Route {
@@ -165,6 +168,12 @@ impl Snapshot {
             }
         }
 
+        let rate_limiting_plugins = rows
+            .plugins
+            .iter()
+            .filter(|row| row.enabled && row.name == "rate-limiting")
+            .map(|row| row.id.as_str().into())
+            .collect();
         let signing_key = compile_signing_key(rows.signing_key.as_ref());
         let signed_services = rows
             .services
@@ -255,7 +264,14 @@ impl Snapshot {
                 .collect(),
             signing_key,
             signed_services,
+            rate_limiting_plugins,
         })
+    }
+
+    /// The IDs of the enabled `rate-limiting` plugins. Each counts per worker (the
+    /// `local` policy, the only one).
+    pub fn rate_limiting_plugins(&self) -> &[Box<str>] {
+        &self.rate_limiting_plugins
     }
 
     /// The key every hop is signed with; `None` makes every hop fail closed.

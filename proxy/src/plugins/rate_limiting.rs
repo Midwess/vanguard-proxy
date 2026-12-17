@@ -6,6 +6,7 @@ use crate::calendar::{civil_from_days, days_from_civil};
 use crate::pipeline::exchange::{
     LocalResponse, MatchedRoute, PluginState, RequestHead, ResponseHead,
 };
+use crate::routing::Snapshot;
 use hyper::{
     HeaderMap, StatusCode,
     header::{HeaderName, HeaderValue, RETRY_AFTER},
@@ -14,11 +15,61 @@ use sec::{Flow, Mut, Read, Res};
 use std::{
     borrow::Cow,
     cell::RefCell,
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     io,
+    sync::Arc,
     time::{SystemTime, UNIX_EPOCH},
 };
+use tokio::sync::watch;
+use tokio_util::sync::CancellationToken;
 use vanguard_plugins::rate_limiting::{Config, LimitBy, Period};
+
+/// Warns that a `local` rate limit counts per worker when more than one worker runs: one
+/// instance then allows up to `workers x limit` requests per window, depending on how a
+/// client's connections spread over the workers. Once per plugin while it stays
+/// configured, so reloads do not repeat it; a plugin removed and added again is named
+/// again.
+#[derive(Default)]
+pub struct PerWorkerWarnings {
+    warned: HashSet<Box<str>>,
+}
+
+impl PerWorkerWarnings {
+    /// Logs a warning for each rate-limiting plugin of `snapshot` not warned about yet,
+    /// when `workers` is more than one, and returns their IDs.
+    pub fn check(&mut self, snapshot: &Snapshot, workers: usize) -> Vec<Box<str>> {
+        let current: HashSet<Box<str>> = snapshot.rate_limiting_plugins().iter().cloned().collect();
+        let mut due: Vec<Box<str>> = if workers > 1 {
+            current.difference(&self.warned).cloned().collect()
+        } else {
+            Vec::new()
+        };
+        due.sort_unstable();
+        for plugin in &due {
+            log::warn!(event = "plugin.rate_limiting_per_worker", plugin_id = &**plugin, workers = workers, revision = snapshot.revision; "a local rate limit counts per worker, so this instance allows up to workers x limit requests per window; set VANGUARD_PROXY_WORKERS=1 for exact per-instance limits");
+        }
+        self.warned = current;
+        due
+    }
+}
+
+/// Checks every routing snapshot the supervisor publishes, the first one included, until
+/// `stop`.
+pub async fn warn_per_worker_limits(
+    mut snapshots: watch::Receiver<Arc<Snapshot>>,
+    workers: usize,
+    stop: CancellationToken,
+) {
+    let mut warnings = PerWorkerWarnings::default();
+    loop {
+        let snapshot = Arc::clone(&snapshots.borrow_and_update());
+        warnings.check(&snapshot, workers);
+        tokio::select! {
+            _ = stop.cancelled() => return,
+            changed = snapshots.changed() => if changed.is_err() { return },
+        }
+    }
+}
 
 /// Identifiers tracked per worker before expired windows are swept; beyond it, requests
 /// pass uncounted rather than grow memory without bound.

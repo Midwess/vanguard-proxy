@@ -1,10 +1,10 @@
 //! Adapted from Kong 3.9.5 `spec/03-plugins/23-rate-limiting/04-access_spec.lua`, with a
 //! fixed clock so window boundaries cannot make results flaky.
 
-use super::{PluginRow, gateway, gateway_trusting};
+use super::{Disabled, PluginRow, gateway, gateway_trusting, gateway_with};
 use crate::{
     pipeline::{RequestPipeline, exchange::Client},
-    plugins::rate_limiting::RateCounters,
+    plugins::rate_limiting::{PerWorkerWarnings, RateCounters},
     routing::{Listener, Snapshot},
 };
 use http_body_util::BodyExt;
@@ -303,4 +303,37 @@ async fn spoofed_addresses_from_an_untrusted_peer_share_its_counter() {
         .status,
         StatusCode::TOO_MANY_REQUESTS
     );
+}
+
+#[test]
+fn several_workers_warn_once_for_each_local_rate_limit() {
+    let snapshot_of = |gateway: Rc<RequestPipeline>| -> Arc<Snapshot> {
+        Arc::clone(&gateway.router().snapshot().borrow())
+    };
+    let rate_limit = |route: Option<&'static str>| PluginRow {
+        route,
+        name: "rate-limiting",
+        config: json!({"minute": 2}),
+    };
+    // `plugin-0` on route `a`; `plugin-1` stored disabled.
+    let first = snapshot_of(gateway_with(
+        vec![rate_limit(Some("a"))],
+        Disabled(vec![rate_limit(None)]),
+    ));
+    let mut warnings = PerWorkerWarnings::default();
+    assert_eq!(warnings.check(&first, 4), [Box::from("plugin-0")]);
+    // A reload with the same plugin does not repeat it.
+    assert!(warnings.check(&first, 4).is_empty());
+    // A reload that enables `plugin-1` names only it.
+    let second = snapshot_of(gateway(vec![rate_limit(Some("a")), rate_limit(None)]));
+    assert_eq!(warnings.check(&second, 4), [Box::from("plugin-1")]);
+    // Removed and added again: named again.
+    let none = snapshot_of(gateway(Vec::new()));
+    assert!(warnings.check(&none, 4).is_empty());
+    assert_eq!(
+        warnings.check(&second, 4),
+        [Box::from("plugin-0"), Box::from("plugin-1")]
+    );
+    // One worker counts exactly; nothing to warn about.
+    assert!(PerWorkerWarnings::default().check(&second, 1).is_empty());
 }
