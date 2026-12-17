@@ -26,7 +26,7 @@ use tokio_util::sync::CancellationToken;
 use tower::ServiceBuilder;
 use vanguard_config::DatabaseConfig;
 use vanguard_sdk::{
-    AdminClient, GatewayVerifier, NamedMiddleware, Registration, ReplicaDefinition,
+    AdminClient, HelloVerifier, NamedMiddleware, Registration, ReplicaDefinition,
     ReplicaDestination, ReplicaGroupDefinition, ReplicaStatus, RouteDefinition, ServiceRules,
     middleware::callback,
 };
@@ -81,8 +81,7 @@ impl ProviderReplica {
                 format!("http://{addr}/"),
             )
             .await?;
-        let verifier = GatewayVerifier::new(&admin, &registration)?;
-        let hellos = vanguard_sdk::HelloVerifier::new(&admin, &registration)?;
+        let verifier = HelloVerifier::new(&admin, &registration)?;
         let calls = Arc::clone(calls);
         let auth = label.starts_with("auth");
         let layer = middleware::from_fn(move |mut request: Request, next: Next| {
@@ -122,7 +121,7 @@ impl ProviderReplica {
             );
         let (stop, stopped) = oneshot::channel::<()>();
         let served = tokio::spawn(async move {
-            vanguard_sdk::serve_with_shutdown(listener, app, hellos, async {
+            vanguard_sdk::serve_with_shutdown(listener, app, verifier, async {
                 let _ = stopped.await;
             })
             .await;

@@ -578,11 +578,10 @@ mod retries {
                 let reply = send(&gateway, get("/r")).await;
                 assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
                 assert_eq!(upstream.observed.requests.get(), 1);
-                // One signature, naming the replica that accepted, with the hop number a
-                // forward without a retry has.
-                let signature = crate::signing::testing::verify_described(&reply.body);
-                assert_eq!(signature.get("r"), Some("replica-1"));
-                assert_eq!(signature.get("a"), Some("0"));
+                // Only the replica that accepted got a hello, naming itself.
+                let hellos = upstream.observed.hellos.borrow();
+                assert_eq!(hellos.len(), 1);
+                assert_eq!(hellos[0].replica, "replica-1");
             })
             .await;
     }

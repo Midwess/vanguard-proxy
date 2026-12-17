@@ -26,7 +26,7 @@ impl Listener {
         }
     }
 
-    /// The name used in route `listeners` and in the gateway signature's `l` field.
+    /// The name used in route `listeners` and in the `vanguard-listener` header.
     pub fn as_str(self) -> &'static str {
         match self {
             Listener::Proxy => "proxy",

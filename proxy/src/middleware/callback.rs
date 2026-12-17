@@ -14,11 +14,11 @@ use crate::{
         exchange::RequestHead,
     },
     routing::{Destination, Matched, MiddlewareIndex, NamedMiddleware, ReplicaIndex, Snapshot},
-    signing::{HopOrigin, HopTarget, PendingSignature},
     upstream::{
         balance::{Balancer, RotationKey},
         dns::{AddressBook, AddressCursors},
         forward::{self, ConnectLimits, Connection},
+        headers::GATEWAY_HEADER_PREFIX,
         health::Health,
         pool::{Hello, Pool, Protocol},
         tls::UpstreamTls,
@@ -36,9 +36,9 @@ use tokio::time::{Instant, timeout_at};
 
 /// Decisions larger than this are rejected rather than buffered.
 const MAX_DECISION_BYTES: usize = 64 * 1024;
-/// Headers that only Vanguard may set: it keeps control of routing, authority, transport
-/// framing and its own signature. A decision naming one is invalid.
-const RESERVED_REQUEST: [&str; 10] = [
+/// Headers that only Vanguard may set: it keeps control of routing, authority and
+/// transport framing, and of every `vanguard-*` header. A decision naming one is invalid.
+const RESERVED_REQUEST: [&str; 9] = [
     "host",
     "connection",
     "content-length",
@@ -48,7 +48,6 @@ const RESERVED_REQUEST: [&str; 10] = [
     "trailer",
     "transfer-encoding",
     "upgrade",
-    "vanguard-signature",
 ];
 const FRAMING: [&str; 8] = [
     "connection",
@@ -235,22 +234,16 @@ impl WorkerUpstreams<'_> {
 }
 
 /// Calls one named middleware within its timeout, which covers selection, connect, the
-/// retry and the exchange. A connect failure is retried once on another replica. The
-/// request is signed with `key` for the replica that accepted the connection.
+/// retry and the exchange. A connect failure is retried once on another replica. A new
+/// connection's hello is signed with `key` for the replica it goes to.
 pub async fn call(
     upstreams: &WorkerUpstreams<'_>,
     snapshot: &Snapshot,
     index: MiddlewareIndex,
     body: Bytes,
     key: &SigningKey,
-    origin: HopOrigin,
 ) -> Result<Decision, CallbackError> {
     let named = snapshot.named_middleware(index);
-    // Hashed once; a retry sends the same body.
-    let body_sha256: [u8; 32] = ring::digest::digest(&ring::digest::SHA256, &body)
-        .as_ref()
-        .try_into()
-        .expect("SHA-256 is 32 bytes");
     let limits = ConnectLimits::of(snapshot.service(named.provider));
     let deadline = Instant::now() + named.timeout;
     let mut failed: Option<(ReplicaIndex, io::Error)> = None;
@@ -299,22 +292,7 @@ pub async fn call(
     };
     let chosen = snapshot.replica(replica);
     let request = callback_request(&chosen.destination, named, connection.protocol(), body)?;
-    let signature = PendingSignature {
-        key,
-        origin,
-        service: snapshot.signed_service(named.provider),
-        replica: &chosen.id,
-        target: HopTarget::Middleware(&named.name),
-        middleware_headers: &[],
-    };
-    exchange(
-        upstreams,
-        connection,
-        address,
-        (request, signature, &body_sha256),
-        deadline,
-    )
-    .await
+    exchange(upstreams, connection, address, request, deadline).await
 }
 
 /// The callback request for the chosen replica: `POST` to the replica's base path followed
@@ -349,24 +327,16 @@ fn callback_request(
     request.body(RequestBody::from(body)).map_err(unbuildable)
 }
 
-/// The callback request with the signature to make for it and its body's SHA-256.
-type UnsignedCallback<'a> = (Request<RequestBody>, PendingSignature<'a>, &'a [u8; 32]);
-
-/// Signs the callback, sends it, and reads its decision before `deadline`. Bytes may have
-/// reached the provider, so nothing here is retried.
+/// Sends the callback and reads its decision before `deadline`. Bytes may have reached the
+/// provider, so nothing here is retried.
 async fn exchange(
     upstreams: &WorkerUpstreams<'_>,
     connection: Connection,
     address: SocketAddr,
-    (request, signature, body_sha256): UnsignedCallback<'_>,
+    request: Request<RequestBody>,
     deadline: Instant,
 ) -> Result<Decision, CallbackError> {
-    let (mut parts, body) = request.into_parts();
-    // The last change to the head before it is sent.
-    signature
-        .apply(&mut parts, Some(body_sha256))
-        .map_err(|_| CallbackError::Invalid("unsignable callback request"))?;
-    let response = connection.send(upstreams.pool, Request::from_parts(parts, body));
+    let response = connection.send(upstreams.pool, request);
     let response = match timeout_at(deadline, response).await {
         Ok(response) => response.map_err(CallbackError::Exchange)?,
         Err(_) => {
@@ -480,14 +450,15 @@ fn name_of(name: &str) -> Result<HeaderName, CallbackError> {
 
 fn request_name(name: &str) -> Result<HeaderName, CallbackError> {
     let name = name_of(name)?;
-    if RESERVED_REQUEST.contains(&name.as_str()) {
+    if RESERVED_REQUEST.contains(&name.as_str()) || name.as_str().starts_with(GATEWAY_HEADER_PREFIX)
+    {
         return Err(CallbackError::Invalid("reserved request header"));
     }
     Ok(name)
 }
 
 /// An approval's `set` value without leading or trailing spaces and tabs (RFC 9110 §5.5):
-/// an HTTP/1.1 replica's parser drops them, and the signed value must be the one it reads.
+/// an HTTP/1.1 replica's parser drops them, so the value is the one it reads.
 fn set_value_of(value: &str) -> Result<HeaderValue, CallbackError> {
     value_of(value.trim_matches([' ', '\t']))
 }

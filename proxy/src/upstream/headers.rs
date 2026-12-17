@@ -1,12 +1,70 @@
 //! Header rules every forwarded message follows, whatever plugins are enabled.
 
+use crate::{pipeline::exchange::RequestId, routing::Listener};
 use hyper::{
     HeaderMap, Version,
     header::{
-        CONNECTION, COOKIE, HeaderName, HeaderValue, PROXY_AUTHENTICATE, PROXY_AUTHORIZATION, TE,
-        TRANSFER_ENCODING, UPGRADE,
+        CONNECTION, COOKIE, HeaderName, HeaderValue, InvalidHeaderValue, PROXY_AUTHENTICATE,
+        PROXY_AUTHORIZATION, TE, TRANSFER_ENCODING, UPGRADE,
     },
 };
+use std::{io::Write, net::IpAddr};
+
+/// Every header named with this prefix is Vanguard's to set: a client's are removed at
+/// ingress and an approval may not set or remove one.
+pub const GATEWAY_HEADER_PREFIX: &str = "vanguard-";
+/// The client IP as Vanguard resolved it (`crate::client_ip`).
+pub const CLIENT_IP: HeaderName = HeaderName::from_static("vanguard-client-ip");
+/// Vanguard's request ID, logged as `request_id`.
+pub const REQUEST_ID: HeaderName = HeaderName::from_static("vanguard-request-id");
+/// The name of the route that matched.
+pub const ROUTE: HeaderName = HeaderName::from_static("vanguard-route");
+/// The listener the client used: `proxy` or `proxy_tls`.
+pub const LISTENER: HeaderName = HeaderName::from_static("vanguard-listener");
+
+/// Removes every `vanguard-*` header, in any letter case. Requests run it at ingress, after
+/// the client IP is resolved and before any phase, so only Vanguard's own reach a replica.
+pub fn remove_gateway_headers(headers: &mut HeaderMap) {
+    // Header names are stored lowercase. Most requests carry none, so nothing is allocated.
+    let names: Vec<HeaderName> = headers
+        .keys()
+        .filter(|name| name.as_str().starts_with(GATEWAY_HEADER_PREFIX))
+        .cloned()
+        .collect();
+    for name in names {
+        headers.remove(name);
+    }
+}
+
+/// What Vanguard tells a replica about each forwarded request.
+#[derive(Clone, Copy, Debug)]
+pub struct GatewayFacts<'a> {
+    pub client_ip: IpAddr,
+    pub request_id: RequestId,
+    pub route: &'a str,
+    pub listener: Listener,
+}
+
+/// Sets Vanguard's headers on a forwarded request, replacing any value a plugin set. The
+/// last change to the head: nothing can override the gateway's result.
+pub fn set_gateway_headers(
+    headers: &mut HeaderMap,
+    facts: GatewayFacts<'_>,
+) -> Result<(), InvalidHeaderValue> {
+    // An IPv6 address is at most 45 characters and a request ID 32.
+    let mut buffer = [0u8; 48];
+    let formatted = |buffer: &mut [u8; 48], value: &dyn std::fmt::Display| {
+        let mut cursor = std::io::Cursor::new(&mut buffer[..]);
+        write!(cursor, "{value}").expect("48 bytes hold the value");
+        let written = usize::try_from(cursor.position()).expect("at most 48");
+        HeaderValue::from_bytes(&buffer[..written])
+    };
+    headers.insert(CLIENT_IP, formatted(&mut buffer, &facts.client_ip)?);
+    headers.insert(REQUEST_ID, formatted(&mut buffer, &facts.request_id)?);
+    headers.insert(ROUTE, HeaderValue::from_str(facts.route)?);
+    headers.insert(LISTENER, HeaderValue::from_static(facts.listener.as_str()));
+    Ok(())
+}
 
 /// Headers that describe one connection, not the message (RFC 9110 §7.6.1). Hyper writes
 /// its own framing, and proxy credentials are meant for this hop.
@@ -217,6 +275,68 @@ mod tests {
         assert_eq!(
             single.get_all(COOKIE).iter().collect::<Vec<_>>(),
             ["a=1; b=2"]
+        );
+    }
+}
+
+#[cfg(test)]
+mod gateway_header_tests {
+    use super::*;
+
+    #[test]
+    fn every_vanguard_header_is_removed_in_any_letter_case() {
+        let mut headers = HeaderMap::new();
+        for name in [
+            "Vanguard-Client-Ip",
+            "vanguard-route",
+            "VANGUARD-anything",
+            "x-vanguard-kept",
+            "authorization",
+        ] {
+            let name = HeaderName::from_bytes(name.as_bytes()).unwrap();
+            headers.append(name, HeaderValue::from_static("v"));
+        }
+        remove_gateway_headers(&mut headers);
+        let mut left: Vec<_> = headers.keys().map(HeaderName::as_str).collect();
+        left.sort_unstable();
+        assert_eq!(left, ["authorization", "x-vanguard-kept"]);
+    }
+
+    #[test]
+    fn the_facts_replace_any_earlier_value() {
+        let mut headers = HeaderMap::new();
+        headers.append(ROUTE, HeaderValue::from_static("forged"));
+        headers.append(ROUTE, HeaderValue::from_static("twice"));
+        let facts = GatewayFacts {
+            client_ip: "2001:db8::7".parse().unwrap(),
+            request_id: RequestId::new(0x7f3a_9c0e_5b2d_4f81, 0x2a),
+            route: "orders-read",
+            listener: Listener::ProxyTls,
+        };
+        set_gateway_headers(&mut headers, facts).unwrap();
+        fn values(headers: &HeaderMap, name: HeaderName) -> Vec<String> {
+            headers
+                .get_all(name)
+                .iter()
+                .map(|value| value.to_str().unwrap().to_owned())
+                .collect()
+        }
+        assert_eq!(values(&headers, CLIENT_IP), ["2001:db8::7"]);
+        assert_eq!(
+            values(&headers, REQUEST_ID),
+            ["7f3a9c0e5b2d4f81000000000000002a"]
+        );
+        assert_eq!(values(&headers, ROUTE), ["orders-read"]);
+        assert_eq!(values(&headers, LISTENER), ["proxy_tls"]);
+        // The longest IPv6 text form fits the buffer.
+        let longest = GatewayFacts {
+            client_ip: "1111:2222:3333:4444:5555:6666:7777:8888".parse().unwrap(),
+            ..facts
+        };
+        set_gateway_headers(&mut headers, longest).unwrap();
+        assert_eq!(
+            values(&headers, CLIENT_IP),
+            ["1111:2222:3333:4444:5555:6666:7777:8888"]
         );
     }
 }

@@ -7,20 +7,21 @@
 //!
 //! Compose layers with Tower's `ServiceBuilder` (for example `axum::middleware::from_fn`
 //! and `from_fn_with_state`) and pass them to [`callback`] with the service's
-//! [`GatewayVerifier`]. Every callback's gateway signature is checked first, body included,
-//! and must name a middleware this service provides; anything else answers `401` and no
-//! layer runs. For each verified callback the SDK rebuilds the client's request from its
-//! metadata (no body), runs the layers in their normal order, and ends with [`Approve`]:
+//! [`HelloVerifier`], and serve the app with [`crate::serve`]. A callback is accepted only
+//! on a connection whose hello passed, and only for a middleware the hello's service
+//! version provides; anything else answers `401` and no layer runs. For each accepted
+//! callback the SDK rebuilds the client's request from its metadata (no body), runs the
+//! layers in their normal order, and ends with [`Approve`]:
 //!
 //! - If the response that comes back is the one [`Approve`] produced, possibly with
 //!   headers added by layers, Vanguard forwards the request with the request headers as
 //!   the layers left them (`set` and `remove` edits) and adds those response headers.
 //! - Any other response, even a `2xx`, is returned to the client instead of forwarding.
 //!
-//! Layers can read [`GatewayContext`] with `Extension<GatewayContext>`, and the verified
-//! signature with `Extension<VerifiedGatewayRequest>`.
+//! Layers can read [`GatewayContext`] with `Extension<GatewayContext>`, and the
+//! connection's verified hello with `Extension<ConnectionHello>`.
 
-use crate::signature::{GatewayVerifier, VerifiedGatewayRequest, log_refusal};
+use crate::hello::{ConnectionHello, HelloVerifier};
 use axum::{
     Router,
     body::{Body, to_bytes},
@@ -44,8 +45,8 @@ use tower::{Layer, Service, ServiceExt};
 const MAX_CALLBACK_BYTES: usize = 64 * 1024;
 /// Short-circuit bodies larger than this are cut, matching Vanguard's decision limit.
 const MAX_RESPONSE_BYTES: usize = 48 * 1024;
-/// Headers Vanguard keeps for itself; never sent as edits.
-const RESERVED: [&str; 10] = [
+/// Headers Vanguard keeps for itself; never sent as edits. So is every `vanguard-*` header.
+const RESERVED: [&str; 9] = [
     "host",
     "connection",
     "content-length",
@@ -55,8 +56,11 @@ const RESERVED: [&str; 10] = [
     "trailer",
     "transfer-encoding",
     "upgrade",
-    "vanguard-signature",
 ];
+
+fn reserved(name: &HeaderName) -> bool {
+    RESERVED.contains(&name.as_str()) || name.as_str().starts_with("vanguard-")
+}
 
 /// Gateway metadata about the request, read from the callback body, for layers to read.
 #[derive(Clone, Debug)]
@@ -100,9 +104,10 @@ impl Service<Request> for Approve {
 }
 
 /// A router with Vanguard's callback at `/`. Nest it at the named middleware's path,
-/// `/_vanguard/middleware/{name}` by default, on the app's normal private listener.
-/// `verifier` checks every callback before any layer runs.
-pub fn callback<L>(verifier: &GatewayVerifier, layers: L) -> Router
+/// `/_vanguard/middleware/{name}` by default, in the app [`crate::serve`] serves with
+/// `verifier`. Before any layer runs, the callback must have arrived on a connection whose
+/// hello passed, and name a middleware the hello's service version provides.
+pub fn callback<L>(verifier: &HelloVerifier, layers: L) -> Router
 where
     L: Layer<Approve>,
     L::Service:
@@ -117,36 +122,31 @@ where
     )
 }
 
-async fn answer<S>(chain: S, verifier: GatewayVerifier, request: Request) -> Response
+async fn answer<S>(chain: S, verifier: HelloVerifier, request: Request) -> Response
 where
     S: Service<Request, Response = Response, Error = Infallible>,
 {
     let (parts, body) = request.into_parts();
+    // Only a connection whose hello passed carries one; `crate::serve` inserts it.
+    let Some(hello) = parts.extensions.get::<ConnectionHello>().cloned() else {
+        log::warn!(event = "sdk.callback_refused", path = parts.uri.path(); "refused a middleware callback that did not arrive on a verified Vanguard connection; serve the app with vanguard_sdk::serve");
+        return StatusCode::UNAUTHORIZED.into_response();
+    };
     let Ok(body) = to_bytes(body, MAX_CALLBACK_BYTES).await else {
         return StatusCode::PAYLOAD_TOO_LARGE.into_response();
-    };
-    // The one check before any layer runs: the gateway signature over the request and its
-    // body, naming a middleware this service provides.
-    let verified = match verifier.verify_callback(&parts, &body).await {
-        Ok(verified) => verified,
-        Err(error) => {
-            log_refusal(&error, &parts);
-            return StatusCode::UNAUTHORIZED.into_response();
-        }
     };
     let Ok(metadata) = serde_json::from_slice::<Metadata>(&body) else {
         return StatusCode::BAD_REQUEST.into_response();
     };
-    // The signed `m` and the body's name agree, or the callback is not what was signed for.
-    if verified.middleware() != Some(metadata.middleware.as_str()) {
-        return StatusCode::BAD_REQUEST.into_response();
+    // The connection was opened for a service version; it must provide this middleware.
+    if !verifier.provides(&hello, &metadata.middleware) {
+        log::error!(event = "sdk.callback_refused", service = hello.service(), version = hello.version(), middleware = metadata.middleware.as_str(); "refused a callback for a middleware this service version does not provide");
+        return StatusCode::UNAUTHORIZED.into_response();
     }
     let Some((mut request, original)) = metadata.into_request() else {
         return StatusCode::BAD_REQUEST.into_response();
     };
-    request
-        .extensions_mut()
-        .insert::<VerifiedGatewayRequest>(verified);
+    request.extensions_mut().insert(hello);
     let Ok(response) = chain.oneshot(request).await;
     let decision = decide(&original, response).await;
     (
@@ -223,7 +223,7 @@ async fn decide(original: &HeaderMap, response: Response) -> Value {
 fn edits(original: &HeaderMap, edited: &HeaderMap) -> (Map<String, Value>, Vec<String>) {
     let mut set = Map::new();
     for name in edited.keys() {
-        if RESERVED.contains(&name.as_str()) {
+        if reserved(name) {
             continue;
         }
         let after: Vec<_> = edited.get_all(name).iter().collect();
@@ -234,7 +234,7 @@ fn edits(original: &HeaderMap, edited: &HeaderMap) -> (Map<String, Value>, Vec<S
     }
     let remove = original
         .keys()
-        .filter(|name| !edited.contains_key(*name) && !RESERVED.contains(&name.as_str()))
+        .filter(|name| !edited.contains_key(*name) && !reserved(name))
         .map(|name| name.as_str().to_owned())
         .collect::<BTreeSet<_>>()
         .into_iter()
@@ -245,7 +245,7 @@ fn edits(original: &HeaderMap, edited: &HeaderMap) -> (Map<String, Value>, Vec<S
 fn header_object(headers: &HeaderMap) -> Map<String, Value> {
     let mut object = Map::new();
     for name in headers.keys() {
-        if RESERVED.contains(&name.as_str()) {
+        if reserved(name) {
             continue;
         }
         let all: Vec<_> = headers.get_all(name).iter().collect();

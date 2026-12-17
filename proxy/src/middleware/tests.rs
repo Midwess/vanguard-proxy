@@ -25,8 +25,8 @@ use std::{
 };
 use tokio::{net::TcpListener, task::LocalSet};
 
-/// What a provider replica received: the path it was called at, the JSON body, and what
-/// a signature check needs.
+/// What a provider replica received: the path it was called at, the JSON body, and its
+/// request line and headers.
 struct Received {
     path: String,
     body: Value,
@@ -35,23 +35,8 @@ struct Received {
     /// `Host`, as an HTTP/1.1 replica receives the authority.
     authority: String,
     path_and_query: String,
-    /// Every `Vanguard-Signature` value, in order.
-    signatures: Vec<String>,
-}
-
-impl Received {
-    /// Verifies the one signature this callback carried, over its request and body.
-    fn verified(&self) -> crate::signing::testing::Signed {
-        assert_eq!(self.signatures.len(), 1, "{:?}", self.signatures);
-        crate::signing::testing::verify(
-            &self.signatures[0],
-            &self.method,
-            &self.authority,
-            &self.path_and_query,
-            |_| Vec::new(),
-            Some(&self.raw),
-        )
-    }
+    /// The names of the `vanguard-*` headers the callback carried.
+    gateway_headers: Vec<String>,
 }
 
 /// A scripted provider replica that answers every callback with `answer` after `delay`,
@@ -108,10 +93,11 @@ impl Callback {
                                 .get("host")
                                 .map(|host| host.to_str().unwrap().to_owned())
                                 .unwrap_or_default();
-                            let signatures = headers
-                                .get_all("vanguard-signature")
-                                .iter()
-                                .map(|value| value.to_str().unwrap().to_owned())
+                            let gateway_headers = headers
+                                .keys()
+                                .map(|name| name.as_str())
+                                .filter(|name| name.starts_with("vanguard-"))
+                                .map(str::to_owned)
                                 .collect();
                             let raw = request.into_body().collect().await.unwrap().to_bytes();
                             log.borrow_mut().push(Received {
@@ -121,7 +107,7 @@ impl Callback {
                                 method,
                                 authority,
                                 path_and_query,
-                                signatures,
+                                gateway_headers,
                             });
                             tokio::time::sleep(delay).await;
                             let mut response =
@@ -210,8 +196,6 @@ mod chain {
                     256 * 1024,
                     "the body streamed upstream"
                 );
-                // The signature covers the head only: no body line for a forward.
-                crate::signing::testing::verify_described(&reply.body);
 
                 let received = callback.received.borrow();
                 assert_eq!(received.len(), 1);
@@ -712,7 +696,7 @@ mod failures {
         LocalSet::new()
             .run_until(async {
                 let upstream = TestUpstream::start(Speaks::Http1, Duration::ZERO).await;
-                // As the SDK answers a callback whose gateway signature it rejects.
+                // As the SDK answers a callback for a middleware its service does not provide.
                 let rejecting =
                     Callback::start(StatusCode::UNAUTHORIZED, json!({}), Duration::ZERO).await;
                 let audit = Callback::approving().await;
@@ -872,9 +856,9 @@ mod decisions {
                     json!({"set": {"host": "elsewhere.example"}}),
                     json!({"remove": ["content-length"]}),
                     json!({"set": {"transfer-encoding": "chunked"}}),
-                    json!({"set": {"vanguard-signature": "v2;forged"}}),
-                    json!({"set": {"Vanguard-Signature": "v2;forged"}}),
-                    json!({"remove": ["vanguard-signature"]}),
+                    json!({"set": {"vanguard-client-ip": "10.0.0.1"}}),
+                    json!({"set": {"Vanguard-Anything": "x"}}),
+                    json!({"remove": ["vanguard-request-id"]}),
                 ] {
                     let callback = Callback::answering(
                         json!({"decision": "approve", "request_headers": edits}),
@@ -1122,26 +1106,26 @@ mod hellos {
     }
 }
 
-mod signatures {
+mod gateway_headers {
     use super::*;
-    use crate::signing::testing::verify_described;
+
+    fn gateway_lines(body: &Value) -> Value {
+        let mut lines = serde_json::Map::new();
+        for (name, values) in body["header_lines"].as_object().unwrap() {
+            if name.starts_with("vanguard-") {
+                lines.insert(name.clone(), values.clone());
+            }
+        }
+        Value::Object(lines)
+    }
 
     #[tokio::test]
-    async fn a_callback_is_signed_for_its_provider_and_middleware() {
+    async fn the_forward_carries_vanguards_facts_and_the_callback_its_payload() {
         LocalSet::new()
             .run_until(async {
                 let upstream = TestUpstream::start(Speaks::Http1, Duration::ZERO).await;
                 let callback = Callback::approving().await;
-                let mut identity = Provider::new("identity", "auth", []);
-                identity.replicas = vec![(
-                    "identity-2b1d".into(),
-                    format!("http://{}/app", callback.addr),
-                    1,
-                    "current",
-                )];
-                let gateway = Setup::to(base(&upstream, "http"))
-                    .with_chain(&["auth"], vec![identity])
-                    .gateway();
+                let gateway = guarded(&upstream, &callback).gateway();
                 let request = Request::builder()
                     .uri("/r/orders?id=7")
                     .header("host", "orders.example")
@@ -1153,38 +1137,30 @@ mod signatures {
 
                 let received = callback.received.borrow();
                 let call = &received[0];
-                // Verified over POST, the replica's authority, the base path and the
-                // middleware path, and the SHA-256 of the exact body bytes.
-                let signature = call.verified();
                 assert_eq!(call.method, "POST");
                 assert_eq!(call.authority, callback.addr.to_string());
-                assert_eq!(call.path_and_query, "/app/_vanguard/middleware/auth");
-                assert_eq!(
-                    signature.keys(),
-                    ["k", "t", "i", "a", "s", "r", "m", "l", "c"],
-                    "m instead of rt, never h"
+                assert_eq!(call.path_and_query, "/_vanguard/middleware/auth");
+                assert!(
+                    call.gateway_headers.is_empty(),
+                    "{:?}",
+                    call.gateway_headers
                 );
-                assert_eq!(signature.get("a"), Some("0"));
-                assert_eq!(signature.get("s"), Some("identity@1.0.0"));
-                assert_eq!(signature.get("r"), Some("identity-2b1d"));
-                assert_eq!(signature.get("m"), Some("auth"));
-                assert_eq!(signature.get("l"), Some("proxy"));
-                assert_eq!(signature.get("c"), Some("192.0.2.10"));
+                let request_id = call.body["request_id"].as_str().unwrap();
                 assert_eq!(
-                    signature.get("i"),
-                    call.body["request_id"].as_str(),
-                    "the payload's request ID"
+                    gateway_lines(&reply.body),
+                    json!({
+                        "vanguard-client-ip": ["192.0.2.10"],
+                        "vanguard-request-id": [request_id],
+                        "vanguard-route": ["route"],
+                        "vanguard-listener": ["proxy"],
+                    })
                 );
-                // The forward is the next hop of the same request.
-                let forward = verify_described(&reply.body);
-                assert_eq!(forward.get("a"), Some("1"));
-                assert_eq!(forward.get("i"), signature.get("i"));
             })
             .await;
     }
 
     #[tokio::test]
-    async fn a_refused_connect_signs_for_the_replica_that_accepted() {
+    async fn a_refused_connect_says_hello_to_the_replica_that_accepted() {
         LocalSet::new()
             .run_until(async {
                 let upstream = TestUpstream::start(Speaks::Http1, Duration::ZERO).await;
@@ -1201,21 +1177,20 @@ mod signatures {
                 for _ in 0..3 {
                     let reply = send(&gateway, get("/r")).await;
                     assert_eq!(reply.status, StatusCode::OK);
-                    // The callback's number is taken whether or not its first connect fails.
-                    assert_eq!(verify_described(&reply.body).get("a"), Some("1"));
-                }
-                for call in callback.received.borrow().iter() {
-                    let signature = call.verified();
-                    assert_eq!(signature.get("r"), Some("r1"));
-                    assert_eq!(signature.get("a"), Some("0"));
                 }
                 assert_eq!(callback.calls(), 3);
+                let hellos = callback.hellos.borrow();
+                assert!(!hellos.is_empty());
+                for hello in hellos.iter() {
+                    assert_eq!(hello.replica, "r1");
+                    assert_eq!(hello.service, "identity@1.0.0");
+                }
             })
             .await;
     }
 
     #[tokio::test]
-    async fn a_chain_numbers_every_hop_and_the_forward_names_what_middleware_set() {
+    async fn headers_middleware_sets_reach_the_upstream() {
         LocalSet::new()
             .run_until(async {
                 let upstream = TestUpstream::start(Speaks::Http1, Duration::ZERO).await;
@@ -1240,27 +1215,34 @@ mod signatures {
                     .gateway();
                 let reply = send(&gateway, get("/r")).await;
                 assert_eq!(reply.status, StatusCode::OK, "{:?}", reply.body);
-                let first = auth.received.borrow()[0].verified();
-                let second = admin.received.borrow()[0].verified();
-                assert_eq!(
-                    (first.get("a"), first.get("s"), first.get("m")),
-                    (Some("0"), Some("identity@1.0.0"), Some("auth"))
-                );
-                assert_eq!(
-                    (second.get("a"), second.get("s"), second.get("m")),
-                    (Some("1"), Some("policy@1.0.0"), Some("admin-only"))
-                );
-                let forward = verify_described(&reply.body);
-                assert_eq!(forward.get("a"), Some("2"));
-                assert_eq!(forward.get("i"), first.get("i"));
-                assert_eq!(forward.get("i"), second.get("i"));
-                // First-set order without duplicates; the approval's names are in its
-                // body's (sorted) order. The values were signed one line each.
-                assert_eq!(forward.signed_headers(), ["x-role", "x-user-id", "x-tenant"]);
-                assert_eq!(
-                    reply.body["header_lines"]["x-role"],
-                    json!(["reader", "auditor"])
-                );
+                let lines = &reply.body["header_lines"];
+                assert_eq!(lines["x-role"], json!(["reader", "auditor"]));
+                assert_eq!(lines["x-user-id"], json!(["u-42"]));
+                assert_eq!(lines["x-tenant"], json!(["t-1"]));
+                // Both callbacks belong to the request the upstream received.
+                let request_id = &lines["vanguard-request-id"][0];
+                assert_eq!(&auth.received.borrow()[0].body["request_id"], request_id);
+                assert_eq!(&admin.received.borrow()[0].body["request_id"], request_id);
+            })
+            .await;
+    }
+
+    #[tokio::test]
+    async fn an_approval_cannot_set_or_remove_a_vanguard_header() {
+        LocalSet::new()
+            .run_until(async {
+                for decision in [
+                    json!({"decision": "approve", "request_headers": {"set": {"vanguard-client-ip": "10.0.0.1"}}}),
+                    json!({"decision": "approve", "request_headers": {"set": {"Vanguard-Route": "admin"}}}),
+                    json!({"decision": "approve", "request_headers": {"remove": ["vanguard-request-id"]}}),
+                ] {
+                    let upstream = TestUpstream::start(Speaks::Http1, Duration::ZERO).await;
+                    let callback = Callback::answering(decision.clone()).await;
+                    let gateway = guarded(&upstream, &callback).gateway();
+                    let reply = send(&gateway, get("/r")).await;
+                    assert_eq!(reply.status, StatusCode::BAD_GATEWAY, "{decision}");
+                    assert_eq!(upstream.observed.requests.get(), 0);
+                }
             })
             .await;
     }
@@ -1287,16 +1269,12 @@ mod signatures {
                 assert_eq!(reply.status, StatusCode::OK, "{:?}", reply.body);
                 assert_eq!(reply.body["header_lines"]["x-user-id"], json!(["u-42"]));
                 assert!(reply.body["header_lines"].get("keep-alive").is_none());
-                assert_eq!(
-                    verify_described(&reply.body).signed_headers(),
-                    ["x-user-id"]
-                );
             })
             .await;
     }
 
     #[tokio::test]
-    async fn listed_and_signature_headers_never_reach_a_callback_payload() {
+    async fn listed_and_gateway_headers_never_reach_a_callback_payload() {
         LocalSet::new()
             .run_until(async {
                 let upstream = TestUpstream::start(Speaks::Http1, Duration::ZERO).await;
@@ -1305,7 +1283,7 @@ mod signatures {
                 identity.provides = vec![declaration(
                     "auth",
                     200,
-                    &["authorization", "x-foo", "vanguard-signature", "x-kept"],
+                    &["authorization", "x-foo", "vanguard-client-ip", "x-kept"],
                 )];
                 let gateway = Setup::to(base(&upstream, "http"))
                     .with_chain(&["auth"], vec![identity])
@@ -1317,20 +1295,23 @@ mod signatures {
                     .header("authorization", "Bearer t0k3n")
                     .header("x-foo", "1")
                     .header("x-kept", "2")
-                    .header("Vanguard-Signature", "v2;forged")
+                    .header("Vanguard-Client-Ip", "10.9.9.9")
                     .body(Bytes::new())
                     .unwrap();
                 let reply = send(&gateway, request).await;
                 assert_eq!(reply.status, StatusCode::OK, "{:?}", reply.body);
                 let received = callback.received.borrow();
                 assert_eq!(received[0].body["headers"], json!({"x-kept": ["2"]}));
-                received[0].verified();
+                assert_eq!(
+                    reply.body["header_lines"]["vanguard-client-ip"],
+                    json!(["192.0.2.10"])
+                );
             })
             .await;
     }
 
     #[tokio::test]
-    async fn padded_approval_values_are_forwarded_and_signed_trimmed() {
+    async fn padded_approval_values_are_forwarded_trimmed() {
         LocalSet::new()
             .run_until(async {
                 let upstream = TestUpstream::start(Speaks::Http1, Duration::ZERO).await;
@@ -1345,7 +1326,6 @@ mod signatures {
                 let lines = &reply.body["header_lines"];
                 assert_eq!(lines["x-user-id"], json!(["u-42"]));
                 assert_eq!(lines["x-role"], json!(["reader", "auditor"]));
-                verify_described(&reply.body);
             })
             .await;
     }

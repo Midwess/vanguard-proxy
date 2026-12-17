@@ -9,6 +9,8 @@ mod client_ip_tests;
 #[cfg(test)]
 mod dispatch_timing;
 pub(crate) mod exchange;
+#[cfg(test)]
+mod gateway_headers_tests;
 pub(crate) mod log;
 #[cfg(test)]
 mod log_tests;
@@ -23,13 +25,12 @@ use crate::{
     body::{Completion, OpenExchange, RequestBody, ResponseBody},
     client_ip,
     routing::Router,
-    signing::{self, HopOrigin, HopTarget, PendingSignature},
     tunnel::UpstreamUpgrade,
     upstream::{
         forward::{self, ForwardError},
         headers::{
-            is_websocket_upgrade, remove_connection_options, remove_hop_by_hop,
-            set_websocket_upgrade,
+            GatewayFacts, is_websocket_upgrade, remove_connection_options, remove_gateway_headers,
+            remove_hop_by_hop, set_websocket_upgrade,
         },
         health::Health,
         pool::Pool,
@@ -149,9 +150,9 @@ impl RequestPipeline {
         // headers at ingress must run after this line; `pipeline::client_ip_tests` pins the
         // order.
         let client_ip = client_ip::resolve(client.peer, &parts.headers, &self.trusted_proxies);
-        // A client never presents a gateway signature, to a plugin, a callback or an
-        // upstream; every value goes, in any letter case.
-        parts.headers.remove(signing::SIGNATURE_HEADER);
+        // A client never presents Vanguard's own headers, to a plugin, a callback or an
+        // upstream: every `vanguard-*` header goes, in any letter case.
+        remove_gateway_headers(&mut parts.headers);
         // Nor removes a header a plugin or middleware sets: the names it lists in
         // `Connection` go now, before any phase. The fixed hop-by-hop names stay until
         // `Balance`, where the WebSocket check still reads `Upgrade`.
@@ -279,7 +280,7 @@ impl RequestPipeline {
             .map_err(|_| ForwardError::InvalidTarget)?
             .borrow()
             .clone();
-        // Never dial what cannot be signed.
+        // Never open a connection whose hello cannot be signed.
         let Some(key) = route.snapshot().signing_key() else {
             return Err(ForwardError::NoSigningKey);
         };
@@ -338,36 +339,19 @@ impl RequestPipeline {
                 }
             }
         };
-        // The forward is the request's last hop: it takes the next number and every header
-        // name middleware set.
-        let (parts, rewrite, origin, middleware_headers) = match exchange.write::<RequestHead>() {
+        let (parts, rewrite, facts) = match exchange.write::<RequestHead>() {
             Ok(mut head) => {
-                let origin = HopOrigin {
-                    request_id: head.id,
-                    hop: head.signing.next_hop(),
-                    listener: head.listener,
+                let facts = GatewayFacts {
                     client_ip: head.client_ip(),
+                    request_id: head.id,
+                    route: route.matched().route,
+                    listener: head.listener,
                 };
-                let names = head.signing.take_middleware_headers();
-                (
-                    head.take_parts(),
-                    std::mem::take(&mut head.rewrite),
-                    origin,
-                    names,
-                )
+                (head.take_parts(), std::mem::take(&mut head.rewrite), facts)
             }
             Err(_) => return Err(ForwardError::InvalidTarget),
         };
         let (replica, address) = target;
-        let matched = route.matched();
-        let signature = PendingSignature {
-            key,
-            origin,
-            service: matched.signed_service,
-            replica: &route.replica(replica).id,
-            target: HopTarget::Route(matched.route),
-            middleware_headers: &middleware_headers,
-        };
         let response = forward::send(
             &pool,
             connection,
@@ -376,7 +360,7 @@ impl RequestPipeline {
             parts,
             &rewrite,
             body,
-            signature,
+            facts,
         )
         .await;
         if response.is_ok()
@@ -499,8 +483,8 @@ fn forward_error(error: ForwardError, route_id: &str) -> LocalReply {
     local.take().expect("message sets a reply")
 }
 
-/// The answer to every hop the snapshot cannot sign: `503`, nothing dialed. Logged at
-/// error level, at most once per window on each worker.
+/// The answer to every request whose connection hello the snapshot cannot sign: `503`,
+/// nothing dialed. Logged at error level, at most once per window on each worker.
 pub(crate) fn no_signing_key() -> LocalReply {
     if let Some(suppressed) = crate::repeats::admit("signing.key_unavailable", "") {
         ::log::error!(event = "signing.key_unavailable", status = 503, suppressed = suppressed; "the gateway has no usable signing key; the request was not sent");

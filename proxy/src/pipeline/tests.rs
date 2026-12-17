@@ -175,14 +175,17 @@ async fn reject_hop_by_hop(
 }
 
 /// Runs first in `Route` and in `Access`: a header the client listed in `Connection` and a
-/// client's signature are gone before any phase, and the fixed hop-by-hop fields are
-/// still there.
+/// client's `vanguard-*` headers are gone before any phase, and the fixed hop-by-hop fields
+/// are still there.
 async fn reject_ingress_leftovers(
     head: Read<'_, RequestHead>,
     mut local: Mut<'_, LocalResponse>,
 ) -> sec::Result<Flow> {
     let headers = head.headers();
-    let leftover = headers.contains_key("x-foo") || headers.contains_key("vanguard-signature");
+    let leftover = headers.contains_key("x-foo")
+        || headers
+            .keys()
+            .any(|name| name.as_str().starts_with("vanguard-"));
     let fixed_kept = headers.contains_key("keep-alive") && headers.contains_key("connection");
     if leftover || !fixed_kept {
         local.message(StatusCode::INTERNAL_SERVER_ERROR, "ingress leftovers");
@@ -212,8 +215,8 @@ async fn hop_by_hop_headers_are_gone_before_balance() {
         .header("x-foo", "1")
         .header("proxy-authorization", "Basic abc")
         .header("x-end-to-end", "1")
-        .header("Vanguard-Signature", "v2;forged")
-        .header("vanguard-signature", "v2;forged too")
+        .header("Vanguard-Client-Ip", "10.0.0.1")
+        .header("vanguard-route", "forged")
         .body(())
         .unwrap();
     let response = pipeline.handle(request, crate::fixtures::client()).await;

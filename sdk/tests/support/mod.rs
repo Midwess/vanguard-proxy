@@ -132,24 +132,10 @@ pub async fn named_server(name: &'static str) -> (SocketAddr, Arc<AtomicUsize>) 
     (addr, served)
 }
 
-/// Signs requests the way Vanguard does, with an ed25519 key of one generation.
+/// Signs connection hellos the way Vanguard does, with an ed25519 key of one generation.
 pub struct TestSigner {
     key_pair: ring::signature::Ed25519KeyPair,
     pub generation: u32,
-}
-
-/// The fields of one hop, before `sig`.
-pub struct Hop<'a> {
-    pub request_id: &'a str,
-    pub hop: u16,
-    /// `name@version`.
-    pub service: &'a str,
-    pub replica: &'a str,
-    /// `rt=<route>` or `m=<middleware>`.
-    pub target: &'a str,
-    pub listener: &'a str,
-    pub client_ip: &'a str,
-    pub signed_headers: &'a [&'a str],
 }
 
 impl TestSigner {
@@ -194,77 +180,6 @@ impl TestSigner {
                 .encode(self.key_pair.public_key().as_ref()),
             "created_at": "2026-12-16T09:00:00+00:00",
         })
-    }
-
-    /// Signs `request` as it is, at `signed_at` (unix seconds), replacing any signature:
-    /// its method, authority (the URI's, else `Host`), path and query, the values of
-    /// `hop.signed_headers`, and `body` for callbacks.
-    pub fn sign<B>(
-        &self,
-        request: &mut axum::http::Request<B>,
-        hop: &Hop<'_>,
-        signed_at: u64,
-        body: Option<&[u8]>,
-    ) {
-        let mut prefix = format!(
-            "v2;k={};t={signed_at};i={};a={};s={};r={};{};l={};c={}",
-            self.generation,
-            hop.request_id,
-            hop.hop,
-            hop.service,
-            hop.replica,
-            hop.target,
-            hop.listener,
-            hop.client_ip
-        );
-        if !hop.signed_headers.is_empty() {
-            prefix.push_str(";h=");
-            prefix.push_str(&hop.signed_headers.join(","));
-        }
-        let authority = match request.uri().authority() {
-            Some(authority) => authority.as_str().as_bytes().to_vec(),
-            None => request
-                .headers()
-                .get("host")
-                .map(|host| host.as_bytes().to_vec())
-                .unwrap_or_default(),
-        };
-        let path = request
-            .uri()
-            .path_and_query()
-            .map_or("/", |path| path.as_str())
-            .to_owned();
-        let mut text = prefix.clone().into_bytes();
-        for line in [
-            request.method().as_str().as_bytes(),
-            &authority,
-            path.as_bytes(),
-        ] {
-            text.push(b'\n');
-            text.extend_from_slice(line);
-        }
-        for name in hop.signed_headers {
-            for value in request.headers().get_all(*name) {
-                text.push(b'\n');
-                text.extend_from_slice(name.as_bytes());
-                text.push(b':');
-                text.extend_from_slice(value.as_bytes());
-            }
-        }
-        if let Some(body) = body {
-            text.push(b'\n');
-            let digest = ring::digest::digest(&ring::digest::SHA256, body);
-            for byte in digest.as_ref() {
-                text.extend_from_slice(format!("{byte:02x}").as_bytes());
-            }
-        }
-        use base64::Engine;
-        let signature =
-            base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(self.key_pair.sign(&text));
-        request.headers_mut().insert(
-            "vanguard-signature",
-            format!("{prefix};sig={signature}").parse().unwrap(),
-        );
     }
 }
 
@@ -327,8 +242,8 @@ pub fn unix_now() -> u64 {
         .as_secs()
 }
 
-/// A fake admin for gateway signing: answers startup registrations with its keys and
-/// serves them at `GET /signing-keys`, counting those requests.
+/// A fake admin for the gateway's signing keys: answers startup registrations with its
+/// keys and serves them at `GET /signing-keys`, counting those requests.
 pub struct SigningAdmin {
     pub url: String,
     pub state: Arc<SigningState>,
@@ -397,18 +312,6 @@ impl SigningAdmin {
         (admin, registration)
     }
 
-    /// The gateway signature verifier built from a startup registration.
-    pub async fn verifier(
-        &self,
-        service: &str,
-        version: &str,
-        replica: &str,
-        provides: &[&str],
-    ) -> vanguard_sdk::GatewayVerifier {
-        let (admin, registration) = self.register(service, version, replica, provides).await;
-        vanguard_sdk::GatewayVerifier::new(&admin, &registration).unwrap()
-    }
-
     /// The connection hello verifier built from a startup registration.
     pub async fn hello_verifier(
         &self,
@@ -460,4 +363,31 @@ async fn signing_keys(State(state): State<Arc<SigningState>>) -> Response {
         body.to_string(),
     )
         .into_response()
+}
+
+/// Sends `request` over a new connection to `addr` that opens with `signer`'s hello for
+/// `service` (`name@version`) and `replica`, as Vanguard does. `None` when the server
+/// closed the connection instead of answering.
+pub async fn through_hello(
+    addr: SocketAddr,
+    signer: &TestSigner,
+    service: &str,
+    replica: &str,
+    request: hyper::Request<String>,
+) -> Option<(StatusCode, bytes::Bytes)> {
+    use http_body_util::BodyExt;
+    use tokio::io::AsyncWriteExt;
+    let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let source = stream.local_addr().unwrap();
+    let hello = signer.hello(source, addr, service, replica, unix_now());
+    stream.write_all(&hello).await.unwrap();
+    let (mut sender, connection) =
+        hyper::client::conn::http1::handshake(hyper_util::rt::TokioIo::new(stream))
+            .await
+            .ok()?;
+    tokio::spawn(connection);
+    let response = sender.send_request(request).await.ok()?;
+    let status = response.status();
+    let body = response.into_body().collect().await.ok()?.to_bytes();
+    Some((status, body))
 }

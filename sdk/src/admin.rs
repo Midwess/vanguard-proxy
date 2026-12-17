@@ -136,8 +136,8 @@ impl AdminClient {
     }
 
     /// The gateway's public signing keys that are not retired, by generation
-    /// (`GET /signing-keys`). [`crate::GatewayVerifier`] fetches them again itself when a
-    /// request names a generation it does not know.
+    /// (`GET /signing-keys`). [`crate::HelloVerifier`] fetches them again itself when a
+    /// connection hello names a generation it does not know.
     pub async fn signing_keys(&self) -> Result<Vec<GatewayPublicKey>> {
         #[derive(Deserialize)]
         struct Keys {
@@ -448,7 +448,7 @@ impl PluginDefinition {
 }
 
 /// What admin recorded for one startup registration. Build a
-/// [`crate::GatewayVerifier`] from it.
+/// [`crate::HelloVerifier`] from it.
 #[derive(Clone, Debug, Deserialize)]
 pub struct Registration {
     pub status: ReplicaStatus,
@@ -474,7 +474,7 @@ pub struct Registration {
 /// A gateway public key, from `GET /signing-keys` or the registration response.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 pub struct GatewayPublicKey {
-    /// The key generation, the signature's `k`.
+    /// The key generation a connection hello names.
     pub generation: u32,
     /// `ed25519`.
     pub algorithm: String,

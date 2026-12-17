@@ -1,6 +1,6 @@
 //! The client IP through `RequestPipeline::handle`: caller groups, the completion record,
-//! forwarding headers left as the client sent them, and the ingress order that
-//! `gateway-signing` must keep.
+//! forwarding headers left as the client sent them, and the ingress order: the client IP
+//! first, then removing `vanguard-*` and `Connection`-listed headers.
 
 use super::{RequestPipeline, log::take_records};
 use crate::{
@@ -226,8 +226,8 @@ mod forwarding_headers {
     /// Ingress order: the client IP is resolved from the headers as received, before
     /// hop-by-hop removal. A client behind a trusted balancer that lists
     /// `x-forwarded-for` in `Connection` must not make the client IP fall back to the
-    /// balancer. `gateway-signing` moves `Connection` removal to ingress; it must stay after
-    /// the resolution for this test to pass.
+    /// balancer. `Connection` removal runs at ingress too; it must stay after the
+    /// resolution for this test to pass.
     #[tokio::test]
     async fn a_header_listed_in_connection_still_names_the_client() {
         LocalSet::new()

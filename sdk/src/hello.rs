@@ -343,6 +343,15 @@ impl HelloVerifier {
         })))
     }
 
+    /// Whether the hello's service provides the named middleware `name`.
+    pub(crate) fn provides(&self, hello: &ConnectionHello, name: &str) -> bool {
+        self.services.iter().any(|registered| {
+            registered.service == hello.service()
+                && registered.version == hello.version()
+                && registered.provided_middleware.contains(name)
+        })
+    }
+
     fn expected_services(&self) -> String {
         self.services
             .iter()

@@ -5,8 +5,8 @@
 
 use super::{
     headers::{
-        is_websocket_upgrade, join_cookies, remove_connection_options, remove_hop_by_hop,
-        set_websocket_upgrade,
+        GatewayFacts, is_websocket_upgrade, join_cookies, remove_connection_options,
+        remove_hop_by_hop, set_gateway_headers, set_websocket_upgrade,
     },
     pool::{self, Hello, HelloSender, Origin, Pool, Protocol},
     reserved_path::is_reserved,
@@ -18,7 +18,6 @@ use crate::{
     hello::{HelloTarget, SigningKey},
     pipeline::exchange::UpstreamRewrite,
     routing::{Destination, Replica, Scheme, SelectedRoute},
-    signing::PendingSignature,
     tunnel::UpstreamUpgrade,
 };
 use hyper::{
@@ -51,7 +50,7 @@ pub enum ForwardError {
     /// The final upstream path is under `/_vanguard/`, which only Vanguard's own middleware
     /// callbacks use. Nothing was sent; answered like an unmatched route.
     ReservedPath,
-    /// The snapshot has no usable signing key. Nothing was dialed.
+    /// The snapshot has no usable signing key for connection hellos. Nothing was dialed.
     NoSigningKey,
 }
 
@@ -203,8 +202,8 @@ pub async fn connect(
 }
 
 /// Sends the request on `connection` and waits for the response head. Never retried:
-/// from here on the upstream may have received request bytes. The request is signed for
-/// `replica` as the last change to its head.
+/// from here on the upstream may have received request bytes. Vanguard's headers are the
+/// last change to its head.
 #[allow(clippy::too_many_arguments)]
 pub async fn send(
     pool: &RefCell<Pool>,
@@ -214,27 +213,20 @@ pub async fn send(
     parts: request::Parts,
     rewrite: &UpstreamRewrite,
     body: RequestBody,
-    signature: PendingSignature<'_>,
+    facts: GatewayFacts<'_>,
 ) -> Result<Response<ReadTimeout>, ForwardError> {
     let Connection { origin, mut sender } = connection;
-    let request = match upstream_request(
-        route,
-        replica,
-        origin.protocol,
-        parts,
-        rewrite,
-        body,
-        signature,
-    ) {
-        Ok(request) => request,
-        Err(error) => {
-            // Nothing was sent, so the connection stays usable.
-            if matches!(error, ForwardError::ReservedPath) {
-                pool.borrow_mut().checkin(origin, sender, Instant::now());
+    let request =
+        match upstream_request(route, replica, origin.protocol, parts, rewrite, body, facts) {
+            Ok(request) => request,
+            Err(error) => {
+                // Nothing was sent, so the connection stays usable.
+                if matches!(error, ForwardError::ReservedPath) {
+                    pool.borrow_mut().checkin(origin, sender, Instant::now());
+                }
+                return Err(error);
             }
-            return Err(error);
-        }
-    };
+        };
     let upgrading = is_websocket_upgrade(request.version(), request.headers());
     let read_timeout = millis(route.matched().service.read_timeout_ms);
     let response = sender.sender.send(request);
@@ -321,7 +313,8 @@ fn millis(value: i32) -> Duration {
 }
 
 /// Rewrites the client's head for the replica: path, authority, and protocol version.
-/// A plugin's `rewrite` replaces the computed path or authority. Signs the result last.
+/// A plugin's `rewrite` replaces the computed path or authority. Sets Vanguard's headers
+/// last.
 fn upstream_request(
     route: &SelectedRoute,
     replica: &Replica,
@@ -329,7 +322,7 @@ fn upstream_request(
     mut parts: request::Parts,
     rewrite: &UpstreamRewrite,
     body: RequestBody,
-    signature: PendingSignature<'_>,
+    facts: GatewayFacts<'_>,
 ) -> Result<Request<RequestBody>, ForwardError> {
     let matched = route.matched();
     let query = parts.uri.query();
@@ -396,9 +389,7 @@ fn upstream_request(
     }
     // The last change to the head: nothing can override the gateway's result. Hyper adds
     // only framing after this.
-    signature
-        .apply(&mut parts, None)
-        .map_err(|_| ForwardError::InvalidTarget)?;
+    set_gateway_headers(&mut parts.headers, facts).map_err(|_| ForwardError::InvalidTarget)?;
     Ok(Request::from_parts(parts, body))
 }
 

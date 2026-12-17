@@ -40,7 +40,7 @@ fn closed_port() -> SocketAddr {
 }
 
 #[tokio::test]
-async fn the_signed_request_id_is_the_logged_request_id() {
+async fn the_request_id_sent_upstream_is_the_logged_request_id() {
     LocalSet::new()
         .run_until(async {
             let upstream = TestUpstream::start(Speaks::Http1, Duration::ZERO).await;
@@ -48,9 +48,11 @@ async fn the_signed_request_id_is_the_logged_request_id() {
             take_records();
             let reply = send(&gateway, get("/r")).await;
             assert_eq!(reply.status, StatusCode::OK);
-            let signature = crate::signing::testing::verify_described(&reply.body);
             let record = only_record();
-            assert_eq!(signature.get("i"), Some(record["request_id"].as_str()));
+            assert_eq!(
+                reply.body["header_lines"]["vanguard-request-id"],
+                json!([record["request_id"]])
+            );
         })
         .await;
 }

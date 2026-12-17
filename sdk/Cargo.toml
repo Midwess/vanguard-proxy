@@ -18,8 +18,7 @@ tonic = ["dep:tonic"]
 tonic-server = ["dep:tonic", "tonic/server", "dep:futures-core"]
 
 [dependencies]
-# `original-uri`: the verifier reads the path the replica received inside nested routers.
-axum = { version = "0.8", default-features = false, features = ["original-uri"] }
+axum = { version = "0.8", default-features = false }
 base64 = "0.22"
 fastrand = "2"
 futures-core = { version = "0.3", default-features = false, optional = true }
@@ -32,7 +31,7 @@ hyper = { version = "1", default-features = false, features = ["client", "http1"
 hyper-util = { version = "0.1", default-features = false, features = ["client-legacy", "http1", "http2", "server-auto", "server-graceful", "tokio"] }
 log = { version = "0.4", features = ["kv"] }
 serde = { version = "1", features = ["derive"] }
-# ed25519 verification and the callback body's SHA-256.
+# Verifies the connection hello's ed25519 signature.
 ring = "0.17"
 semver = "1.0.28"
 serde_json = "1"

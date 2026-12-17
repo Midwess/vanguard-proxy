@@ -3,8 +3,8 @@ use super::{
     replicas::{Destination, Listener, Replica, ReplicaIndex, Tier},
 };
 use crate::{
+    hello::SigningKey,
     plugins::{self, CompiledPlugin, RoutePlugins},
-    signing::SigningKey,
     upstream::balance::RotationKey,
 };
 use hyper::{
@@ -40,11 +40,11 @@ pub struct Snapshot {
     named_middleware: Box<[NamedMiddleware]>,
     /// Managed certificates for the HTTPS listener; not used by request routing.
     certificates: Arc<[crate::tls::ManagedCertificate]>,
-    /// `None` when no active key exists or the row is unusable: every forward and callback
-    /// then answers `503` without dialing.
+    /// Signs connection hellos. `None` when no active key exists or the row is unusable:
+    /// every forward and callback then answers `503` without dialing.
     signing_key: Option<SigningKey>,
-    /// `name@current_version` by service index, the signature's `s`. Empty for a service
-    /// with no current version, which has no routes or middleware to sign for.
+    /// `name@current_version` by service index, the service a connection hello names.
+    /// Empty for a service with no current version, which has no routes or middleware.
     signed_services: Box<[Box<str>]>,
 }
 
@@ -71,7 +71,7 @@ struct Route {
 
 pub struct Matched<'a> {
     pub service: &'a services::Model,
-    /// `name@version` of the version the request is routed under, for the signature.
+    /// `name@version` of the version the request is routed under, for connection hellos.
     pub signed_service: &'a str,
     pub route: &'a str,
     pub route_id: &'a str,

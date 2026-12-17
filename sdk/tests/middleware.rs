@@ -1,45 +1,34 @@
-//! The named middleware callback route, driven with signed callbacks as Vanguard sends
-//! them.
+//! The named middleware callback route, served with `vanguard_sdk::serve` and driven
+//! over connections that open with a hello, as Vanguard sends callbacks.
 
 mod support;
 
 use axum::{
     Extension, Router,
-    body::{Body, to_bytes},
     extract::Request,
     http::{HeaderValue, StatusCode, header::SET_COOKIE},
     middleware::{self, Next},
     response::{IntoResponse, Response},
 };
 use serde_json::{Value, json};
-use support::{Hop, SigningAdmin, TestSigner, unix_now};
-use tower::{ServiceBuilder, ServiceExt};
+use std::net::SocketAddr;
+use support::{SigningAdmin, TestSigner, through_hello};
+use tower::ServiceBuilder;
 use vanguard_sdk::{
-    GatewayVerifier, HopTarget, NamedMiddleware, ReplicaGroupDefinition, VerifiedGatewayRequest,
+    ConnectionHello, HelloVerifier, NamedMiddleware, ReplicaGroupDefinition,
     middleware::{GatewayContext, callback},
 };
 
 /// A verifier for replica `identity-1` of `identity@1.0.0`, which provides `auth` and
-/// `audit`, built from a registration with the RFC 8032 key.
-async fn verifier() -> GatewayVerifier {
+/// `audit`, and of `orders@1.8.0` on the same instance, which provides nothing; built
+/// from registrations with the RFC 8032 key.
+async fn verifier() -> HelloVerifier {
     let admin = SigningAdmin::start(vec![TestSigner::rfc8032().published()]).await;
-    admin
-        .verifier("identity", "1.0.0", "identity-1", &["auth", "audit"])
-        .await
-}
-
-/// `identity-1`'s callback hop for `target` (`m=<name>` or `rt=<route>`).
-fn hop(target: &str) -> Hop<'_> {
-    Hop {
-        request_id: "0123456789abcdef0123456789abcdef",
-        hop: 0,
-        service: "identity@1.0.0",
-        replica: "identity-1",
-        target,
-        listener: "proxy",
-        client_ip: "192.0.2.10",
-        signed_headers: &[],
-    }
+    let identity = admin
+        .hello_verifier("identity", "1.0.0", "identity-1", &["auth", "audit"])
+        .await;
+    let (_, orders) = admin.register("orders", "1.8.0", "identity-1", &[]).await;
+    identity.with_registration(&orders).unwrap()
 }
 
 fn metadata() -> Value {
@@ -56,38 +45,36 @@ fn metadata() -> Value {
     })
 }
 
-/// A callback as Vanguard posts it to `path`, signed for `m=auth`.
-fn posted(path: &str, body: &Value) -> Request {
-    signed(path, body, "m=auth")
+/// Serves `app` the way a provider does and returns its address.
+async fn serving(app: Router, verifier: HelloVerifier) -> SocketAddr {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(vanguard_sdk::serve(listener, app, verifier));
+    addr
 }
 
-/// A callback to `path` signed for `target`, over its body.
-fn signed(path: &str, body: &Value, target: &str) -> Request {
-    let body = body.to_string();
-    let mut request = Request::builder()
-        .method("POST")
-        .uri(path)
-        .header("host", "10.0.5.3:8080")
+/// Posts `body` to `path` on a connection Vanguard opened for `service`.
+async fn post_as(addr: SocketAddr, service: &str, path: &str, body: &Value) -> (StatusCode, Value) {
+    let request = hyper::Request::post(path)
+        .header("host", addr.to_string())
         .header("content-type", "application/json")
-        .body(())
+        .body(body.to_string())
         .unwrap();
-    TestSigner::rfc8032().sign(
-        &mut request,
-        &hop(target),
-        unix_now(),
-        Some(body.as_bytes()),
-    );
-    request.map(|()| Body::from(body))
-}
-
-async fn decision(router: Router, request: Request) -> (StatusCode, Value) {
-    let response = router.oneshot(request).await.unwrap();
-    let status = response.status();
-    let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+    let (status, bytes) =
+        through_hello(addr, &TestSigner::rfc8032(), service, "identity-1", request)
+            .await
+            .expect("an answer");
     (
         status,
         serde_json::from_slice(&bytes).unwrap_or(Value::Null),
     )
+}
+
+/// Serves `router` at `/` with [`verifier`] and posts `body` as a callback to
+/// `identity@1.0.0`.
+async fn decision(router: Router, body: &Value) -> (StatusCode, Value) {
+    let addr = serving(router, verifier().await).await;
+    post_as(addr, "identity@1.0.0", "/", body).await
 }
 
 async fn pass(request: Request, next: Next) -> Response {
@@ -100,7 +87,7 @@ async fn an_approving_chain_returns_an_approval() {
         &verifier().await,
         ServiceBuilder::new().layer(middleware::from_fn(pass)),
     );
-    let (status, decision) = decision(router, posted("/", &metadata())).await;
+    let (status, decision) = decision(router, &metadata()).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(decision["decision"], "approve");
     assert_eq!(
@@ -119,26 +106,33 @@ async fn the_router_answers_at_the_declared_path() {
         }],
     );
     assert_eq!(auth.path, "/_vanguard/middleware/auth");
+    let verifier = verifier().await;
     let api = Router::new().route("/orders", axum::routing::get(|| async { "orders" }));
     let app = api.nest(
         &auth.path,
         callback(
-            &verifier().await,
+            &verifier,
             ServiceBuilder::new().layer(middleware::from_fn(pass)),
         ),
     );
-    let (status, decision) = decision(
-        app.clone(),
-        posted("/_vanguard/middleware/auth", &metadata()),
+    let addr = serving(app, verifier).await;
+    let (status, decision) = post_as(
+        addr,
+        "identity@1.0.0",
+        "/_vanguard/middleware/auth",
+        &metadata(),
     )
     .await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(decision["decision"], "approve");
-    let other = app
-        .oneshot(posted("/_vanguard/middleware/audit", &metadata()))
-        .await
-        .unwrap();
-    assert_eq!(other.status(), StatusCode::NOT_FOUND);
+    let (status, _) = post_as(
+        addr,
+        "identity@1.0.0",
+        "/_vanguard/middleware/audit",
+        &metadata(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
 }
 
 #[tokio::test]
@@ -156,7 +150,7 @@ async fn malformed_callbacks_never_run_the_layers() {
     let mut missing = metadata();
     missing.as_object_mut().unwrap().remove("middleware");
     for body in [json!("not metadata"), missing] {
-        let (status, _) = decision(router.clone(), posted("/", &body)).await;
+        let (status, _) = decision(router.clone(), &body).await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
     }
     assert_eq!(*ran.lock().unwrap(), 0);
@@ -204,7 +198,7 @@ async fn layers_edit_the_request_and_decorate_the_approval() {
         .layer(middleware::from_fn(authorize))
         .layer(middleware::from_fn(audit));
     let router = callback(&verifier().await, layers);
-    let (status, decision) = decision(router, posted("/", &metadata())).await;
+    let (status, decision) = decision(router, &metadata()).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(decision["decision"], "approve", "{decision}");
     assert_eq!(
@@ -227,7 +221,7 @@ async fn a_layer_response_short_circuits_even_when_it_is_2xx() {
         (StatusCode::OK, [("x-cached", "yes")], "from the layer").into_response()
     });
     let router = callback(&verifier().await, ServiceBuilder::new().layer(early));
-    let (_, decision) = decision(router, posted("/", &metadata())).await;
+    let (_, decision) = decision(router, &metadata()).await;
     assert_eq!(decision["decision"], "respond");
     assert_eq!(decision["status"], 200);
     assert_eq!(decision["headers"]["x-cached"], json!(["yes"]));
@@ -242,7 +236,7 @@ async fn a_rejecting_layer_responds_with_its_status() {
         &verifier().await,
         ServiceBuilder::new().layer(middleware::from_fn(authorize)),
     );
-    let (_, decision) = decision(router, posted("/", &rejected)).await;
+    let (_, decision) = decision(router, &rejected).await;
     assert_eq!(decision["decision"], "respond");
     assert_eq!(decision["status"], 401);
 }
@@ -262,32 +256,44 @@ macro_rules! counting {
 }
 
 #[tokio::test]
-async fn callbacks_without_a_valid_signature_answer_401_before_any_layer() {
+async fn callbacks_off_a_verified_connection_or_not_provided_answer_401_before_any_layer() {
     let ran = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let router = callback(
-        &verifier().await,
-        ServiceBuilder::new().layer(counting!(ran)),
-    );
-    let unsigned = Request::builder()
-        .method("POST")
-        .uri("/")
-        .body(Body::from(metadata().to_string()))
-        .unwrap();
-    // A forward's signature, a middleware this service does not provide, and a body
-    // changed after signing.
-    let forward = signed("/", &metadata(), "rt=orders-read");
-    let unknown = signed("/", &metadata(), "m=billing");
-    let mut tampered = posted("/", &metadata());
-    *tampered.body_mut() = Body::from(metadata().to_string().replace("orders", "ordors"));
-    for request in [unsigned, forward, unknown, tampered] {
-        let response = router.clone().oneshot(request).await.unwrap();
-        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
-    }
+    let verifier = verifier().await;
+    let router = callback(&verifier, ServiceBuilder::new().layer(counting!(ran)));
+    // Served without `vanguard_sdk::serve`: no request carries a hello.
+    let plain = tower::ServiceExt::oneshot(
+        router.clone(),
+        Request::post("/")
+            .body(axum::body::Body::from(metadata().to_string()))
+            .unwrap(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(plain.status(), StatusCode::UNAUTHORIZED);
+    // A connection Vanguard opened for `orders@1.8.0`, which provides no middleware.
+    let addr = serving(router, verifier).await;
+    let (status, _) = post_as(addr, "orders@1.8.0", "/", &metadata()).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    // A middleware `identity` does not provide.
+    let mut billing = metadata();
+    billing["middleware"] = json!("billing");
+    let (status, _) = post_as(addr, "identity@1.0.0", "/", &billing).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
     assert_eq!(ran.load(std::sync::atomic::Ordering::SeqCst), 0);
+    // A connection without a hello is closed before the request is read.
+    let request = hyper::Request::post("/")
+        .body(metadata().to_string())
+        .unwrap();
+    let stranger = TestSigner::generate(1);
+    assert!(
+        through_hello(addr, &stranger, "identity@1.0.0", "identity-1", request)
+            .await
+            .is_none()
+    );
 }
 
 #[tokio::test]
-async fn the_signed_middleware_must_be_the_one_the_body_names() {
+async fn every_middleware_the_service_provides_is_served() {
     let ran = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let router = callback(
         &verifier().await,
@@ -295,47 +301,49 @@ async fn the_signed_middleware_must_be_the_one_the_body_names() {
     );
     let mut audit = metadata();
     audit["middleware"] = json!("audit");
-    let (status, _) = decision(router.clone(), signed("/", &audit, "m=auth")).await;
-    assert_eq!(status, StatusCode::BAD_REQUEST);
-    let (status, decision) = decision(router, signed("/", &audit, "m=audit")).await;
+    let (status, decision) = decision(router, &audit).await;
     assert_eq!(status, StatusCode::OK, "{decision}");
     assert_eq!(ran.load(std::sync::atomic::Ordering::SeqCst), 1);
 }
 
 #[tokio::test]
-async fn layers_read_the_verified_signature() {
+async fn layers_read_the_connection_hello() {
     let inspect = middleware::from_fn(|request: Request, next: Next| async move {
-        let verified = request
+        let hello = request
             .extensions()
-            .get::<VerifiedGatewayRequest>()
+            .get::<ConnectionHello>()
             .cloned()
-            .expect("the verified signature");
-        assert_eq!(verified.target, HopTarget::Middleware("auth".into()));
-        assert_eq!(verified.service, "identity");
-        assert_eq!(verified.version, "1.0.0");
-        assert_eq!(verified.request_id, "0123456789abcdef0123456789abcdef");
-        assert_eq!(verified.hop, 0);
+            .expect("the connection hello");
+        assert_eq!(hello.service(), "identity");
+        assert_eq!(hello.version(), "1.0.0");
+        assert_eq!(hello.replica_id(), "identity-1");
+        assert_eq!(hello.key_generation(), 1);
         next.run(request).await
     });
     let router = callback(&verifier().await, ServiceBuilder::new().layer(inspect));
-    let (status, decision) = decision(router, posted("/", &metadata())).await;
+    let (status, decision) = decision(router, &metadata()).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(decision["decision"], "approve");
 }
 
 #[tokio::test]
-async fn a_layer_cannot_edit_the_gateway_signature() {
+async fn a_layer_cannot_edit_vanguards_headers() {
     let forge = middleware::from_fn(|mut request: Request, next: Next| async move {
         request
             .headers_mut()
-            .insert("vanguard-signature", HeaderValue::from_static("v2;forged"));
-        next.run(request).await
+            .insert("vanguard-client-ip", HeaderValue::from_static("10.0.0.1"));
+        let mut response = next.run(request).await;
+        response
+            .headers_mut()
+            .insert("vanguard-route", HeaderValue::from_static("admin"));
+        response
     });
     let router = callback(&verifier().await, ServiceBuilder::new().layer(forge));
-    let (_, decision) = decision(router, posted("/", &metadata())).await;
+    let (_, decision) = decision(router, &metadata()).await;
     assert_eq!(decision["decision"], "approve");
     assert_eq!(
         decision["request_headers"],
         json!({"set": {}, "remove": []})
     );
+    assert_eq!(decision["response_headers"], json!({}));
 }

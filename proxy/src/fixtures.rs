@@ -71,7 +71,7 @@ pub fn client() -> Client {
         .into()
 }
 
-/// RFC 8032 section 7.1, test 1: the seed and public key the worked-example signatures use.
+/// RFC 8032 section 7.1, test 1: the seed and public key the worked-example hello uses.
 pub const SIGNING_SEED: [u8; 32] =
     hex32("9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60");
 pub const SIGNING_PUBLIC_KEY: [u8; 32] =

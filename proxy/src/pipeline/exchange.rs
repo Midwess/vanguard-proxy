@@ -3,7 +3,6 @@
 use crate::{
     plugins::RoutePlugins,
     routing::{Listener, ReplicaIndex, SelectedRoute},
-    signing::RequestSigning,
 };
 use hyper::{
     HeaderMap, Method, StatusCode, Version,
@@ -27,10 +26,8 @@ pub struct RequestHead {
     pub listener: Listener,
     /// Changes plugins made to the upstream request beyond its method and headers.
     pub rewrite: UpstreamRewrite,
-    /// The gateway's own ID for this request, for logs and the signature's `i`.
+    /// The gateway's own ID for this request, for logs and `vanguard-request-id`.
     pub id: RequestId,
-    /// Hop numbers and the header names middleware set, for gateway signatures.
-    pub signing: RequestSigning,
     /// Canonical; resolved once at ingress (`crate::client_ip`). Handlers only read it.
     client_ip: IpAddr,
     /// The TCP peer, canonical. Logged next to the client IP.
@@ -123,7 +120,6 @@ impl RequestHead {
             listener: client.listener,
             rewrite: UpstreamRewrite::default(),
             id,
-            signing: RequestSigning::default(),
             client_ip: client_ip.to_canonical(),
             peer: client.peer.to_canonical(),
             method,
@@ -132,7 +128,7 @@ impl RequestHead {
     }
 
     /// The client IP every handler uses: caller groups, `ip-restriction`,
-    /// `rate-limiting`, the callback payload, logs and the gateway signature. The TCP
+    /// `rate-limiting`, the callback payload, logs and `vanguard-client-ip`. The TCP
     /// peer, unless the peer is a trusted proxy that forwarded the client's address.
     pub fn client_ip(&self) -> IpAddr {
         self.client_ip

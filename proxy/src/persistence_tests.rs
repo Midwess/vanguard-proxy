@@ -258,14 +258,14 @@ async fn workers_follow_the_current_version_moves_and_restarts() -> TestResult {
         .await
 }
 
-/// The migrated signing key end to end: the SDK's registration carries it, a verifier
-/// built from that registration guards the app, and a request a gateway following
-/// PostgreSQL forwards verifies.
+/// The migrated signing key end to end: the SDK's registration carries it, the app serves
+/// with a hello verifier built from that registration, and the connection a gateway
+/// following PostgreSQL opens passes its hello.
 #[tokio::test]
 #[ignore = "requires a migrated PostgreSQL instance; set DATABASE_URL"]
 async fn a_forward_verifies_with_the_verifier_built_from_the_registration() -> TestResult {
     use axum::{Extension, Router, routing::get};
-    use vanguard_sdk::{GatewayVerifier, VerifiedGatewayRequest};
+    use vanguard_sdk::{ConnectionHello, HelloVerifier};
 
     LocalSet::new()
         .run_until(async {
@@ -290,26 +290,23 @@ async fn a_forward_verifies_with_the_verifier_built_from_the_registration() -> T
                 .await?;
             assert_eq!(registration.status, ReplicaStatus::Current);
             assert!(!registration.signing_keys.is_empty(), "the migrated key");
-            let verifier = GatewayVerifier::new(&fixture.client("signed")?, &registration)?;
-            let hellos =
-                vanguard_sdk::HelloVerifier::new(&fixture.client("signed")?, &registration)?;
-            let app = Router::new()
-                .route(
-                    "/app",
-                    get(
-                        |Extension(verified): Extension<VerifiedGatewayRequest>| async move {
-                            serde_json::json!({
-                                "service": verified.service,
-                                "version": verified.version,
-                                "route": verified.route(),
-                                "key_generation": verified.key_generation,
-                            })
-                            .to_string()
-                        },
-                    ),
-                )
-                .layer(verifier.layer());
-            tokio::spawn(vanguard_sdk::serve(app_listener, app, hellos));
+            let verifier = HelloVerifier::new(&fixture.client("signed")?, &registration)?;
+            let app = Router::new().route(
+                "/app",
+                get(
+                    |Extension(hello): Extension<ConnectionHello>,
+                     headers: axum::http::HeaderMap| async move {
+                        serde_json::json!({
+                            "service": hello.service(),
+                            "version": hello.version(),
+                            "route": headers["vanguard-route"].to_str().unwrap(),
+                            "key_generation": hello.key_generation(),
+                        })
+                        .to_string()
+                    },
+                ),
+            );
+            tokio::spawn(vanguard_sdk::serve(app_listener, app, verifier));
 
             let (stop, stopped) = oneshot::channel();
             let (proxy, serving) = gateway(stopped).await?;
@@ -328,7 +325,7 @@ async fn a_forward_verifies_with_the_verifier_built_from_the_registration() -> T
                     }
                 })
                 .await
-                .map_err(|_| "the signed forward never verified")?;
+                .map_err(|_| "the forward's connection hello never verified")?;
                 let body = reply.split_once("\r\n\r\n").map_or("", |(_, body)| body);
                 let start = body.find('{').ok_or("a JSON body")?;
                 let end = body.rfind('}').ok_or("a JSON body")?;

@@ -25,6 +25,8 @@
 //! before the TLS ClientHello, the way a PROXY protocol listener expects it.
 
 #[cfg(test)]
+mod sdk_tests;
+#[cfg(test)]
 pub(crate) mod testing;
 #[cfg(test)]
 mod tests;
@@ -113,11 +115,6 @@ impl SigningKey {
 
     pub fn generation(&self) -> u32 {
         self.generation
-    }
-
-    /// Signs `message` with the key.
-    pub(crate) fn sign_bytes(&self, message: &[u8]) -> ring::signature::Signature {
-        self.key_pair.sign(message)
     }
 }
 

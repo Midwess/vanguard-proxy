@@ -56,21 +56,20 @@ where
 {
     // Replica `r0` of the provider `identity` at the fixture version, as `provider` lists
     // it, verifying with the fixture key.
-    let (admin, registration) = crate::signing::testing::sdk_registration(
+    let (admin, registration) = crate::hello::testing::sdk_registration(
         "identity",
         crate::fixtures::VERSION,
         "r0",
         &["auth"],
     )
     .await;
-    let verifier = vanguard_sdk::GatewayVerifier::new(&admin, &registration).unwrap();
-    let hellos = vanguard_sdk::HelloVerifier::new(&admin, &registration).unwrap();
+    let verifier = vanguard_sdk::HelloVerifier::new(&admin, &registration).unwrap();
     let app = Router::new()
         .route("/api", axum::routing::get(|| async { "provider api" }))
         .nest(&declared().path, callback(&verifier, layers));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    tokio::spawn(vanguard_sdk::serve(listener, app, hellos));
+    tokio::spawn(vanguard_sdk::serve(listener, app, verifier));
     addr
 }
 

@@ -8,9 +8,9 @@
 //! At startup it registers replica `VANGUARD_REPLICA_ID` (default `approve-example:0`) of
 //! service `VANGUARD_SERVICE` (default `approver`) at `http://VANGUARD_CALLBACK_ADDR/`,
 //! providing the named middleware listed in `VANGUARD_PROVIDED` (default `approve`), each
-//! at its default path `/_vanguard/middleware/{name}`. It builds the gateway verifier from
-//! that registration, so every callback is checked before the layer runs. List the names
-//! in a consumer's middleware chain.
+//! at its default path `/_vanguard/middleware/{name}`. It builds the connection hello
+//! verifier from that registration and serves with it, so only Vanguard's connections for
+//! this replica reach the layer. List the names in a consumer's middleware chain.
 
 use axum::{
     Router,
@@ -21,7 +21,7 @@ use axum::{
 use std::env;
 use tower::ServiceBuilder;
 use vanguard_sdk::{
-    AdminClient, GatewayVerifier, NamedMiddleware, ReplicaDefinition, ReplicaDestination,
+    AdminClient, HelloVerifier, NamedMiddleware, ReplicaDefinition, ReplicaDestination,
     ReplicaGroupDefinition, ServiceRules, middleware::callback,
 };
 
@@ -62,7 +62,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             &replica,
         )
         .await?;
-    let verifier = GatewayVerifier::new(&admin, &registration)?;
+    let verifier = HelloVerifier::new(&admin, &registration)?;
     let mut router = Router::new();
     for declared in &provided {
         router = router.nest(
@@ -74,6 +74,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         );
     }
     let listener = tokio::net::TcpListener::bind(&addr).await?;
-    axum::serve(listener, router).await?;
+    vanguard_sdk::serve(listener, router, verifier).await;
     Ok(())
 }

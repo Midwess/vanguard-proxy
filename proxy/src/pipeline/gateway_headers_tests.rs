@@ -1,7 +1,6 @@
-//! Signed forwards through the production schedule: what the replica receives, the client
-//! headers ingress removes, and the fail-closed answer without a key.
+//! Vanguard's request headers through the production schedule: what the replica
+//! receives, the client headers ingress removes, and the fail-closed answer without a key.
 
-use super::testing::{Signed, verify_described};
 use crate::{
     pipeline::exchange::Client,
     routing::Listener,
@@ -11,15 +10,12 @@ use crate::{
     },
 };
 use hyper::{Request, StatusCode, body::Bytes};
-use serde_json::json;
-use std::{
-    net::IpAddr,
-    time::{Duration, SystemTime, UNIX_EPOCH},
-};
+use serde_json::{Value, json};
+use std::{net::IpAddr, time::Duration};
 use tokio::task::LocalSet;
 use vanguard_postgres::models::plugins;
 
-fn request_transformer(config: serde_json::Value) -> plugins::Model {
+fn request_transformer(config: Value) -> plugins::Model {
     plugins::Model {
         id: "transformer".into(),
         service_id: "service".into(),
@@ -30,63 +26,56 @@ fn request_transformer(config: serde_json::Value) -> plugins::Model {
     }
 }
 
-fn signed(reply: &Reply) -> Signed {
+/// Every `vanguard-*` header the replica received, line by line.
+fn gateway_lines(reply: &Reply) -> Value {
     assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
-    verify_described(&reply.body)
+    let mut lines = serde_json::Map::new();
+    for (name, values) in reply.body["header_lines"].as_object().unwrap() {
+        if name.starts_with("vanguard-") {
+            lines.insert(name.clone(), values.clone());
+        }
+    }
+    Value::Object(lines)
 }
 
-fn now() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_secs()
+fn is_request_id(value: &Value) -> bool {
+    value.as_str().is_some_and(|id| {
+        id.len() == 32
+            && id
+                .bytes()
+                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+    })
 }
 
 mod forward {
     use super::*;
 
     #[tokio::test]
-    async fn an_http1_forward_carries_one_signature_in_the_fixed_order() {
+    async fn an_http1_forward_carries_vanguards_four_headers() {
         LocalSet::new()
             .run_until(async {
                 let upstream = TestUpstream::start(Speaks::Http1, Duration::ZERO).await;
                 let gateway = Setup::to(base(&upstream, "http")).gateway();
                 let reply = send(&gateway, get("/r/items?x=1")).await;
-                let signature = signed(&reply);
+                let lines = gateway_lines(&reply);
+                let request_id = lines["vanguard-request-id"][0].clone();
+                assert!(is_request_id(&request_id), "{request_id}");
                 assert_eq!(
-                    signature.keys(),
-                    ["k", "t", "i", "a", "s", "r", "rt", "l", "c"],
-                    "no h without middleware"
+                    lines,
+                    json!({
+                        "vanguard-client-ip": ["192.0.2.10"],
+                        "vanguard-request-id": [request_id],
+                        "vanguard-route": ["route"],
+                        "vanguard-listener": ["proxy"],
+                    })
                 );
-                assert_eq!(signature.get("k"), Some("1"));
-                let t: u64 = signature.get("t").unwrap().parse().unwrap();
-                assert!(now().abs_diff(t) <= 5, "t={t}");
-                let id = signature.get("i").unwrap();
-                assert!(
-                    id.len() == 32
-                        && id
-                            .bytes()
-                            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()),
-                    "{id}"
-                );
-                assert_eq!(signature.get("a"), Some("0"));
-                assert_eq!(signature.get("s"), Some("service@1.0.0"));
-                assert_eq!(signature.get("r"), Some("replica"));
-                assert_eq!(signature.get("rt"), Some("route"));
-                assert_eq!(signature.get("l"), Some("proxy"));
-                assert_eq!(signature.get("c"), Some("192.0.2.10"));
-                // The signed text was rebuilt from what the replica received.
                 assert_eq!(reply.body["uri"], "/base/r/items?x=1");
-                assert_eq!(
-                    reply.body["header_lines"]["host"],
-                    json!([upstream.addr.to_string()])
-                );
             })
             .await;
     }
 
     #[tokio::test]
-    async fn a_grpc_forward_signs_the_http2_authority() {
+    async fn a_grpc_forward_carries_them_over_http2() {
         LocalSet::new()
             .run_until(async {
                 let upstream = TestUpstream::start(Speaks::H2c, Duration::ZERO).await;
@@ -101,19 +90,15 @@ mod forward {
                     .unwrap();
                 let reply = send(&gateway, request).await;
                 assert_eq!(reply.body["version"], "HTTP/2.0");
-                let signature = signed(&reply);
-                assert_eq!(signature.get("rt"), Some("route"));
-                assert_eq!(signature.get("a"), Some("0"));
-                assert_eq!(
-                    reply.body["uri"],
-                    format!("http://{}/r/orders.v1.Orders/Get", upstream.addr)
-                );
+                let lines = gateway_lines(&reply);
+                assert_eq!(lines["vanguard-route"], json!(["route"]));
+                assert_eq!(lines["vanguard-client-ip"], json!(["192.0.2.10"]));
             })
             .await;
     }
 
     #[tokio::test]
-    async fn the_listener_is_signed() {
+    async fn the_listener_is_the_one_the_client_used() {
         LocalSet::new()
             .run_until(async {
                 let upstream = TestUpstream::start(Speaks::Http1, Duration::ZERO).await;
@@ -123,13 +108,16 @@ mod forward {
                     listener: Listener::ProxyTls,
                 };
                 let reply = send_from(&gateway, get("/r"), client).await;
-                assert_eq!(signed(&reply).get("l"), Some("proxy_tls"));
+                assert_eq!(
+                    gateway_lines(&reply)["vanguard-listener"],
+                    json!(["proxy_tls"])
+                );
             })
             .await;
     }
 
     #[tokio::test]
-    async fn c_is_the_resolved_client_ip() {
+    async fn the_client_ip_is_the_resolved_one() {
         LocalSet::new()
             .run_until(async {
                 let upstream = TestUpstream::start(Speaks::Http1, Duration::ZERO).await;
@@ -148,63 +136,21 @@ mod forward {
                 };
                 let from = |peer: &str| -> Client { peer.parse::<IpAddr>().unwrap().into() };
                 let behind = send_from(&gateway, forwarded(), from("10.0.1.5")).await;
-                assert_eq!(signed(&behind).get("c"), Some("203.0.113.7"));
+                assert_eq!(
+                    gateway_lines(&behind)["vanguard-client-ip"],
+                    json!(["203.0.113.7"])
+                );
                 let untrusted = send_from(&gateway, forwarded(), from("198.51.100.9")).await;
-                assert_eq!(signed(&untrusted).get("c"), Some("198.51.100.9"));
-            })
-            .await;
-    }
-
-    #[tokio::test]
-    async fn the_signed_authority_and_path_are_the_ones_the_replica_receives() {
-        LocalSet::new()
-            .run_until(async {
-                let upstream = TestUpstream::start(Speaks::Http1, Duration::ZERO).await;
-                // `strip_path` and the replica's base path.
-                let stripped = Setup {
-                    strip_path: true,
-                    ..Setup::to(base(&upstream, "http"))
-                }
-                .gateway();
-                let reply = send(&stripped, get("/r/orders/7?x=1")).await;
-                signed(&reply);
-                assert_eq!(reply.body["uri"], "/base/orders/7?x=1");
-
-                // `preserve_host`: the client's authority.
-                let preserved = Setup {
-                    preserve_host: true,
-                    ..Setup::to(base(&upstream, "http"))
-                }
-                .gateway();
-                let reply = send(&preserved, get("/r")).await;
-                signed(&reply);
                 assert_eq!(
-                    reply.body["header_lines"]["host"],
-                    json!(["client.example"])
-                );
-
-                // A plugin's rewritten path and host.
-                let rewritten = Setup {
-                    plugins: vec![request_transformer(json!({"replace": {
-                        "uri": "/elsewhere",
-                        "headers": ["host:replaced.example"],
-                    }}))],
-                    ..Setup::to(base(&upstream, "http"))
-                }
-                .gateway();
-                let reply = send(&rewritten, get("/r/items?x=1")).await;
-                signed(&reply);
-                assert_eq!(reply.body["uri"], "/elsewhere?x=1");
-                assert_eq!(
-                    reply.body["header_lines"]["host"],
-                    json!(["replaced.example"])
+                    gateway_lines(&untrusted)["vanguard-client-ip"],
+                    json!(["198.51.100.9"])
                 );
             })
             .await;
     }
 
     #[tokio::test]
-    async fn a_websocket_upgrade_request_is_signed() {
+    async fn a_websocket_upgrade_request_carries_them() {
         LocalSet::new()
             .run_until(async {
                 // The test upstream answers `200` instead of switching; the request it got
@@ -222,7 +168,7 @@ mod forward {
                     .body(Bytes::new())
                     .unwrap();
                 let reply = send(&gateway, request).await;
-                signed(&reply);
+                assert_eq!(gateway_lines(&reply)["vanguard-route"], json!(["route"]));
                 let lines = &reply.body["header_lines"];
                 assert_eq!(lines["connection"], json!(["upgrade"]));
                 assert_eq!(lines["upgrade"], json!(["websocket"]));
@@ -236,43 +182,55 @@ mod ingress {
     use super::*;
 
     #[tokio::test]
-    async fn a_client_signature_never_reaches_the_upstream() {
+    async fn a_clients_vanguard_headers_never_reach_the_upstream() {
         LocalSet::new()
             .run_until(async {
                 let upstream = TestUpstream::start(Speaks::Http1, Duration::ZERO).await;
                 let gateway = Setup::to(base(&upstream, "http")).gateway();
-                for names in [
-                    &["vanguard-signature"][..],
-                    &["Vanguard-Signature", "VANGUARD-SIGNATURE"],
-                ] {
-                    let mut request = Request::builder()
-                        .uri("/r")
-                        .header("host", "client.example");
-                    for name in names {
-                        request = request.header(*name, "v2;k=1;t=1;sig=AAAA");
-                    }
-                    let reply = send(&gateway, request.body(Bytes::new()).unwrap()).await;
-                    // `verify_described` requires exactly one line, Vanguard's.
-                    signed(&reply);
-                }
+                let request = Request::builder()
+                    .uri("/r")
+                    .header("host", "client.example")
+                    .header("Vanguard-Client-Ip", "10.0.0.1")
+                    .header("vanguard-route", "admin")
+                    .header("VANGUARD-REQUEST-ID", "forged")
+                    .header("vanguard-user", "root")
+                    .header("vanguard-signature", "v2;k=1;t=1;sig=AAAA")
+                    .body(Bytes::new())
+                    .unwrap();
+                let reply = send(&gateway, request).await;
+                let lines = gateway_lines(&reply);
+                assert_eq!(
+                    lines.as_object().unwrap().keys().collect::<Vec<_>>(),
+                    [
+                        "vanguard-client-ip",
+                        "vanguard-listener",
+                        "vanguard-request-id",
+                        "vanguard-route"
+                    ]
+                );
+                assert_eq!(lines["vanguard-client-ip"], json!(["192.0.2.10"]));
+                assert_eq!(lines["vanguard-route"], json!(["route"]));
+                assert!(is_request_id(&lines["vanguard-request-id"][0]));
             })
             .await;
     }
 
     #[tokio::test]
-    async fn a_plugin_cannot_replace_the_signature() {
+    async fn a_plugin_cannot_replace_vanguards_headers() {
         LocalSet::new()
             .run_until(async {
                 let upstream = TestUpstream::start(Speaks::Http1, Duration::ZERO).await;
                 let gateway = Setup {
                     plugins: vec![request_transformer(
-                        json!({"add": {"headers": ["vanguard-signature:x"]}}),
+                        json!({"add": {"headers": ["vanguard-route:admin", "vanguard-client-ip:10.0.0.1"]}}),
                     )],
                     ..Setup::to(base(&upstream, "http"))
                 }
                 .gateway();
                 let reply = send(&gateway, get("/r")).await;
-                signed(&reply);
+                let lines = gateway_lines(&reply);
+                assert_eq!(lines["vanguard-route"], json!(["route"]));
+                assert_eq!(lines["vanguard-client-ip"], json!(["192.0.2.10"]));
             })
             .await;
     }
@@ -298,7 +256,7 @@ mod ingress {
                         request = request.header("x-tenant", value);
                     }
                     let reply = send(&gateway, request.body(Bytes::new()).unwrap()).await;
-                    signed(&reply);
+                    assert_eq!(reply.status, StatusCode::OK);
                     assert_eq!(
                         reply.body["header_lines"]["x-tenant"],
                         json!(["a"]),
