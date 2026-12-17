@@ -42,7 +42,8 @@ How each runtime serves a verified connection:
 
 - **Node.js**: the SDK's `node:net` listener reads and verifies the hello, puts back any bytes
   it read past it, and hands the socket to a `node:http` (or `node:http2`) server with
-  `server.emit('connection', socket)`. Nothing is copied.
+  `server.emit('connection', socket)`. For HTTP/2 connections with bytes already buffered,
+  the SDK hands over a duplex stream so Node reads those bytes before reading from the socket again.
 - **Bun**: Bun's HTTP servers cannot take a socket accepted elsewhere, so each verified
   connection is relayed over loopback to an internal server bound to `127.0.0.1` on a random
   port. The internal server serves a request only when its peer is a live relay (matched by
