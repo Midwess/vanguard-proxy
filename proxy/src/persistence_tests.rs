@@ -306,7 +306,10 @@ async fn a_forward_verifies_with_the_verifier_built_from_the_registration() -> T
                     },
                 ),
             );
-            tokio::spawn(vanguard_sdk::serve(app_listener, app, verifier));
+            tokio::spawn(vanguard_sdk::serve(
+                vanguard_sdk::VanguardListener::from_tokio(app_listener, verifier)?,
+                app,
+            ));
 
             let (stop, stopped) = oneshot::channel();
             let (proxy, serving) = gateway(stopped).await?;

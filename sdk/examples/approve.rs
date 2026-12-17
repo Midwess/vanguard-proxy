@@ -22,7 +22,7 @@ use std::env;
 use tower::ServiceBuilder;
 use vanguard_sdk::{
     AdminClient, HelloVerifier, NamedMiddleware, ReplicaDefinition, ReplicaDestination,
-    ReplicaGroupDefinition, ServiceRules, middleware::callback,
+    ReplicaGroupDefinition, ServiceRules, VanguardListener, middleware::callback,
 };
 
 async fn approve(request: Request, next: Next) -> Response {
@@ -73,7 +73,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             ),
         );
     }
-    let listener = tokio::net::TcpListener::bind(&addr).await?;
-    vanguard_sdk::serve(listener, router, verifier).await;
+    let listener = VanguardListener::bind(&addr, verifier).await?;
+    vanguard_sdk::serve(listener, router).await;
     Ok(())
 }

@@ -24,8 +24,9 @@
 //! service version and replica ID are this replica's, the source is the TCP peer, the
 //! destination is the address the connection arrived at, and the signing time is within
 //! [`HELLO_WINDOW`] of the local clock. Anything else closes the connection before a byte
-//! of HTTP is read. [`serve`] does this for an Axum router; [`incoming`] does it for a
-//! tonic server (feature `tonic-server`).
+//! of HTTP is read. [`crate::VanguardListener`] does this for every connection it accepts,
+//! and [`crate::serve`] and the listener's `incoming` (feature `tonic-server`) serve only
+//! what it yields.
 //!
 //! What it proves and what it does not: a connection that passed came from Vanguard and
 //! was meant for this replica of this service version, so every request on it went through
@@ -39,22 +40,18 @@ use crate::{
     admin::{AdminClient, Error, Registration},
     keys::{KeyRing, parse_keys, unix_now},
 };
-use axum::{Router, extract::Request};
 use ring::signature::{ED25519, UnparsedPublicKey};
 use std::{
     collections::HashSet,
-    fmt,
-    future::Future,
-    io,
+    fmt, io,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     sync::Arc,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use tokio::{
     io::{AsyncRead, AsyncReadExt},
-    net::{TcpListener, TcpStream},
+    net::TcpStream,
 };
-use tower::ServiceExt;
 
 #[cfg(test)]
 mod tests;
@@ -205,6 +202,9 @@ pub enum HelloError {
         signed: SocketAddr,
         local: SocketAddr,
     },
+    /// The listener already had its maximum of connections waiting for their hello.
+    #[error("too many connections are waiting for their hello")]
+    Overloaded,
 }
 
 impl HelloVerifier {
@@ -359,41 +359,6 @@ impl HelloVerifier {
             .collect::<Vec<_>>()
             .join(", ")
     }
-
-    /// Accepts one TCP connection: reads and verifies its hello, logging a refusal.
-    async fn admit(&self, stream: &mut TcpStream, peer: SocketAddr) -> Option<ConnectionHello> {
-        let local = match stream.local_addr() {
-            Ok(local) => local,
-            Err(error) => {
-                log::warn!(event = "sdk.hello_rejected", peer:% = peer, error:% = error; "refused a connection: its local address is unknown");
-                return None;
-            }
-        };
-        match self.accept(stream, peer, local).await {
-            Ok(hello) => Some(hello),
-            Err(error) => {
-                log_rejection(&error, peer);
-                None
-            }
-        }
-    }
-}
-
-/// Logs a refused connection: an error for a hello signed for another service version or
-/// replica (Vanguard's routing disagrees with this replica), a debug line for a peer that
-/// closed without sending anything (a TCP health probe), and a warning otherwise.
-fn log_rejection(error: &HelloError, peer: SocketAddr) {
-    match error {
-        HelloError::Closed => {
-            log::debug!(event = "sdk.hello_rejected", peer:% = peer, error:% = error; "refused a connection without a connection hello");
-        }
-        HelloError::WrongService { .. } | HelloError::WrongReplica { .. } => {
-            log::error!(event = "sdk.hello_rejected", peer:% = peer, error:% = error; "refused a connection Vanguard opened for another service version or replica");
-        }
-        _ => {
-            log::warn!(event = "sdk.hello_rejected", peer:% = peer, error:% = error; "refused a connection without a valid connection hello");
-        }
-    }
 }
 
 /// Reads the 16-byte header, then exactly the length it announces, bounded.
@@ -542,199 +507,17 @@ fn canonical(address: SocketAddr) -> SocketAddr {
     SocketAddr::new(address.ip().to_canonical(), address.port())
 }
 
-/// Serves `router` on `listener` to Vanguard only: every connection's hello is checked
-/// with `verifier` before any HTTP is read, and a connection without a valid one is
-/// closed. Speaks HTTP/1.1 and HTTP/2 (h2c, for gRPC), with upgrades. Every request
-/// carries the connection's [`ConnectionHello`] in its extensions. Runs until the listener
-/// fails for good or the future is dropped; see [`serve_with_shutdown`].
-///
-/// Serve health checks that do not come through Vanguard on another listener.
-pub async fn serve(listener: TcpListener, router: Router, verifier: HelloVerifier) {
-    serve_with_shutdown(listener, router, verifier, std::future::pending()).await;
-}
-
-/// Like [`serve`], until `shutdown` completes: then it stops accepting, lets open
-/// connections finish their requests, and returns when they have closed.
-pub async fn serve_with_shutdown(
-    listener: TcpListener,
-    router: Router,
-    verifier: HelloVerifier,
-    shutdown: impl Future<Output = ()>,
-) {
-    use hyper_util::{
-        rt::{TokioExecutor, TokioIo},
-        server::{conn::auto, graceful::GracefulShutdown},
-    };
-    let graceful = GracefulShutdown::new();
-    let mut shutdown = std::pin::pin!(shutdown);
-    loop {
-        let (mut stream, peer) = tokio::select! {
-            accepted = listener.accept() => match accepted {
-                Ok(accepted) => accepted,
-                Err(error) => {
-                    // Out of file descriptors and similar: wait instead of spinning.
-                    log::warn!(event = "sdk.accept_failed", error:% = error; "could not accept a connection");
-                    tokio::time::sleep(Duration::from_millis(50)).await;
-                    continue;
-                }
-            },
-            () = &mut shutdown => break,
-        };
-        let verifier = verifier.clone();
-        let router = router.clone();
-        let watcher = graceful.watcher();
-        tokio::spawn(async move {
-            let _ = stream.set_nodelay(true);
-            let Some(hello) = verifier.admit(&mut stream, peer).await else {
-                return;
-            };
-            let service =
-                hyper::service::service_fn(move |mut request: Request<hyper::body::Incoming>| {
-                    request.extensions_mut().insert(hello.clone());
-                    router.clone().oneshot(request)
-                });
-            let builder = auto::Builder::new(TokioExecutor::new());
-            let connection = builder
-                .serve_connection_with_upgrades(TokioIo::new(stream), service)
-                .into_owned();
-            if let Err(error) = watcher.watch(connection).await {
-                log::debug!(event = "sdk.connection_failed", peer:% = peer, error:% = error; "a connection from Vanguard ended with an error");
-            }
-        });
-    }
-    graceful.shutdown().await;
-}
-
-/// Verified connections for `tonic::transport::Server::serve_with_incoming`: accepts
-/// connections on `listener`, checks each hello with `verifier` on its own task, and yields
-/// only the connections that passed. A tonic request's extensions carry the
-/// [`ConnectionHello`].
-#[cfg(feature = "tonic-server")]
-pub fn incoming(listener: TcpListener, verifier: HelloVerifier) -> HelloIncoming {
-    // A few verified connections waiting for tonic; the accept loop waits beyond that.
-    let (sender, receiver) = tokio::sync::mpsc::channel(64);
-    let accepting = tokio::spawn(async move {
-        loop {
-            let (mut stream, peer) = match listener.accept().await {
-                Ok(accepted) => accepted,
-                Err(error) => {
-                    log::warn!(event = "sdk.accept_failed", error:% = error; "could not accept a connection");
-                    tokio::time::sleep(Duration::from_millis(50)).await;
-                    continue;
-                }
-            };
-            let verifier = verifier.clone();
-            let verified = sender.clone();
-            tokio::spawn(async move {
-                let _ = stream.set_nodelay(true);
-                if let Some(hello) = verifier.admit(&mut stream, peer).await {
-                    let _ = verified.send(HelloStream { stream, hello }).await;
-                }
-            });
-            if sender.is_closed() {
-                return;
-            }
-        }
-    });
-    HelloIncoming {
-        receiver,
-        accepting,
-    }
-}
-
-/// The stream [`incoming`] returns. Dropping it stops accepting.
-#[cfg(feature = "tonic-server")]
-pub struct HelloIncoming {
-    receiver: tokio::sync::mpsc::Receiver<HelloStream>,
-    accepting: tokio::task::JoinHandle<()>,
-}
-
-#[cfg(feature = "tonic-server")]
-impl Drop for HelloIncoming {
-    fn drop(&mut self) {
-        self.accepting.abort();
-    }
-}
-
-#[cfg(feature = "tonic-server")]
-impl futures_core::Stream for HelloIncoming {
-    type Item = Result<HelloStream, std::convert::Infallible>;
-
-    fn poll_next(
-        mut self: std::pin::Pin<&mut Self>,
-        context: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<Option<Self::Item>> {
-        self.receiver.poll_recv(context).map(|next| next.map(Ok))
-    }
-}
-
-/// A TCP connection whose hello passed, with the hello.
-#[cfg(feature = "tonic-server")]
-pub struct HelloStream {
-    stream: TcpStream,
-    hello: ConnectionHello,
-}
-
-#[cfg(feature = "tonic-server")]
-impl HelloStream {
-    pub fn hello(&self) -> &ConnectionHello {
-        &self.hello
-    }
-}
-
-#[cfg(feature = "tonic-server")]
-impl tonic::transport::server::Connected for HelloStream {
-    type ConnectInfo = ConnectionHello;
-
-    fn connect_info(&self) -> ConnectionHello {
-        self.hello.clone()
-    }
-}
-
-#[cfg(feature = "tonic-server")]
-impl AsyncRead for HelloStream {
-    fn poll_read(
-        mut self: std::pin::Pin<&mut Self>,
-        context: &mut std::task::Context<'_>,
-        buffer: &mut tokio::io::ReadBuf<'_>,
-    ) -> std::task::Poll<io::Result<()>> {
-        std::pin::Pin::new(&mut self.stream).poll_read(context, buffer)
-    }
-}
-
-#[cfg(feature = "tonic-server")]
-impl tokio::io::AsyncWrite for HelloStream {
-    fn poll_write(
-        mut self: std::pin::Pin<&mut Self>,
-        context: &mut std::task::Context<'_>,
-        bytes: &[u8],
-    ) -> std::task::Poll<io::Result<usize>> {
-        std::pin::Pin::new(&mut self.stream).poll_write(context, bytes)
-    }
-
-    fn poll_write_vectored(
-        mut self: std::pin::Pin<&mut Self>,
-        context: &mut std::task::Context<'_>,
-        buffers: &[io::IoSlice<'_>],
-    ) -> std::task::Poll<io::Result<usize>> {
-        std::pin::Pin::new(&mut self.stream).poll_write_vectored(context, buffers)
-    }
-
-    fn is_write_vectored(&self) -> bool {
-        self.stream.is_write_vectored()
-    }
-
-    fn poll_flush(
-        mut self: std::pin::Pin<&mut Self>,
-        context: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<io::Result<()>> {
-        std::pin::Pin::new(&mut self.stream).poll_flush(context)
-    }
-
-    fn poll_shutdown(
-        mut self: std::pin::Pin<&mut Self>,
-        context: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<io::Result<()>> {
-        std::pin::Pin::new(&mut self.stream).poll_shutdown(context)
-    }
+/// Reads the connection hello from the start of a freshly accepted `stream` and verifies it
+/// with `verifier`, within its timeout. Reads exactly the preamble, so the stream is left
+/// at the first HTTP byte (or TLS ClientHello); nothing wraps the socket. Close the
+/// connection on an error. [`crate::VanguardListener`] does this for every connection it
+/// accepts; use this only for an accept loop of your own.
+pub async fn verify_hello(
+    stream: &mut TcpStream,
+    verifier: &HelloVerifier,
+) -> Result<ConnectionHello, HelloError> {
+    let io = |error: io::Error| HelloError::Io(error.kind());
+    let peer = stream.peer_addr().map_err(io)?;
+    let local = stream.local_addr().map_err(io)?;
+    verifier.accept(stream, peer, local).await
 }

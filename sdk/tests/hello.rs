@@ -17,7 +17,7 @@ use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
 };
-use vanguard_sdk::{ConnectionHello, HelloVerifier};
+use vanguard_sdk::{ConnectionHello, HelloVerifier, VanguardListener};
 
 /// Writes a connection's first bytes from its source and destination.
 type MakeHello = Box<dyn FnOnce(SocketAddr, SocketAddr) -> Vec<u8>>;
@@ -41,9 +41,15 @@ fn app() -> Router {
 
 /// Serves [`app`] with `verifier` and returns its address.
 async fn serving(verifier: HelloVerifier) -> SocketAddr {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    tokio::spawn(vanguard_sdk::serve(listener, app(), verifier));
+    serving_app(app(), verifier).await
+}
+
+async fn serving_app(app: Router, verifier: HelloVerifier) -> SocketAddr {
+    let listener = VanguardListener::bind("127.0.0.1:0", verifier)
+        .await
+        .unwrap();
+    let addr = listener.local_addr();
+    tokio::spawn(vanguard_sdk::serve(listener, app));
     addr
 }
 
@@ -281,17 +287,14 @@ async fn an_unknown_generation_is_accepted_after_one_key_refetch() {
 async fn shutdown_stops_accepting_and_returns_once_connections_close() {
     let signer = TestSigner::rfc8032();
     let admin = SigningAdmin::start(vec![signer.published()]).await;
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
+    let listener = VanguardListener::bind("127.0.0.1:0", orders(&admin).await)
+        .await
+        .unwrap();
+    let addr = listener.local_addr();
     let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
-    let served = tokio::spawn(vanguard_sdk::serve_with_shutdown(
-        listener,
-        app(),
-        orders(&admin).await,
-        async {
-            let _ = stopped.await;
-        },
-    ));
+    let served = tokio::spawn(vanguard_sdk::serve_with_shutdown(listener, app(), async {
+        let _ = stopped.await;
+    }));
     get_http1(vanguard_connection(&signer, addr).await)
         .await
         .unwrap();
@@ -312,9 +315,11 @@ async fn a_tonic_server_gets_only_verified_connections_with_their_hello() {
     use std::convert::Infallible;
     let signer = TestSigner::rfc8032();
     let admin = SigningAdmin::start(vec![signer.published()]).await;
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let incoming = vanguard_sdk::incoming(listener, orders(&admin).await);
+    let listener = VanguardListener::bind("127.0.0.1:0", orders(&admin).await)
+        .await
+        .unwrap();
+    let addr = listener.local_addr();
+    let incoming = listener.incoming();
     // A bare service standing in for generated gRPC code: it answers with the hello.
     let service = tower::service_fn(|request: http::Request<tonic::body::Body>| async move {
         let hello = request.extensions().get::<ConnectionHello>().cloned();
@@ -324,7 +329,11 @@ async fn a_tonic_server_gets_only_verified_connections_with_their_hello() {
                 .map_err(|never: Infallible| match never {}),
         )))
     });
-    tokio::spawn(tonic::transport::Server::builder().serve_with_incoming(service, incoming));
+    tokio::spawn(
+        tonic::transport::Server::builder()
+            .layer(vanguard_sdk::RequireHelloLayer)
+            .serve_with_incoming(service, incoming),
+    );
 
     let stream = vanguard_connection(&signer, addr).await;
     let (mut sender, connection) = http2::handshake(TokioExecutor::new(), TokioIo::new(stream))
@@ -350,4 +359,129 @@ async fn a_tonic_server_gets_only_verified_connections_with_their_hello() {
         .expect("closed")
         .ok();
     assert!(received.is_empty());
+}
+
+/// Counts the requests that reach the handler.
+fn counting_app(reached: &std::sync::Arc<std::sync::atomic::AtomicUsize>) -> Router {
+    let reached = std::sync::Arc::clone(reached);
+    Router::new().route(
+        "/hello",
+        get(move |hello: Option<Extension<ConnectionHello>>| {
+            let reached = std::sync::Arc::clone(&reached);
+            async move {
+                reached.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                hello.map_or("none".to_owned(), |Extension(hello)| {
+                    hello.service().to_owned()
+                })
+            }
+        }),
+    )
+}
+
+#[tokio::test]
+async fn a_request_on_an_unverified_connection_never_reaches_a_handler() {
+    let signer = TestSigner::rfc8032();
+    let admin = SigningAdmin::start(vec![signer.published()]).await;
+    let reached = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    // Through `serve`.
+    let addr = serving_app(counting_app(&reached), orders(&admin).await).await;
+    for first in [
+        &b"GET /hello HTTP/1.1\r\nhost: x\r\n\r\n"[..],
+        b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n",
+    ] {
+        let stream = connect_with(addr, |_, _| first.to_vec()).await;
+        assert!(closed_by_server(stream).await.is_empty());
+    }
+    assert_eq!(reached.load(std::sync::atomic::Ordering::SeqCst), 0);
+    // The layer alone, on a plain axum listener: `403`, and the handler never runs.
+    let plain = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let plain_addr = plain.local_addr().unwrap();
+    let guarded = counting_app(&reached).layer(vanguard_sdk::RequireHelloLayer);
+    tokio::spawn(async move { axum::serve(plain, guarded).await });
+    let stream = TcpStream::connect(plain_addr).await.unwrap();
+    let (status, _) = get_http1(stream).await.unwrap();
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(reached.load(std::sync::atomic::Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn every_keep_alive_request_on_a_verified_connection_carries_the_hello() {
+    let signer = TestSigner::rfc8032();
+    let admin = SigningAdmin::start(vec![signer.published()]).await;
+    let reached = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let addr = serving_app(counting_app(&reached), orders(&admin).await).await;
+    let stream = vanguard_connection(&signer, addr).await;
+    let (mut sender, connection) = http1::handshake(TokioIo::new(stream)).await.unwrap();
+    tokio::spawn(connection);
+    for _ in 0..3 {
+        sender.ready().await.unwrap();
+        let response = sender
+            .send_request(
+                Request::get("/hello")
+                    .header("host", "orders")
+                    .body(Empty::<Bytes>::new())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(body, "orders");
+    }
+    assert_eq!(reached.load(std::sync::atomic::Ordering::SeqCst), 3);
+}
+
+#[tokio::test]
+async fn the_listener_yields_only_verified_connections() {
+    let signer = TestSigner::rfc8032();
+    let admin = SigningAdmin::start(vec![signer.published()]).await;
+    let mut listener = VanguardListener::bind("127.0.0.1:0", orders(&admin).await)
+        .await
+        .unwrap();
+    let addr = listener.local_addr();
+    let garbage = connect_with(addr, |_, _| vec![0x16; 64]).await;
+    let valid = vanguard_connection(&signer, addr).await;
+    let source = valid.local_addr().unwrap();
+    let (stream, hello) = listener.accept().await.unwrap();
+    assert_eq!(stream.peer_addr().unwrap(), source);
+    assert_eq!(stream.hello().replica_id(), "orders-7f9c");
+    assert_eq!(hello.service(), "orders");
+    assert!(closed_by_server(garbage).await.is_empty());
+    assert_eq!(listener.refused(), 1);
+}
+
+#[tokio::test]
+async fn slow_and_oversized_preambles_do_not_hold_up_other_connections() {
+    let signer = TestSigner::rfc8032();
+    let admin = SigningAdmin::start(vec![signer.published()]).await;
+    // Slow peers wait out the default 3 s timeout; the valid connection must not.
+    let addr = serving(orders(&admin).await).await;
+    let mut slow = Vec::new();
+    for _ in 0..16 {
+        slow.push(connect_with(addr, |_, _| b"\r\n\r\n".to_vec()).await);
+    }
+    let oversized = connect_with(addr, |source, destination| {
+        let mut header = signer.hello(
+            source,
+            destination,
+            "orders@1.8.0",
+            "orders-7f9c",
+            unix_now(),
+        )[..16]
+            .to_vec();
+        header[14..16].copy_from_slice(&60_000u16.to_be_bytes());
+        header
+    })
+    .await;
+    let started = std::time::Instant::now();
+    let (status, _) = get_http1(vanguard_connection(&signer, addr).await)
+        .await
+        .unwrap();
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "{:?}",
+        started.elapsed()
+    );
+    assert!(closed_by_server(oversized).await.is_empty());
+    drop(slow);
 }

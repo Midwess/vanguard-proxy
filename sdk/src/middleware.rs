@@ -127,7 +127,8 @@ where
     S: Service<Request, Response = Response, Error = Infallible>,
 {
     let (parts, body) = request.into_parts();
-    // Only a connection whose hello passed carries one; `crate::serve` inserts it.
+    // Only a request on a connection whose hello passed carries one; `crate::serve`
+    // inserts it.
     let Some(hello) = parts.extensions.get::<ConnectionHello>().cloned() else {
         log::warn!(event = "sdk.callback_refused", path = parts.uri.path(); "refused a middleware callback that did not arrive on a verified Vanguard connection; serve the app with vanguard_sdk::serve");
         return StatusCode::UNAUTHORIZED.into_response();

@@ -69,7 +69,8 @@ where
         .nest(&declared().path, callback(&verifier, layers));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    tokio::spawn(vanguard_sdk::serve(listener, app, verifier));
+    let listener = vanguard_sdk::VanguardListener::from_tokio(listener, verifier).unwrap();
+    tokio::spawn(vanguard_sdk::serve(listener, app));
     addr
 }
 

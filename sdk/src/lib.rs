@@ -17,16 +17,18 @@
 //!
 //! Vanguard opens every connection to a replica with a connection hello: a PROXY protocol
 //! v2 preamble signed with its gateway key, naming the replica and the service version the
-//! connection is for. A replica serves Vanguard's traffic with [`serve`] and a
-//! [`HelloVerifier`] built from its [`Registration`]: a connection without a valid hello
-//! is closed before any HTTP, so every request the app sees came through Vanguard after
-//! its routing, plugins and middleware. Serve health checks on another listener.
+//! connection is for. A replica accepts Vanguard's traffic with a [`VanguardListener`]
+//! and a [`HelloVerifier`] built from its [`Registration`], and serves it with [`serve`]: a
+//! connection without a valid hello is closed inside the listener before any HTTP, and
+//! every request served carries its connection's [`ConnectionHello`] ([`RequireHello`]
+//! answers `403` otherwise), so every request the app sees came through Vanguard after its
+//! routing, plugins and middleware. Serve health checks on another listener.
 //!
 //! ```no_run
 //! # async fn run(rules: vanguard_sdk::ServiceRules, replica: vanguard_sdk::ReplicaDefinition)
 //! #     -> Result<(), Box<dyn std::error::Error>> {
 //! use axum::{Extension, http::HeaderMap, routing::get};
-//! use vanguard_sdk::{AdminClient, ConnectionHello, HelloVerifier};
+//! use vanguard_sdk::{AdminClient, ConnectionHello, HelloVerifier, VanguardListener};
 //!
 //! let admin = AdminClient::new("http://vanguard-admin:8001", "orders-7f9c")?;
 //! let registration = admin.register("orders", "1.8.0", &rules, &replica).await?;
@@ -39,8 +41,8 @@
 //!         format!("{} {client_ip:?}", hello.version())
 //!     }),
 //! );
-//! let listener = tokio::net::TcpListener::bind("0.0.0.0:8080").await?;
-//! vanguard_sdk::serve(listener, app, verifier).await;
+//! let listener = VanguardListener::bind("0.0.0.0:8080", verifier).await?;
+//! vanguard_sdk::serve(listener, app).await;
 //! # Ok(()) }
 //! ```
 //!
@@ -48,8 +50,8 @@
 //! header a client sent: `vanguard-client-ip`, `vanguard-request-id` (its `request_id`,
 //! for joining logs), `vanguard-route` and `vanguard-listener` (`proxy` or `proxy_tls`).
 //! Headers middleware set, such as `x-user-id`, replace the client's values. See [`hello`]
-//! for the preamble's format, what it proves, and tonic servers ([`hello::incoming`],
-//! feature `tonic-server`).
+//! for the preamble's format and what it proves, and [`server`] for the listener and tonic
+//! servers (`VanguardListener::incoming`, feature `tonic-server`).
 //!
 //! A service can provide named middleware: it declares each one in its rules
 //! ([`NamedMiddleware`]) and serves the callbacks with [`middleware::callback`], mounted at
@@ -81,6 +83,7 @@ pub mod grpc;
 pub mod hello;
 mod keys;
 pub mod middleware;
+pub mod server;
 
 pub use admin::{
     AdminClient, Error, GatewayPublicKey, Listener, NamedMiddleware, PluginDefinition, Protocol,
@@ -92,8 +95,10 @@ pub use gateway::GatewayHttp;
 #[cfg(feature = "tonic")]
 pub use grpc::GatewayChannel;
 pub use hello::{
-    ConnectionHello, HELLO_TIMEOUT, HELLO_WINDOW, HelloError, HelloVerifier, serve,
-    serve_with_shutdown,
+    ConnectionHello, HELLO_TIMEOUT, HELLO_WINDOW, HelloError, HelloVerifier, verify_hello,
 };
 #[cfg(feature = "tonic-server")]
-pub use hello::{HelloIncoming, HelloStream, incoming};
+pub use server::HelloIncoming;
+pub use server::{
+    RequireHello, RequireHelloLayer, VanguardListener, VerifiedStream, serve, serve_with_shutdown,
+};

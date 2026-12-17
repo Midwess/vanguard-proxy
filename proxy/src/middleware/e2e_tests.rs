@@ -119,9 +119,10 @@ impl ProviderReplica {
                 &declared.path,
                 callback(&verifier, ServiceBuilder::new().layer(layer)),
             );
+        let listener = vanguard_sdk::VanguardListener::from_tokio(listener, verifier)?;
         let (stop, stopped) = oneshot::channel::<()>();
         let served = tokio::spawn(async move {
-            vanguard_sdk::serve_with_shutdown(listener, app, verifier, async {
+            vanguard_sdk::serve_with_shutdown(listener, app, async {
                 let _ = stopped.await;
             })
             .await;

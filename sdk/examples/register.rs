@@ -91,10 +91,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let verifier = HelloVerifier::new(&admin, &registration)?;
     let app = axum::Router::new().route("/orders", axum::routing::get(orders));
     let health = axum::Router::new().route("/healthz", axum::routing::get(|| async { "ok" }));
-    let listener = tokio::net::TcpListener::bind("0.0.0.0:8080").await?;
+    let listener = vanguard_sdk::VanguardListener::bind("0.0.0.0:8080", verifier).await?;
     let health_listener = tokio::net::TcpListener::bind("0.0.0.0:8081").await?;
     tokio::spawn(async move { axum::serve(health_listener, health).await });
-    vanguard_sdk::serve(listener, app, verifier).await;
+    vanguard_sdk::serve(listener, app).await;
     Ok(())
 }
 
