@@ -75,8 +75,8 @@ if registration.status != ReplicaStatus::Current {
 
 The gateway and `vanguard-sdk` 0.2 are released together; SDK 0.1 clients are not supported by the new admin API.
 
-1. Back up the database, then run the migrations and deploy the gateway, every instance. The migrations store each existing service's routes, replica groups, plugins, and limits as version `0.0.0`, make it current, keep routing unchanged (including routes that accept every listener), and generate the gateway signing key. Grant the proxy's and admin's database roles `SELECT` on `signing_keys` (Gateway Signing).
-2. Then deploy each app with SDK 0.2. Its first registration of a version above `0.0.0` becomes current and replaces the migrated rules, and instances still on `0.0.0` become `outdated`. An app that verifies gateway signatures before every gateway instance is on the new release refuses the requests an old instance sends unsigned (`401`).
+1. Back up the database, then run the migrations and deploy the gateway, every instance. The migrations store each existing service's routes, replica groups, plugins, and limits as version `0.0.0`, make it current, keep routing unchanged (including routes that accept every listener), and generate the gateway signing key. Grant the proxy's and admin's database roles `SELECT` on `signing_keys` (Connection Hello).
+2. Then deploy each app with SDK 0.2. Its first registration of a version above `0.0.0` becomes current and replaces the migrated rules, and instances still on `0.0.0` become `outdated`. An app served from a `VanguardListener` before every gateway instance is on the new release closes the connections an old instance opens without a hello.
 3. Before that deploy, map `is_public` as below: every public route must list `Listener::ProxyTls`, because a route registered without listeners is internal only.
 
 The gateway image now starts one proxy worker per CPU the container gets (at most 32) instead of one. A container without a CPU quota gets every host CPU, so set `VANGUARD_PROXY_WORKERS` on the gateway service to the cores it should use. `VANGUARD_PROXY_WORKERS=1` keeps the single-core memory footprint, and is the setting for exact per-instance `rate-limiting` limits: with `policy: local` each worker counts on its own, so an instance allows up to `workers × limit` per window. Hero configures no `rate-limiting` today.
@@ -138,7 +138,8 @@ A provider declares each named middleware in `ServiceRules::provided_middleware`
 use axum::{Router, middleware::from_fn_with_state};
 use tower::ServiceBuilder;
 use vanguard_sdk::{
-    GatewayVerifier, NamedMiddleware, ReplicaGroupDefinition, ServiceRules, middleware::callback,
+    HelloVerifier, NamedMiddleware, ReplicaGroupDefinition, ServiceRules, VanguardListener,
+    middleware::callback,
 };
 
 let auth = NamedMiddleware {
@@ -149,14 +150,15 @@ let auth = NamedMiddleware {
 };
 let rules = ServiceRules { provided_middleware: vec![auth.clone()], ..rules };
 let registration = admin.register("identity", env!("CARGO_PKG_VERSION"), &rules, &replica).await?;
-// Checks every callback's gateway signature, body included, before any layer runs.
-let verifier = GatewayVerifier::new(&admin, &registration)?;
+// Checks each connection's hello before any HTTP is read.
+let verifier = HelloVerifier::new(&admin, &registration)?;
 let app = Router::new()
     .merge(api)
     .nest(&auth.path, callback(&verifier, ServiceBuilder::new().layer(from_fn_with_state(state, authenticate))));
+vanguard_sdk::serve(VanguardListener::bind("[::]:8080", verifier).await?, app).await;
 ```
 
-A callback whose signature does not name a middleware this service provides, or that was meant for another replica or version, answers `401` before any layer runs, and Vanguard answers the client `502`. Layers can read the verified signature with `Extension<VerifiedGatewayRequest>`.
+A callback that did not arrive on a connection whose hello passed, or that names a middleware this service version does not provide, answers `401` before any layer runs, and Vanguard answers the client `502`. A connection meant for another replica or version is closed before its first request. Layers read the connection's hello with `Extension<ConnectionHello>` and the request's metadata with `Extension<GatewayContext>`.
 
 - **Names are global.** A name belongs to the service whose current version provides it. A version of another service that provides the same name is rejected as a whole: its replicas are `conflict` (the reason names the owner) and its current version keeps serving. To move a name, the owner publishes a version without it, then an instance of the new owner's version restarts.
 - **The declaration is part of the rules.** Changing a middleware's path, timeout (`timeout_ms`, 1000 by default, at most 600000), forwarded headers (at most 32) or replica groups means raising the provider's version.
@@ -166,41 +168,58 @@ A consumer lists the names it wants, in order, in `ServiceRules::middleware` (at
 
 **Deployment rule.** Admin and every service behind Vanguard, providers included, must have no public domain and no public port: they are reachable only on the private network or through Vanguard. Vanguard never forwards a client request to a path under `/_vanguard/`, where callbacks are served, but the network still protects the traffic itself, which is plaintext behind Vanguard.
 
-## Gateway Signing
+## Connection Hello
 
-Kong sends upstreams nothing that proves where a request came from. Vanguard signs every request it sends, each upstream forward and each middleware callback, with one gateway key, in one `Vanguard-Signature` header. Verify it, so an app serves only requests that came through Vanguard after every check passed:
+Kong sends upstreams nothing that proves where a request came from. Vanguard opens every connection to a replica, for upstream forwards and middleware callbacks alike, with a connection hello: a signed PROXY protocol v2 preamble naming the replica ID, the service version the connection is for, and the connection's own two endpoints, signed once with the gateway key. Serve with `vanguard_sdk::serve`, so an app serves only connections that came from Vanguard and were meant for it:
+
+Axum:
 
 ```rust
-use std::num::NonZeroUsize;
-use axum::{Extension, routing::get};
-use vanguard_sdk::{GatewayVerifier, VerifiedGatewayRequest};
+use axum::{Extension, http::HeaderMap, routing::get};
+use vanguard_sdk::{ConnectionHello, HelloVerifier, VanguardListener};
 
 let registration = admin.register("orders", env!("CARGO_PKG_VERSION"), &rules, &replica).await?;
-let verifier = GatewayVerifier::new(&admin, &registration)?;
-let app = Router::new()
-    .route("/orders/{id}", get(order))
-    .layer(verifier.layer())
-    // Outside the layer: callers that do not come through Vanguard.
-    .route("/healthz", get(|| async { "ok" }));
+let verifier = HelloVerifier::new(&admin, &registration)?;
+let app = Router::new().route("/orders/{id}", get(order));
+// Health checks and metrics on another listener: they do not come through Vanguard.
+tokio::spawn(axum::serve(health_listener, health));
+let listener = VanguardListener::bind("[::]:8080", verifier).await?;
+vanguard_sdk::serve(listener, app).await;
 
-async fn order(Extension(verified): Extension<VerifiedGatewayRequest>, headers: HeaderMap) { /* … */ }
+async fn order(Extension(hello): Extension<ConnectionHello>, headers: HeaderMap) { /* … */ }
 ```
 
-- **Build the verifier from the startup registration.** It knows the service, the registered version, the replica ID, the middleware the service provides, and Vanguard's public keys from the registration response. A request signed with a key generation it does not know makes it fetch `GET /signing-keys` once (at most every 30 s per verifier).
-- **Install the layer only on routes Vanguard serves.** Health checks, metrics and anything else called directly would get `401`; route them outside the layer, as above. Verify in the first app after Vanguard: a proxy in between that changes the authority or path breaks every signature.
-- **Trust identity headers only when middleware set them.** `VerifiedGatewayRequest::is_signed_header(&name)` is true for every header the chain set, such as `x-user-id`; their values are signed. Any other header is client input, even with a valid signature. Read the client IP from `verified.client_ip`, the route from `verified.route()`.
-- **Log `verified.request_id`.** It is Vanguard's `request_id`, so app logs join the gateway's. A refused request is logged by the SDK with its reason, request ID and hop, never the header; `WrongService` (signed for another version of the service, normally a request routed under the old version during a deploy) at error level, the rest at warn.
-- **Keep clocks in sync.** A signature is accepted from 5 s before its signing time until 35 s after it, so the app's and the gateway's clocks need NTP; the error names both times.
-- **Replays.** Without more, a captured request can be replayed to the same replica within 35 s. `verifier.with_replay_cache(NonZeroUsize::new(capacity).unwrap())` refuses a second use of a signature. Size it as the replica's peak requests per second times 40; a full cache refuses new requests rather than forgetting entries.
-- **What is not signed:** request bodies of upstream forwards (they stream), responses and trailers, and client headers middleware did not set. Signing is not encryption: the deployment rule still applies.
+tonic (feature `tonic-server`):
 
-Roll out in this order: run the migrations, roll every Vanguard instance, then deploy apps on SDK 0.2 with the verifier.
+```rust
+use vanguard_sdk::{ConnectionHello, RequireHelloLayer, VanguardListener};
+
+let listener = VanguardListener::bind("[::]:50051", verifier).await?;
+tonic::transport::Server::builder()
+    .layer(RequireHelloLayer)
+    .add_service(OrdersServer::new(orders))
+    .serve_with_incoming(listener.incoming())
+    .await?;
+// In a handler: request.extensions().get::<ConnectionHello>()
+```
+
+- **The listener owns the accept loop.** `VanguardListener` (`bind`, `from_std`, `from_tokio`) reads and verifies every connection's hello on its own task, so a slow or hostile peer never holds up the others, and closes a connection that fails inside the listener: counted (`refused()`), logged as `sdk.hello_rejected` at most once a second, never handed out. `accept()` yields only `(VerifiedStream, ConnectionHello)`. At most 1,024 connections wait for their hello at once; more are closed at once. `vanguard_sdk::verify_hello(&mut tcp_stream, &verifier)` is the low-level check for an accept loop of your own: it reads exactly the preamble and leaves the stream at the first HTTP byte.
+- **Every request is validated.** `serve` and `incoming` serve only the listener's connections, and every request on them carries the connection's `ConnectionHello` (keep-alive and HTTP/2 requests alike). `serve` runs the router behind `RequireHello`, which answers `403` to any request without one; add `RequireHelloLayer` to a router or tonic server mounted any other way, so a mistake fails closed.
+- **Build the verifier from the startup registration.** It knows the service, the registered version, the replica ID and Vanguard's public keys from the registration response. A hello signed with a key generation it does not know makes it fetch `GET /signing-keys` once (at most every 30 s per verifier). An instance that serves two services on one listener (a consumer and a middleware provider, say) adds the second with `verifier.with_registration(&other)`.
+- **What a connection must carry.** Before any HTTP: a PROXY v2 header (at most 1,024 bytes, within 3 s by default, `with_timeout` to change it) whose one `0xE0` TLV names a known key generation, this replica ID and one of the registered `service@version`s, whose source is the TCP peer and whose destination is the address the connection arrived at, signed within 30 s of the app's clock, with a signature that verifies. Anything else is closed unanswered and logged as `sdk.hello_rejected` (a wrong service version or replica at error level, a peer that closed without sending anything at debug, the rest at warn).
+- **Serve health checks on another listener.** Railway health checks, metrics scrapers and anything else that does not come through Vanguard cannot send a hello. For TLS replicas (`https`, `grpcs`) the hello comes before the TLS ClientHello: take the listener's `VerifiedStream::into_inner()` and run the TLS handshake on it.
+- **Per-request facts are headers Vanguard sets.** Every forward carries `vanguard-client-ip` (the client IP Vanguard resolved), `vanguard-request-id` (its `request_id`; log it to join app logs with the gateway's), `vanguard-route` (the route name) and `vanguard-listener` (`proxy` or `proxy_tls`). Vanguard removes every `vanguard-*` header a client sends before anything else runs, a plugin's value is replaced, and an approval may not set or remove one, so on a verified connection these are Vanguard's.
+- **Trust identity headers by route.** Rules are immutable per version, and `vanguard-route` names the route under the version the connection's hello names, so the app knows which middleware chain ran. A header such as `x-user-id` that the route's chain sets is Vanguard's (`set` replaces every client value, and a client cannot remove it through `Connection`); on a route whose chain does not set it, it is client input.
+- **What it does not cover.** Nothing is encrypted, and requests are not signed one by one: an attacker on the private network path who can both read and inject packets can change or add requests on a verified connection. Run TLS to the replica (`https`, `grpcs`) where that matters. The deployment rule still applies.
+- **Address translation.** The hello names the addresses Vanguard's socket saw. A NAT or port mapping between Vanguard and the app (Docker published ports, a sidecar proxy) makes the source or destination differ from what the app sees, and every connection is refused. Railway's private network connects replicas directly.
+
+Roll out in this order: run the migrations, roll every Vanguard instance, then deploy apps on SDK 0.2 served from a `VanguardListener`.
 
 ## Client Addresses
 
 Kong set `X-Forwarded-For` (appending its peer) and `X-Real-IP` on every upstream request. Vanguard sets neither, and changes no forwarding header: an app receives `X-Forwarded-For`, `X-Real-IP` and `Forwarded` exactly as the client and any balancer sent them, so their values are client-controlled. Hero reads none of them today; keep it that way.
 
-The client IP to trust is the one Vanguard determined: the TCP peer, or, when the peer is a balancer listed in the gateway's `VANGUARD_TRUSTED_IPS`, the client address that balancer forwarded. A middleware callback carries it as `client_ip`, and with gateway signing (part of this release) every request and callback carries it as `c=` in the gateway signature: read it from the verified `Vanguard-Signature`, never from a header.
+The client IP to trust is the one Vanguard determined: the TCP peer, or, when the peer is a balancer listed in the gateway's `VANGUARD_TRUSTED_IPS`, the client address that balancer forwarded. A middleware callback carries it as `client_ip`, and every forward as `vanguard-client-ip`, which Vanguard sets after removing any value a client sent: read it from that header on a connection a `VanguardListener` verified, never from a forwarding header.
 
 ## Reaching the Gateway
 
