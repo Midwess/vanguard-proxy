@@ -1,5 +1,6 @@
 //! A local upstream for tests: answers every request with JSON describing what it received.
 
+use crate::hello::testing::{ReceivedHello, read_hello};
 use futures_util::StreamExt;
 use http_body_util::{BodyExt, StreamBody};
 use hyper::{
@@ -10,7 +11,13 @@ use hyper::{
     service::service_fn,
 };
 use hyper_util::rt::TokioIo;
-use std::{cell::Cell, convert::Infallible, net::SocketAddr, rc::Rc, time::Duration};
+use std::{
+    cell::{Cell, RefCell},
+    convert::Infallible,
+    net::SocketAddr,
+    rc::Rc,
+    time::Duration,
+};
 use tokio::net::TcpListener;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -25,6 +32,10 @@ pub struct Observed {
     pub accepted: Cell<usize>,
     pub open: Cell<usize>,
     pub requests: Cell<usize>,
+    /// Each connection's verified hello, in accept order.
+    pub hellos: RefCell<Vec<ReceivedHello>>,
+    /// Each connection's TCP peer, in accept order.
+    pub peers: RefCell<Vec<SocketAddr>>,
 }
 
 pub struct TestUpstream {
@@ -59,7 +70,7 @@ impl TestUpstream {
         let counts = Rc::clone(&observed);
         tokio::task::spawn_local(async move {
             loop {
-                let Ok((stream, _)) = listener.accept().await else {
+                let Ok((mut stream, peer)) = listener.accept().await else {
                     return;
                 };
                 counts.accepted.set(counts.accepted.get() + 1);
@@ -67,6 +78,10 @@ impl TestUpstream {
                 let counts = Rc::clone(&counts);
                 let tls = tls.clone();
                 tokio::task::spawn_local(async move {
+                    // Every connection Vanguard opens starts with its hello, before TLS.
+                    let hello = read_hello(&mut stream).await;
+                    counts.hellos.borrow_mut().push(hello);
+                    counts.peers.borrow_mut().push(peer);
                     let stream: Box<dyn Stream> = match tls {
                         Some(acceptor) => match acceptor.accept(stream).await {
                             Ok(stream) => Box::new(stream),

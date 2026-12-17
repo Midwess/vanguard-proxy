@@ -1,7 +1,7 @@
 //! Cross-check: Vanguard signs through the real pipeline, and `vanguard-sdk`'s verifier,
 //! built from a registration the way an app builds it, accepts exactly those requests.
 
-use super::testing::sdk_verifier;
+use super::testing::sdk_registration;
 use crate::{
     middleware::testing::declaration,
     pipeline::{exchange::Client, log::take_records},
@@ -37,8 +37,10 @@ struct App {
 
 impl App {
     async fn start() -> Self {
-        let verifier =
-            sdk_verifier("service", crate::fixtures::VERSION, "replica", &["auth"]).await;
+        let (admin, registration) =
+            sdk_registration("service", crate::fixtures::VERSION, "replica", &["auth"]).await;
+        let verifier = GatewayVerifier::new(&admin, &registration).unwrap();
+        let hellos = vanguard_sdk::HelloVerifier::new(&admin, &registration).unwrap();
         let signatures = Arc::new(Mutex::new(Vec::new()));
         let seen = Arc::clone(&signatures);
         let record = middleware::from_fn(move |request: Request, next: Next| {
@@ -68,7 +70,7 @@ impl App {
             .layer(record);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        tokio::spawn(vanguard_sdk::serve(listener, app, hellos));
         Self {
             addr,
             verifier,
@@ -80,14 +82,15 @@ impl App {
         self.signatures.lock().unwrap().clone()
     }
 
-    /// Sends a raw HTTP/1.1 request straight to the app and returns its status.
+    /// Sends a raw HTTP/1.1 request straight to the app and returns its status, 0 when the
+    /// app closed the connection without answering.
     async fn direct(&self, method: &str, path: &str, signature: &str, body: &str) -> u16 {
         let request = format!(
             "{method} {path} HTTP/1.1\r\nHost: {}\r\nx-user-id: u-42\r\nContent-Type: application/json\r\nContent-Length: {}\r\nvanguard-signature: {signature}\r\nConnection: close\r\n\r\n{body}",
             self.addr,
             body.len()
         );
-        let reply = exchange_raw(self.addr, &request).await.unwrap();
+        let reply = exchange_raw(self.addr, &request).await.unwrap_or_default();
         reply
             .split(' ')
             .nth(1)
@@ -165,20 +168,9 @@ mod forward {
                 let app = App::start().await;
                 forwarded_through(format!("http://{}/", app.addr)).await;
                 let signature = app.signatures().pop().unwrap();
-                // The same signature, straight to the app: accepted as it was signed
-                // (no replay cache), refused for another path.
-                assert_eq!(app.direct("GET", "/r/items", &signature, "").await, 200);
-                assert_eq!(
-                    app.direct("GET", "/r/items?all=1", &signature, "").await,
-                    401
-                );
-                // Nothing reaches the handler unsigned.
-                let unsigned = format!(
-                    "GET /r/items HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n\r\n",
-                    app.addr
-                );
-                let reply = exchange_raw(app.addr, &unsigned).await.unwrap();
-                assert!(reply.starts_with("HTTP/1.1 401"), "{reply}");
+                // The same signature, straight to the app: the connection has no hello,
+                // so it is closed before the request is read.
+                assert_eq!(app.direct("GET", "/r/items", &signature, "").await, 0);
             })
             .await;
     }
@@ -273,7 +265,7 @@ mod callbacks {
                         "{}"
                     )
                     .await,
-                    401
+                    0
                 );
                 // A callback's signature at the upstream layer.
                 let at_upstream = parts("/r/items", "GET", callback_signature);
@@ -283,7 +275,7 @@ mod callbacks {
                 );
                 assert_eq!(
                     app.direct("GET", "/r/items", callback_signature, "").await,
-                    401
+                    0
                 );
             })
             .await;

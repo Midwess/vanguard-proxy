@@ -1,7 +1,5 @@
 use super::*;
-use crate::fixtures::{
-    SIGNING_PUBLIC_KEY, SIGNING_PUBLIC_KEY_BASE64, SIGNING_SEED, pkcs8_v2, signing_key_row,
-};
+use crate::fixtures::{SIGNING_PUBLIC_KEY, SIGNING_PUBLIC_KEY_BASE64, signing_key_row};
 use hyper::{Request, header::HeaderValue};
 use ring::signature::{ED25519, UnparsedPublicKey};
 
@@ -216,62 +214,6 @@ fn a_signature_verifies_with_the_public_key_over_the_signed_text() {
         .expect("valid");
     // The scratch buffer is reused; a second signature is identical.
     assert_eq!(key.sign(&fields, &get(&headers)).unwrap(), value);
-}
-
-#[test]
-fn unusable_key_rows_are_rejected() {
-    let row = signing_key_row();
-    let rejected = |row: signing_keys::Model| SigningKey::from_row(&row).unwrap_err();
-    assert_eq!(
-        rejected(signing_keys::Model {
-            algorithm: "rsa".into(),
-            ..row.clone()
-        }),
-        SigningKeyError::UnknownAlgorithm("rsa".into())
-    );
-    for generation in [0, -1] {
-        assert_eq!(
-            rejected(signing_keys::Model {
-                generation,
-                ..row.clone()
-            }),
-            SigningKeyError::InvalidGeneration(generation)
-        );
-    }
-    // A PKCS#8 v1 document (no public key), as `openssl genpkey` writes, and garbage.
-    let mut v1 = vec![
-        0x30, 0x2e, 0x02, 0x01, 0x00, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x04, 0x22, 0x04,
-        0x20,
-    ];
-    v1.extend_from_slice(&SIGNING_SEED);
-    for private_key in [v1, vec![1, 2, 3], Vec::new()] {
-        assert_eq!(
-            rejected(signing_keys::Model {
-                private_key,
-                ..row.clone()
-            }),
-            SigningKeyError::InvalidPrivateKey
-        );
-    }
-    // A document whose embedded public key is not the seed's is refused by ring itself.
-    let mut wrong = SIGNING_PUBLIC_KEY;
-    wrong[0] ^= 1;
-    assert_eq!(
-        rejected(signing_keys::Model {
-            private_key: pkcs8_v2(&SIGNING_SEED, &wrong),
-            ..row.clone()
-        }),
-        SigningKeyError::InvalidPrivateKey
-    );
-    // The stored public column must match the private key.
-    assert_eq!(
-        rejected(signing_keys::Model {
-            public_key: wrong.to_vec(),
-            ..row.clone()
-        }),
-        SigningKeyError::PublicKeyMismatch
-    );
-    assert_eq!(key().generation(), 1);
 }
 
 #[test]

@@ -136,15 +136,15 @@ pub fn published_key() -> Value {
     })
 }
 
-/// A `vanguard-sdk` verifier for `replica` of `service` at `version`, providing
-/// `provides`, built the way an app builds it: from its startup registration. A stand-in
-/// admin answers the registration and `GET /signing-keys` with the fixture key.
-pub async fn sdk_verifier(
+/// Registers `replica` of `service` at `version`, providing `provides`, the way an app
+/// does at startup. A stand-in admin answers the registration and `GET /signing-keys`
+/// with the fixture key.
+pub async fn sdk_registration(
     service: &str,
     version: &str,
     replica: &str,
     provides: &[&str],
-) -> vanguard_sdk::GatewayVerifier {
+) -> (vanguard_sdk::AdminClient, vanguard_sdk::Registration) {
     use axum::{
         Router,
         routing::{get, put},
@@ -199,5 +199,5 @@ pub async fn sdk_verifier(
         .register(service, version, &rules, &definition)
         .await
         .unwrap();
-    vanguard_sdk::GatewayVerifier::new(&admin, &registration).unwrap()
+    (admin, registration)
 }

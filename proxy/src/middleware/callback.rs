@@ -8,18 +8,19 @@
 
 use crate::{
     body::RequestBody,
+    hello::{HelloTarget, SigningKey},
     pipeline::{
         balance::{TierOwner, log_tier_change, reachable},
         exchange::RequestHead,
     },
     routing::{Destination, Matched, MiddlewareIndex, NamedMiddleware, ReplicaIndex, Snapshot},
-    signing::{HopOrigin, HopTarget, PendingSignature, SigningKey},
+    signing::{HopOrigin, HopTarget, PendingSignature},
     upstream::{
         balance::{Balancer, RotationKey},
         dns::{AddressBook, AddressCursors},
         forward::{self, ConnectLimits, Connection},
         health::Health,
-        pool::{Pool, Protocol},
+        pool::{Hello, Pool, Protocol},
         tls::UpstreamTls,
     },
 };
@@ -260,15 +261,23 @@ pub async fn call(
                 CallbackError::Connect(error)
             }));
         };
-        let destination = &snapshot.replica(replica).destination;
+        let candidate = snapshot.replica(replica);
+        let hello = Hello {
+            key,
+            target: HelloTarget {
+                service: snapshot.signed_service(named.provider),
+                replica: &candidate.id,
+            },
+        };
         let acquired = timeout_at(
             deadline,
             forward::acquire(
                 upstreams.pool,
                 upstreams.upstream_tls,
-                destination,
+                &candidate.destination,
                 address,
                 limits,
+                hello,
             ),
         )
         .await;

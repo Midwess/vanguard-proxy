@@ -291,6 +291,8 @@ async fn a_forward_verifies_with_the_verifier_built_from_the_registration() -> T
             assert_eq!(registration.status, ReplicaStatus::Current);
             assert!(!registration.signing_keys.is_empty(), "the migrated key");
             let verifier = GatewayVerifier::new(&fixture.client("signed")?, &registration)?;
+            let hellos =
+                vanguard_sdk::HelloVerifier::new(&fixture.client("signed")?, &registration)?;
             let app = Router::new()
                 .route(
                     "/app",
@@ -307,7 +309,7 @@ async fn a_forward_verifies_with_the_verifier_built_from_the_registration() -> T
                     ),
                 )
                 .layer(verifier.layer());
-            tokio::spawn(async move { axum::serve(app_listener, app).await });
+            tokio::spawn(vanguard_sdk::serve(app_listener, app, hellos));
 
             let (stop, stopped) = oneshot::channel();
             let (proxy, serving) = gateway(stopped).await?;
@@ -342,11 +344,12 @@ async fn a_forward_verifies_with_the_verifier_built_from_the_registration() -> T
                         .any(|key| u64::from(key.generation) == generation),
                     "{generation}"
                 );
-                // The same app refuses a request that did not come through Vanguard.
+                // The same app closes a connection that did not come from Vanguard
+                // without answering it.
                 let direct =
                     format!("GET /app HTTP/1.1\r\nHost: {app_addr}\r\nConnection: close\r\n\r\n");
-                let reply = exchange_raw(app_addr, &direct).await?;
-                assert!(reply.starts_with("HTTP/1.1 401"), "{reply}");
+                let reply = exchange_raw(app_addr, &direct).await.unwrap_or_default();
+                assert!(reply.is_empty(), "{reply}");
                 let _ = stop.send(());
                 Ok::<_, Box<dyn Error>>(())
             };

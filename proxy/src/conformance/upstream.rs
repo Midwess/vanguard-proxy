@@ -54,11 +54,12 @@ impl ConformanceUpstream {
         let shared = Rc::clone(&observed);
         tokio::task::spawn_local(async move {
             loop {
-                let Ok((stream, _)) = listener.accept().await else {
+                let Ok((mut stream, _)) = listener.accept().await else {
                     return;
                 };
                 let observed = Rc::clone(&shared);
                 tokio::task::spawn_local(async move {
+                    crate::hello::testing::read_hello(&mut stream).await;
                     let service = service_fn(move |request| {
                         let observed = Rc::clone(&observed);
                         async move { Ok::<_, Infallible>(route(request, observed).await) }

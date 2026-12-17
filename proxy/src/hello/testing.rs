@@ -1,0 +1,122 @@
+//! Reads connection hellos in tests the way a replica does: the PROXY v2 header, its
+//! address block and the hello TLV, and whether the RFC 8032 test key every test snapshot
+//! signs with verifies it. Test upstreams call [`read_hello`] before serving HTTP.
+
+use super::{HELLO_FORMAT, HELLO_TLV, PROXY_V2_SIGNATURE, SIGNATURE_LEN};
+use crate::fixtures::SIGNING_PUBLIC_KEY;
+use ring::signature::{ED25519, UnparsedPublicKey};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use tokio::io::{AsyncRead, AsyncReadExt};
+
+/// A verified hello's fields.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReceivedHello {
+    pub source: SocketAddr,
+    pub destination: SocketAddr,
+    pub key_generation: u32,
+    pub signed_at: u64,
+    pub service: String,
+    pub replica: String,
+    /// Whether the signature verifies with the fixture key. Tests against the migrated
+    /// database key see `false`; the real SDK checks those.
+    pub fixture_signed: bool,
+}
+
+/// Reads exactly one hello from `stream`, leaving the bytes after it unread. Panics with
+/// the reason when the hello is missing or malformed.
+pub async fn read_hello<S: AsyncRead + Unpin>(stream: &mut S) -> ReceivedHello {
+    let mut header = [0; 16];
+    stream
+        .read_exact(&mut header)
+        .await
+        .expect("a connection hello");
+    assert_eq!(header[..12], PROXY_V2_SIGNATURE, "not a PROXY v2 header");
+    assert_eq!(header[12], 0x21, "version 2, command PROXY");
+    let length = usize::from(u16::from_be_bytes([header[14], header[15]]));
+    let mut rest = vec![0; length];
+    stream.read_exact(&mut rest).await.expect("the whole hello");
+    let mut preamble = header.to_vec();
+    preamble.extend_from_slice(&rest);
+    decode(&preamble)
+}
+
+/// Like [`read_hello`], but `None` when the peer closed before a whole header arrived,
+/// as a health probe does.
+pub async fn try_read_hello<S: AsyncRead + Unpin>(stream: &mut S) -> Option<ReceivedHello> {
+    let mut header = [0; 16];
+    stream.read_exact(&mut header).await.ok()?;
+    let length = usize::from(u16::from_be_bytes([header[14], header[15]]));
+    let mut rest = vec![0; length];
+    stream.read_exact(&mut rest).await.ok()?;
+    let mut preamble = header.to_vec();
+    preamble.extend_from_slice(&rest);
+    Some(decode(&preamble))
+}
+
+/// Parses a whole preamble.
+pub fn decode(preamble: &[u8]) -> ReceivedHello {
+    let (signed, signature) = preamble.split_at(preamble.len() - SIGNATURE_LEN);
+    let fixture_signed = UnparsedPublicKey::new(&ED25519, SIGNING_PUBLIC_KEY)
+        .verify(signed, signature)
+        .is_ok();
+    let body = &signed[16..];
+    let (source, destination, tlv) = match preamble[13] {
+        0x11 => {
+            let ip = |at: usize| {
+                IpAddr::V4(Ipv4Addr::new(
+                    body[at],
+                    body[at + 1],
+                    body[at + 2],
+                    body[at + 3],
+                ))
+            };
+            let port = |at: usize| u16::from_be_bytes([body[at], body[at + 1]]);
+            (
+                SocketAddr::new(ip(0), port(8)),
+                SocketAddr::new(ip(4), port(10)),
+                &body[12..],
+            )
+        }
+        0x21 => {
+            let ip = |at: usize| {
+                IpAddr::V6(Ipv6Addr::from(
+                    <[u8; 16]>::try_from(&body[at..at + 16]).unwrap(),
+                ))
+            };
+            let port = |at: usize| u16::from_be_bytes([body[at], body[at + 1]]);
+            (
+                SocketAddr::new(ip(0), port(32)),
+                SocketAddr::new(ip(16), port(34)),
+                &body[36..],
+            )
+        }
+        family => panic!("unexpected address family {family:#x}"),
+    };
+    assert_eq!(tlv[0], HELLO_TLV);
+    let value = &tlv[3..];
+    assert_eq!(value[0], HELLO_FORMAT);
+    let key_generation = u32::from_be_bytes(value[1..5].try_into().unwrap());
+    let signed_at = u64::from_be_bytes(value[5..13].try_into().unwrap());
+    let service_length = usize::from(u16::from_be_bytes([value[13], value[14]]));
+    let service = &value[15..15 + service_length];
+    let replica_at = 15 + service_length;
+    let replica_length = usize::from(u16::from_be_bytes([
+        value[replica_at],
+        value[replica_at + 1],
+    ]));
+    let replica = &value[replica_at + 2..replica_at + 2 + replica_length];
+    assert_eq!(
+        replica_at + 2 + replica_length,
+        value.len(),
+        "one TLV, nothing after it"
+    );
+    ReceivedHello {
+        source,
+        destination,
+        key_generation,
+        signed_at,
+        service: String::from_utf8(service.to_vec()).unwrap(),
+        replica: String::from_utf8(replica.to_vec()).unwrap(),
+        fixture_signed,
+    }
+}

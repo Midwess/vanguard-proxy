@@ -82,6 +82,7 @@ impl ProviderReplica {
             )
             .await?;
         let verifier = GatewayVerifier::new(&admin, &registration)?;
+        let hellos = vanguard_sdk::HelloVerifier::new(&admin, &registration)?;
         let calls = Arc::clone(calls);
         let auth = label.starts_with("auth");
         let layer = middleware::from_fn(move |mut request: Request, next: Next| {
@@ -121,12 +122,10 @@ impl ProviderReplica {
             );
         let (stop, stopped) = oneshot::channel::<()>();
         let served = tokio::spawn(async move {
-            axum::serve(listener, app)
-                .with_graceful_shutdown(async {
-                    let _ = stopped.await;
-                })
-                .await
-                .unwrap();
+            vanguard_sdk::serve_with_shutdown(listener, app, hellos, async {
+                let _ = stopped.await;
+            })
+            .await;
         });
         Ok((
             Self {

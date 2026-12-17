@@ -854,17 +854,25 @@ mod verification {
                 let accepted = Rc::new(std::cell::Cell::new(0));
                 let counted = Rc::clone(&accepted);
                 tokio::task::spawn_local(async move {
-                    while let Ok((stream, _)) = primary.accept().await {
+                    while let Ok((mut stream, _)) = primary.accept().await {
                         counted.set(counted.get() + 1);
                         let service = hyper::service::service_fn(|_| async {
                             Ok::<_, std::convert::Infallible>(hyper::Response::new(
                                 http_body_util::Full::new(Bytes::from_static(b"primary")),
                             ))
                         });
-                        tokio::task::spawn_local(
-                            hyper::server::conn::http1::Builder::new()
-                                .serve_connection(hyper_util::rt::TokioIo::new(stream), service),
-                        );
+                        tokio::task::spawn_local(async move {
+                            // Health probes connect and close without a hello.
+                            if crate::hello::testing::try_read_hello(&mut stream)
+                                .await
+                                .is_none()
+                            {
+                                return;
+                            }
+                            let _ = hyper::server::conn::http1::Builder::new()
+                                .serve_connection(hyper_util::rt::TokioIo::new(stream), service)
+                                .await;
+                        });
                     }
                 });
                 let world = gateway.router().world();

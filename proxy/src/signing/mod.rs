@@ -24,6 +24,7 @@ pub(crate) mod testing;
 #[cfg(test)]
 mod tests;
 
+pub use crate::hello::SigningKey;
 use crate::{pipeline::exchange::RequestId, routing::Listener};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use hyper::{
@@ -32,21 +33,16 @@ use hyper::{
     header::{HOST, HeaderName, HeaderValue, InvalidHeaderValue},
     http::request,
 };
-use ring::signature::{Ed25519KeyPair, KeyPair};
 use std::{
     cell::RefCell,
-    fmt,
     io::Write,
     net::IpAddr,
     time::{SystemTime, UNIX_EPOCH},
 };
-use vanguard_postgres::models::signing_keys;
 
 /// The header every forward and callback carries. A client's own is removed at ingress.
 pub const SIGNATURE_HEADER: HeaderName = HeaderName::from_static("vanguard-signature");
 
-/// The only algorithm `signing_keys` allows.
-const ED25519: &str = "ed25519";
 /// `;sig=` and 86 base64url characters of a 64-byte ed25519 signature.
 const SIGNATURE_SUFFIX: usize = 5 + 86;
 /// The scratch buffer keeps at most this much capacity between signatures.
@@ -57,69 +53,7 @@ thread_local! {
     static SIGNED_TEXT: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
 }
 
-/// The gateway's active ed25519 key, from `signing_keys`, compiled with the snapshot.
-/// Its `Debug` shows the generation and the public key only.
-pub struct SigningKey {
-    generation: u32,
-    key_pair: Ed25519KeyPair,
-}
-
-/// Why a `signing_keys` row cannot sign.
-#[derive(Debug, PartialEq, Eq)]
-pub enum SigningKeyError {
-    UnknownAlgorithm(String),
-    InvalidGeneration(i32),
-    /// Not a PKCS#8 v2 ed25519 document.
-    InvalidPrivateKey,
-    /// `public_key` is not the private key's public half.
-    PublicKeyMismatch,
-}
-
-impl fmt::Display for SigningKeyError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            SigningKeyError::UnknownAlgorithm(algorithm) => {
-                write!(f, "unknown signing algorithm {algorithm:?}")
-            }
-            SigningKeyError::InvalidGeneration(generation) => {
-                write!(f, "invalid key generation {generation}")
-            }
-            SigningKeyError::InvalidPrivateKey => {
-                f.write_str("the private key is not a PKCS#8 v2 ed25519 document")
-            }
-            SigningKeyError::PublicKeyMismatch => {
-                f.write_str("the public key does not match the private key")
-            }
-        }
-    }
-}
-
 impl SigningKey {
-    pub fn from_row(row: &signing_keys::Model) -> Result<Self, SigningKeyError> {
-        if row.algorithm != ED25519 {
-            return Err(SigningKeyError::UnknownAlgorithm(row.algorithm.clone()));
-        }
-        let generation = u32::try_from(row.generation)
-            .ok()
-            .filter(|generation| *generation >= 1)
-            .ok_or(SigningKeyError::InvalidGeneration(row.generation))?;
-        // `from_pkcs8` accepts only v2 documents, which carry the public key, and checks
-        // that both halves agree.
-        let key_pair = Ed25519KeyPair::from_pkcs8(&row.private_key)
-            .map_err(|_| SigningKeyError::InvalidPrivateKey)?;
-        if key_pair.public_key().as_ref() != row.public_key.as_slice() {
-            return Err(SigningKeyError::PublicKeyMismatch);
-        }
-        Ok(Self {
-            generation,
-            key_pair,
-        })
-    }
-
-    pub fn generation(&self) -> u32 {
-        self.generation
-    }
-
     /// Signs one hop and returns the header value. The signed text is built in the worker's
     /// reused scratch buffer, so once it has grown the header value is the only allocation. Fails only when a field holds
     /// a byte a header value cannot, which admin's validation of names and IDs rules out.
@@ -130,8 +64,8 @@ impl SigningKey {
     ) -> Result<HeaderValue, InvalidHeaderValue> {
         SIGNED_TEXT.with_borrow_mut(|text| {
             text.clear();
-            let prefix = signed_text(self.generation, fields, request, text);
-            let signature = self.key_pair.sign(text);
+            let prefix = signed_text(self.generation(), fields, request, text);
+            let signature = self.sign_bytes(text);
             let mut value = Vec::with_capacity(prefix + SIGNATURE_SUFFIX);
             value.extend_from_slice(&text[..prefix]);
             value.extend_from_slice(b";sig=");
@@ -147,15 +81,6 @@ impl SigningKey {
             // Exactly as long as its capacity, so `Bytes` keeps the allocation as is.
             HeaderValue::from_maybe_shared(Bytes::from(value))
         })
-    }
-}
-
-impl fmt::Debug for SigningKey {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("SigningKey")
-            .field("generation", &self.generation)
-            .field("public_key", self.key_pair.public_key())
-            .finish()
     }
 }
 

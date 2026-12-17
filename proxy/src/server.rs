@@ -11,6 +11,7 @@ mod conformance;
 mod discovery_tests;
 #[cfg(test)]
 mod fixtures;
+mod hello;
 mod http;
 mod logging;
 mod memory;

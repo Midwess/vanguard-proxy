@@ -296,6 +296,7 @@ impl RequestPipeline {
                 &route,
                 route.replica(replica),
                 address,
+                key,
             )
             .await
             {

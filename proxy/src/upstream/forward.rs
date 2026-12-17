@@ -8,13 +8,14 @@ use super::{
         is_websocket_upgrade, join_cookies, remove_connection_options, remove_hop_by_hop,
         set_websocket_upgrade,
     },
-    pool::{self, Origin, Pool, Protocol, Sender},
+    pool::{self, Hello, HelloSender, Origin, Pool, Protocol},
     reserved_path::is_reserved,
     timeouts::{ReadTimeout, timed_out},
     tls::UpstreamTls,
 };
 use crate::{
     body::RequestBody,
+    hello::{HelloTarget, SigningKey},
     pipeline::exchange::UpstreamRewrite,
     routing::{Destination, Replica, Scheme, SelectedRoute},
     signing::PendingSignature,
@@ -81,7 +82,7 @@ impl std::fmt::Display for ForwardError {
 /// A connection ready to take one request; nothing has been sent on it for this request.
 pub struct Connection {
     origin: Origin,
-    sender: Sender,
+    sender: HelloSender,
 }
 
 impl Connection {
@@ -99,7 +100,7 @@ impl Connection {
         request: Request<RequestBody>,
     ) -> impl Future<Output = hyper::Result<Response<hyper::body::Incoming>>> + use<> {
         let Connection { origin, mut sender } = self;
-        let response = sender.send(request);
+        let response = sender.sender.send(request);
         pool.borrow_mut().checkin(origin, sender, Instant::now());
         response
     }
@@ -123,15 +124,16 @@ impl ConnectLimits {
     }
 }
 
-/// Takes a pooled connection to `address` or opens one with `limits`, speaking the
-/// protocol the destination's scheme names. Nothing is sent, so on failure the caller may
-/// try another address.
+/// Takes a pooled connection to `address` whose hello named `hello`'s target, or opens
+/// one with `limits` and sends the hello, speaking the protocol the destination's scheme
+/// names. No request is sent, so on failure the caller may try another address.
 pub async fn acquire(
     pool: &RefCell<Pool>,
     upstream_tls: &UpstreamTls,
     destination: &Destination,
     address: SocketAddr,
     limits: ConnectLimits,
+    hello: Hello<'_>,
 ) -> io::Result<Connection> {
     let protocol = match destination.scheme {
         Scheme::Http | Scheme::Https => Protocol::Http1,
@@ -145,13 +147,14 @@ pub async fn acquire(
             protocol,
             tls: tls_name.map(|name| pool.tls_name(name)),
         };
-        (origin, pool.checkout(origin, Instant::now()))
+        (origin, pool.checkout(origin, hello.target, Instant::now()))
     };
     let mut sender = match checked_out {
         Some(sender) => sender,
         None => {
             pool::connect(
                 origin,
+                hello,
                 tls_name.map(|name| (name, upstream_tls)),
                 limits.connect,
                 limits.write,
@@ -159,27 +162,44 @@ pub async fn acquire(
             .await?
         }
     };
-    // A pooled connection the upstream closed fails here, still before any bytes.
-    sender.ready().await.map_err(io::Error::other)?;
+    // A pooled connection the upstream closed fails here, still before any request bytes.
+    sender.sender.ready().await.map_err(io::Error::other)?;
     Ok(Connection { origin, sender })
 }
 
-/// Takes a pooled connection to `address` or opens one, with the matched service's limits.
-/// Failing here sends no request bytes, so the caller may try another address.
+/// Takes a pooled connection to `address` or opens one with the matched service's limits,
+/// whose hello `key` signs for the routed service version and `replica`. Failing here
+/// sends no request bytes, so the caller may try another address.
 pub async fn connect(
     pool: &RefCell<Pool>,
     upstream_tls: &UpstreamTls,
     route: &SelectedRoute,
     replica: &Replica,
     address: SocketAddr,
+    key: &SigningKey,
 ) -> Result<Connection, ForwardError> {
-    let limits = ConnectLimits::of(route.matched().service);
-    acquire(pool, upstream_tls, &replica.destination, address, limits)
-        .await
-        .map_err(|error| match error.kind() {
-            io::ErrorKind::TimedOut => ForwardError::Timeout,
-            _ => ForwardError::Connect(error),
-        })
+    let matched = route.matched();
+    let limits = ConnectLimits::of(matched.service);
+    let hello = Hello {
+        key,
+        target: HelloTarget {
+            service: matched.signed_service,
+            replica: &replica.id,
+        },
+    };
+    acquire(
+        pool,
+        upstream_tls,
+        &replica.destination,
+        address,
+        limits,
+        hello,
+    )
+    .await
+    .map_err(|error| match error.kind() {
+        io::ErrorKind::TimedOut => ForwardError::Timeout,
+        _ => ForwardError::Connect(error),
+    })
 }
 
 /// Sends the request on `connection` and waits for the response head. Never retried:
@@ -217,7 +237,7 @@ pub async fn send(
     };
     let upgrading = is_websocket_upgrade(request.version(), request.headers());
     let read_timeout = millis(route.matched().service.read_timeout_ms);
-    let response = sender.send(request);
+    let response = sender.sender.send(request);
     // HTTP/1.1 connections become ready again when this response's body ends. A
     // connection asked to switch protocols is never reused.
     let upgrading_on = if upgrading {

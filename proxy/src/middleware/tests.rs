@@ -59,6 +59,8 @@ impl Received {
 struct Callback {
     addr: SocketAddr,
     received: Rc<RefCell<Vec<Received>>>,
+    /// Each connection's verified hello, in accept order.
+    hellos: Rc<RefCell<Vec<crate::hello::testing::ReceivedHello>>>,
 }
 
 impl Callback {
@@ -77,16 +79,21 @@ impl Callback {
         let addr = listener.local_addr().unwrap();
         let received = Rc::new(RefCell::new(Vec::new()));
         let log = Rc::clone(&received);
+        let hellos = Rc::new(RefCell::new(Vec::new()));
+        let hello_log = Rc::clone(&hellos);
         let calls = Rc::clone(calls);
         tokio::task::spawn_local(async move {
             loop {
-                let Ok((stream, _)) = listener.accept().await else {
+                let Ok((mut stream, _)) = listener.accept().await else {
                     return;
                 };
                 let log = Rc::clone(&log);
+                let hello_log = Rc::clone(&hello_log);
                 let calls = Rc::clone(&calls);
                 let answer = answer.clone();
                 tokio::task::spawn_local(async move {
+                    let hello = crate::hello::testing::read_hello(&mut stream).await;
+                    hello_log.borrow_mut().push(hello);
                     let service = service_fn(move |request: Request<hyper::body::Incoming>| {
                         let log = Rc::clone(&log);
                         let calls = Rc::clone(&calls);
@@ -129,7 +136,11 @@ impl Callback {
                 });
             }
         });
-        Self { addr, received }
+        Self {
+            addr,
+            received,
+            hellos,
+        }
     }
 
     async fn answering(answer: Value) -> Self {
@@ -925,7 +936,8 @@ mod grpc {
         let open = Rc::new(Cell::new(0));
         let tracked = Rc::clone(&open);
         tokio::task::spawn_local(async move {
-            while let Ok((stream, _)) = listener.accept().await {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                crate::hello::testing::read_hello(&mut stream).await;
                 let respond = respond.clone();
                 let tracked = Rc::clone(&tracked);
                 let service = service_fn(move |_request: Request<hyper::body::Incoming>| {
@@ -1067,6 +1079,44 @@ mod grpc {
                 })
                 .await
                 .expect("the upstream kept streaming after the client left");
+            })
+            .await;
+    }
+}
+
+mod hellos {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_callback_connection_opens_with_a_hello_for_its_provider_replica() {
+        LocalSet::new()
+            .run_until(async {
+                let upstream = TestUpstream::start(Speaks::Http1, Duration::ZERO).await;
+                let callback = Callback::approving().await;
+                let mut identity = Provider::new("identity", "auth", []);
+                identity.replicas = vec![(
+                    "identity-2b1d".into(),
+                    format!("http://{}/app", callback.addr),
+                    1,
+                    "current",
+                )];
+                let gateway = Setup::to(base(&upstream, "http"))
+                    .with_chain(&["auth"], vec![identity])
+                    .gateway();
+                for _ in 0..3 {
+                    assert_eq!(send(&gateway, get("/r")).await.status, StatusCode::OK);
+                }
+                assert_eq!(callback.calls(), 3);
+                let hellos = callback.hellos.borrow();
+                assert_eq!(hellos.len(), 1, "one connection, reused by every callback");
+                assert_eq!(hellos[0].service, "identity@1.0.0");
+                assert_eq!(hellos[0].replica, "identity-2b1d");
+                assert_eq!(hellos[0].destination, callback.addr);
+                // The forward's own connection names the routed service and its replica.
+                let forwards = upstream.observed.hellos.borrow();
+                assert_eq!(forwards.len(), 1);
+                assert_eq!(forwards[0].service, "service@1.0.0");
+                assert_eq!(forwards[0].replica, "replica");
             })
             .await;
     }
