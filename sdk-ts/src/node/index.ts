@@ -357,10 +357,13 @@ async function startBridged(
       return listener.refused;
     },
     async close() {
-      await listener.close();
+      // The listener's close waits for every connection it accepted, and Vanguard keeps
+      // pooled ones open: end them, then wait.
+      const closed = listener.close();
       server.close();
       await connections.close(graceMs);
       bridge.close();
+      await closed;
     },
   };
 }

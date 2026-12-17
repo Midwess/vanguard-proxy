@@ -121,8 +121,11 @@ export async function serve(
       return listener.refused;
     },
     async close() {
-      await listener.close();
+      // Stop accepting first, then end the relays: the listener's close waits for every
+      // connection it accepted, and Vanguard keeps pooled ones open.
+      const closed = listener.close();
       bridge.close();
+      await closed;
       await internal.stop(true);
     },
   };
