@@ -228,6 +228,7 @@ mod tests {
         for (index, url) in urls.iter().enumerate() {
             let id = format!("r{index}");
             rows.replicas.push(replicas::Model {
+                readiness_path: None,
                 service_id: "service".into(),
                 id: id.clone(),
                 ip: None,

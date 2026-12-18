@@ -75,6 +75,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 },
                 weight: 1,
                 groups: vec!["default".into()],
+                readiness_path: None,
             },
         )
         .await?;

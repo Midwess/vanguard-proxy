@@ -11,7 +11,7 @@ import {
   type ServiceRules,
 } from '../src/admin.js';
 import { VanguardError, type VanguardErrorKind } from '../src/errors.js';
-import { silentLogger } from '../src/log.js';
+import { type Logger, silentLogger } from '../src/log.js';
 import { validVersion } from '../src/validate.js';
 
 interface Sent {
@@ -41,12 +41,15 @@ function fakeAdmin(answer: (sent: Sent) => Response): { fetch: typeof fetch; sen
   return { fetch: fakeFetch, sent };
 }
 
-function client(answer: (sent: Sent) => Response = () => Response.json({})) {
+function client(
+  answer: (sent: Sent) => Response = () => Response.json({}),
+  logger: Logger = silentLogger,
+) {
   const admin = fakeAdmin(answer);
   return {
     admin: new AdminClient('http://admin.internal:8001/', 'orders-7f9c', {
       fetch: admin.fetch,
-      logger: silentLogger,
+      logger,
     }),
     sent: admin.sent,
   };
@@ -192,8 +195,10 @@ describe('register', () => {
   });
 
   test("admin's refusal is a typed error with its message", async () => {
-    const { admin } = client(() =>
-      Response.json({ message: 'replica group x is not declared' }, { status: 400 }),
+    const events: unknown[] = [];
+    const { admin } = client(
+      () => Response.json({ message: 'replica group x is not declared' }, { status: 400 }),
+      { ...silentLogger, warn: (_, fields) => events.push(fields) },
     );
     await assert.rejects(
       admin.register('orders', '1.0.0', RULES, { port: 1, protocol: 'http', groups: ['x'] }),
@@ -201,6 +206,16 @@ describe('register', () => {
         fails('rejected', 400)(error) &&
         (error as Error).message === 'admin API answered 400: replica group x is not declared',
     );
+    assert.deepEqual(events, [
+      {
+        event: 'sdk.registration_failed',
+        service: 'orders',
+        version: '1.0.0',
+        replica_id: 'orders-7f9c',
+        kind: 'rejected',
+        status: 400,
+      },
+    ]);
   });
 
   test('an unknown status or a body that is not JSON is a response error', async () => {

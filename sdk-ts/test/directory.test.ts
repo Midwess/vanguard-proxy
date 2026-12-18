@@ -8,6 +8,7 @@ import net from 'node:net';
 import { describe, test } from 'node:test';
 import { DiscoveryError, directoryOptionsFromEnv, ProxyDirectory } from '../src/directory.js';
 import { GatewayFetch, isConnectFailure } from '../src/gateway.js';
+import { silentLogger } from '../src/log.js';
 import { sleep } from './support.js';
 
 interface Instance {
@@ -91,9 +92,13 @@ describe('picks', () => {
 
   test('the fallback is used when no instance is known, else no_instance', async () => {
     const empty = fakeAdmin([]);
+    const events: unknown[] = [];
+    const record = (_: string, fields?: Record<string, unknown>) => events.push(fields?.event);
     const withFallback = new ProxyDirectory('http://admin:8001', {
       fallback: 'vanguard.railway.internal:8000',
+      refreshIntervalMs: 0,
       fetch: empty.fetch,
+      logger: { ...silentLogger, info: record, warn: record },
     });
     assert.deepEqual(await withFallback.pick(), {
       id: undefined,
@@ -101,7 +106,20 @@ describe('picks', () => {
       authority: 'vanguard.railway.internal:8000',
       httpsAuthority: undefined,
     });
-    const without = new ProxyDirectory('http://admin:8001', { fetch: empty.fetch });
+    assert.equal((await withFallback.bestTier())[0]?.authority, 'vanguard.railway.internal:8000');
+    empty.state.instances = [instance('available', 'r')];
+    assert.equal((await withFallback.pick()).id, 'available');
+    assert.deepEqual(events, [
+      'sdk.proxy_list_refreshed',
+      'sdk.proxy_fallback',
+      'sdk.proxy_list_refreshed',
+      'sdk.proxy_fallback_recovered',
+    ]);
+    empty.state.instances = [];
+    const without = new ProxyDirectory('http://admin:8001', {
+      fetch: empty.fetch,
+      logger: silentLogger,
+    });
     await assert.rejects(
       without.pick(),
       (error: unknown) => error instanceof DiscoveryError && error.kind === 'no_instance',

@@ -27,13 +27,12 @@ use ulid::Ulid;
 
 pub(crate) struct AdminState {
     pub(crate) db: DatabaseConnection,
+    pub(crate) development: bool,
+    pub(crate) gateway_details: crate::GatewayDetails,
+    pub(crate) readiness: Option<crate::ReadinessLookup>,
 }
 
 impl AdminState {
-    pub(crate) fn new(db: DatabaseConnection) -> Self {
-        Self { db }
-    }
-
     async fn snapshot(&self) -> Result<DatabaseTransaction> {
         Ok(self
             .db
@@ -71,7 +70,12 @@ pub(crate) fn configure(config: &mut web::ServiceConfig) {
     versions::configure(config);
     proxy_instances::configure(config);
     signing_keys::configure(config);
+    config.service(web::resource("/gateway").route(web::get().to(gateway)));
     config.service(web::resource("/config/revision").route(web::get().to(revision)));
+}
+
+async fn gateway(state: web::Data<AdminState>) -> HttpResponse {
+    HttpResponse::Ok().json(&state.gateway_details)
 }
 
 async fn revision(state: web::Data<AdminState>) -> Result<HttpResponse> {

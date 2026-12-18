@@ -214,6 +214,7 @@ fn replica() -> ReplicaDefinition {
         destination: ReplicaDestination::url("http://orders.internal:8080/"),
         weight: 1,
         groups: Vec::new(),
+        readiness_path: None,
     }
 }
 

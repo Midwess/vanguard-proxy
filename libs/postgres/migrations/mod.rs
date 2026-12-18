@@ -36,6 +36,7 @@ mod m20261216_000001_widen_replica_ids;
 mod m20261216_000002_add_service_versions;
 mod m20261216_000003_drop_middleware_bindings;
 mod m20261216_000004_create_signing_keys;
+mod m20261218_000001_add_replica_readiness;
 
 pub use m20261216_000002_add_service_versions::backfill_legacy_versions;
 
@@ -58,6 +59,7 @@ impl MigratorTrait for Migrator {
             Box::new(m20261216_000002_add_service_versions::Migration),
             Box::new(m20261216_000003_drop_middleware_bindings::Migration),
             Box::new(m20261216_000004_create_signing_keys::Migration),
+            Box::new(m20261218_000001_add_replica_readiness::Migration),
         ]
     }
 }

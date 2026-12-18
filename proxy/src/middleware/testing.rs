@@ -52,6 +52,7 @@ impl Provider {
         ));
         for (id, url, weight, status) in &self.replicas {
             rows.replicas.push(replicas::Model {
+                readiness_path: None,
                 service_id: self.service.clone(),
                 id: id.clone(),
                 url: url.clone(),

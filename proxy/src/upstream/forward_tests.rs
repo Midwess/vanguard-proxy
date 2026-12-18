@@ -124,6 +124,7 @@ impl Setup {
                 priority: 0,
             });
             rows.replicas.push(replicas::Model {
+                readiness_path: None,
                 service_id: "service".into(),
                 id: "replica".into(),
                 ip: self.ip,
@@ -140,6 +141,7 @@ impl Setup {
             });
             for (id, url) in self.other_replicas {
                 rows.replicas.push(replicas::Model {
+                    readiness_path: None,
                     service_id: "service".into(),
                     id: id.clone(),
                     url,
@@ -552,6 +554,7 @@ mod retries {
             }
             let id = format!("replica-{index}");
             rows.replicas.push(replicas::Model {
+                readiness_path: None,
                 service_id: "service".into(),
                 id: id.clone(),
                 ip: None,
@@ -971,6 +974,7 @@ mod verification {
 
         fn replica(mut self, id: &str, address: SocketAddr, weight: i32, group: &str) -> Self {
             self.rows.replicas.push(replicas::Model {
+                readiness_path: None,
                 service_id: "service".into(),
                 id: id.into(),
                 ip: None,
@@ -1173,6 +1177,7 @@ mod hero_shapes {
                 priority: 0,
             }],
             replicas: vec![replicas::Model {
+                readiness_path: None,
                 service_id: "service".into(),
                 id: "replica".into(),
                 ip: None,
@@ -1468,6 +1473,7 @@ mod reserved_path {
                 };
                 for (id, upstream) in [("a", &first), ("b", &second)] {
                     rows.replicas.push(replicas::Model {
+                        readiness_path: None,
                         id: id.into(),
                         url: format!("http://{}/", upstream.addr),
                         ..crate::fixtures::replica()

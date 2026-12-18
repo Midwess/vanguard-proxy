@@ -153,6 +153,32 @@ pub struct ReplicaRegistration<'a> {
     pub version: &'a str,
     /// The hash of the rules the replica registered with.
     pub rules_hash: &'a str,
+    pub readiness_path: Option<&'a str>,
+}
+
+/// Identity of the exact registered target that was probed. A destination or version
+/// change invalidates the old observation even before the next probe completes.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct ReadinessProbe {
+    pub service_id: String,
+    pub replica_id: String,
+    pub version: String,
+    pub url: String,
+    pub ip: Option<IpAddr>,
+    pub path: String,
+}
+
+impl ReadinessProbe {
+    pub fn of(replica: &replicas::Model) -> Option<Self> {
+        Some(Self {
+            path: replica.readiness_path.clone()?,
+            service_id: replica.service_id.clone(),
+            replica_id: replica.id.clone(),
+            version: replica.version.clone(),
+            url: replica.url.clone(),
+            ip: replica.ip.map(|network| network.ip()),
+        })
+    }
 }
 
 /// Creates or replaces the replica's address, weight, groups, version and rules hash.
@@ -175,6 +201,7 @@ pub async fn register(
         groups: Set(registration.groups.to_vec()),
         rules_hash: Set(registration.rules_hash.to_owned()),
         status: NotSet,
+        readiness_path: Set(registration.readiness_path.map(str::to_owned)),
     })
     .on_conflict(
         OnConflict::columns([Column::ServiceId, Column::Id])
@@ -185,6 +212,7 @@ pub async fn register(
                 Column::Version,
                 Column::Groups,
                 Column::RulesHash,
+                Column::ReadinessPath,
             ])
             .to_owned(),
     )

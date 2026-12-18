@@ -1,6 +1,6 @@
 use super::{
     middleware::{MiddlewareChain, MiddlewareIndex, MiddlewareRules, NamedMiddleware},
-    replicas::{Destination, Listener, Replica, ReplicaIndex, Tier},
+    replicas::{Destination, Listener, Replica, ReplicaIndex, ReplicaReadiness, Tier},
 };
 use crate::{
     hello::SigningKey,
@@ -22,7 +22,7 @@ use std::{
 };
 use vanguard_postgres::{
     models::{replica_group_memberships, replica_groups, replicas, routes, services},
-    replicas::ReplicaStatus,
+    replicas::{ReadinessProbe, ReplicaStatus},
     routing::SnapshotRows,
     service_rules::ReplicaGroupRule,
 };
@@ -200,8 +200,12 @@ impl Snapshot {
             })
             .collect();
 
-        let (replicas, mut tiers, provider_groups) =
-            compile_tiers(&mut rows.replicas, &rows.replica_groups, &rows.memberships)?;
+        let (replicas, mut tiers, provider_groups) = compile_tiers(
+            &mut rows.replicas,
+            &rows.replica_groups,
+            &rows.memberships,
+            &service_indices,
+        )?;
 
         // Each service's chains and provided middleware, from its current version's rules.
         let mut middleware_rules: Vec<MiddlewareRules> =
@@ -361,6 +365,16 @@ impl Snapshot {
 
     pub fn service_count(&self) -> usize {
         self.services.len()
+    }
+
+    /// Replicas that opted into an explicit readiness probe.
+    pub fn readiness_targets(&self) -> impl Iterator<Item = (&ReplicaReadiness, &Destination)> {
+        self.replicas.iter().filter_map(|replica| {
+            replica
+                .readiness
+                .as_deref()
+                .map(|target| (target, &replica.destination))
+        })
     }
 
     pub fn route_count(&self) -> usize {
@@ -576,6 +590,7 @@ fn compile_tiers<'r>(
     rows: &'r mut [replicas::Model],
     groups: &[replica_groups::Model],
     memberships: &[replica_group_memberships::Model],
+    services: &HashMap<&str, usize>,
 ) -> io::Result<(Box<[Replica]>, RouteTiers, ProviderGroups<'r>)> {
     // Sorted so a tier lists its replicas in a stable order.
     rows.sort_unstable_by(|a, b| (&a.service_id, &a.id).cmp(&(&b.service_id, &b.id)));
@@ -595,9 +610,18 @@ fn compile_tiers<'r>(
             .filter(|weight| *weight > 0)
             .ok_or_else(|| invalid("replica weight must be positive"))?;
         let index = ReplicaIndex::new(replicas.len())?;
+        let readiness = ReadinessProbe::of(row)
+            .map(|probe| {
+                let service = *services
+                    .get(row.service_id.as_str())
+                    .ok_or_else(|| invalid("readiness probe references a missing service"))?;
+                Ok::<_, io::Error>(Box::new(ReplicaReadiness { probe, service }))
+            })
+            .transpose()?;
         replicas.push(Replica {
             id: row.id.as_str().into(),
             weight,
+            readiness,
             destination: Destination::parse(&row.url, row.ip)?,
         });
         indices.insert(key, index);

@@ -107,6 +107,7 @@ impl AdminClient {
         if !valid_version(version) {
             return Err(Error::InvalidVersion(version.to_owned()));
         }
+        log::debug!(event = "sdk.registering", service = service, version = version, replica_id = self.replica_id(); "registering a replica with Vanguard");
         #[derive(Serialize)]
         struct Body<'a> {
             version: &'a str,
@@ -123,7 +124,16 @@ impl AdminClient {
                     replica,
                 }),
             )
-            .await?;
+            .await
+            .inspect_err(|error| {
+                let (kind, status) = match error {
+                    Error::Rejected { status, .. } => ("rejected", Some(status.as_u16())),
+                    Error::Transport(_) => ("transport", None),
+                    Error::Response(_) => ("response", None),
+                    _ => ("invalid_request", None),
+                };
+                log::warn!(event = "sdk.registration_failed", service = service, version = version, replica_id = self.replica_id(), kind = kind, status = status; "could not register a replica with Vanguard");
+            })?;
         registration.service = service.to_owned();
         registration.replica_id = self.replica_id.to_string();
         registration.provided_middleware = rules
@@ -131,7 +141,7 @@ impl AdminClient {
             .iter()
             .map(|middleware| middleware.name.clone())
             .collect();
-        registration.log(service);
+        registration.log();
         Ok(registration)
     }
 
@@ -145,6 +155,11 @@ impl AdminClient {
         }
         let keys: Keys = self.call(Method::GET, "/signing-keys", None::<&()>).await?;
         Ok(keys.data)
+    }
+
+    /// Returns this admin listener's gateway identity and advertised proxy endpoints.
+    pub async fn gateway(&self) -> Result<GatewayDetails> {
+        self.call(Method::GET, "/gateway", None::<&()>).await
     }
 
     pub async fn get_service(&self, name: &str) -> Result<Option<Service>> {
@@ -170,7 +185,10 @@ impl AdminClient {
         let path = format!("/replicas/{}", self.replica_id);
         let (status, bytes) = self.send(Method::DELETE, &path, None::<&()>).await?;
         match status {
-            StatusCode::NO_CONTENT => Ok(true),
+            StatusCode::NO_CONTENT => {
+                log::info!(event = "sdk.deregistered", replica_id = self.replica_id(); "deregistered the replica from Vanguard");
+                Ok(true)
+            }
             StatusCode::NOT_FOUND => Ok(false),
             status => Err(rejected(status, &bytes)),
         }
@@ -338,7 +356,7 @@ impl NamedMiddleware {
 }
 
 /// A route, matched by host, path prefix, methods, headers, and caller group.
-#[derive(Clone, Debug, Default, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 pub struct RouteDefinition {
     pub name: String,
     pub priority: i32,
@@ -368,6 +386,27 @@ pub struct RouteDefinition {
     /// `Some(vec![])` turns middleware off for the route; a list replaces the service's.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub middleware: Option<Vec<String>>,
+}
+
+impl Default for RouteDefinition {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            priority: 0,
+            host: None,
+            path_prefix: None,
+            methods: Vec::new(),
+            headers: std::collections::BTreeMap::new(),
+            caller_group_id: None,
+            replica_groups: Vec::new(),
+            plugins: Vec::new(),
+            strip_path: false,
+            strip_prefix: None,
+            preserve_host: true,
+            listeners: Vec::new(),
+            middleware: None,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -422,6 +461,9 @@ pub struct ReplicaDefinition {
     /// Replica group names. Each must be declared by a route or a provided middleware in
     /// the registered rules; the replica joins that group wherever it is declared.
     pub groups: Vec<String>,
+    /// Optional HTTP readiness path. gRPC replicas must use the standard health path.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub readiness_path: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -488,6 +530,15 @@ pub struct Registration {
     /// The gateway's public signing keys, as `GET /signing-keys` lists them.
     #[serde(default)]
     pub signing_keys: Vec<GatewayPublicKey>,
+    /// The gateway that accepted this registration.
+    #[serde(default)]
+    pub gateway: Option<GatewayDetails>,
+    /// The readiness result for this replica, when the gateway reports one.
+    #[serde(default)]
+    pub readiness: Option<Readiness>,
+    /// The destination Vanguard stored for this replica.
+    #[serde(default)]
+    pub endpoint: Option<ReplicaEndpoint>,
     // Filled by `register` from its arguments, for the verifier.
     #[serde(skip)]
     pub(crate) service: String,
@@ -510,6 +561,40 @@ pub struct GatewayPublicKey {
     pub created_at: String,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+pub struct GatewayDetails {
+    pub id: String,
+    pub endpoints: Vec<GatewayEndpoint>,
+    pub development: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+pub struct GatewayEndpoint {
+    pub group: String,
+    pub address: String,
+    pub tls: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+pub struct Readiness {
+    pub state: String,
+    #[serde(default)]
+    pub path: Option<String>,
+    #[serde(default)]
+    pub address: Option<std::net::SocketAddr>,
+    #[serde(default)]
+    pub reason: Option<String>,
+    #[serde(default)]
+    pub checked_at_ms: Option<u64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+pub struct ReplicaEndpoint {
+    pub url: String,
+    #[serde(default)]
+    pub ip: Option<std::net::IpAddr>,
+}
+
 impl Registration {
     /// The registered service.
     pub fn service(&self) -> &str {
@@ -526,17 +611,26 @@ impl Registration {
         &self.provided_middleware
     }
 
-    fn log(&self, service: &str) {
-        let version = &self.version;
+    fn log(&self) {
+        let service = self.service();
+        let replica_id = self.replica_id();
+        let version = self.version.as_str();
         let current = self.current_version.as_deref().unwrap_or("none");
+        if let Some(readiness) = &self.readiness
+            && readiness.state != "ready"
+        {
+            log::warn!(event = "sdk.replica_unready", service = service, replica_id = replica_id, state = readiness.state.as_str(), reason = readiness.reason.as_deref(); "registered replica is not ready according to Vanguard");
+        }
         match self.status {
             ReplicaStatus::Current => {
-                log::info!("registered {service} {version}, the current version");
+                log::info!(event = "sdk.registered", service = service, replica_id = replica_id, version = version, status = "current", current_version = current; "registered {service} {version}, the current version");
             }
             ReplicaStatus::Outdated => log::warn!(
+                event = "sdk.registered", service = service, replica_id = replica_id, version = version, status = "outdated", current_version = current;
                 "registered {service} {version} as outdated: version {current} is current, so this replica receives no new requests"
             ),
             ReplicaStatus::Conflict => log::error!(
+                event = "sdk.registered", service = service, replica_id = replica_id, version = version, status = "conflict", current_version = current;
                 "registered {service} {version} in conflict, so this replica receives no requests: {}. Raise the service version whenever the rules change",
                 self.reason
                     .as_deref()

@@ -86,9 +86,10 @@ pub mod middleware;
 pub mod server;
 
 pub use admin::{
-    AdminClient, Error, GatewayPublicKey, Listener, NamedMiddleware, PluginDefinition, Protocol,
-    REPLICA_ID_HEADER, Registration, ReplicaDefinition, ReplicaDestination, ReplicaGroupDefinition,
-    ReplicaStatus, RouteDefinition, Service, ServiceRules,
+    AdminClient, Error, GatewayDetails, GatewayEndpoint, GatewayPublicKey, Listener,
+    NamedMiddleware, PluginDefinition, Protocol, REPLICA_ID_HEADER, Readiness, Registration,
+    ReplicaDefinition, ReplicaDestination, ReplicaEndpoint, ReplicaGroupDefinition, ReplicaStatus,
+    RouteDefinition, Service, ServiceRules,
 };
 pub use directory::{DirectoryOptions, DiscoveryError, ProxyDirectory, ProxyTarget};
 pub use gateway::GatewayHttp;
@@ -100,5 +101,6 @@ pub use hello::{
 #[cfg(feature = "tonic-server")]
 pub use server::HelloIncoming;
 pub use server::{
-    RequireHello, RequireHelloLayer, VanguardListener, VerifiedStream, serve, serve_with_shutdown,
+    RequireHello, RequireHelloLayer, VanguardListener, VerifiedStream, serve, serve_on,
+    serve_on_with_shutdown, serve_with_shutdown,
 };

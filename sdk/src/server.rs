@@ -339,6 +339,33 @@ pub async fn serve(listener: VanguardListener, router: Router) {
     serve_with_shutdown(listener, router, std::future::pending()).await;
 }
 
+/// Serves a TCP listener already bound by the application, verifying every connection
+/// before handing it to the Axum router.
+pub async fn serve_on(
+    listener: TcpListener,
+    verifier: HelloVerifier,
+    router: Router,
+) -> io::Result<()> {
+    serve(VanguardListener::from_tokio(listener, verifier)?, router).await;
+    Ok(())
+}
+
+/// Like [`serve_on`], with graceful shutdown.
+pub async fn serve_on_with_shutdown(
+    listener: TcpListener,
+    verifier: HelloVerifier,
+    router: Router,
+    shutdown: impl Future<Output = ()>,
+) -> io::Result<()> {
+    serve_with_shutdown(
+        VanguardListener::from_tokio(listener, verifier)?,
+        router,
+        shutdown,
+    )
+    .await;
+    Ok(())
+}
+
 /// Like [`serve`], until `shutdown` completes: then it stops accepting, lets open
 /// connections finish their requests, and returns when they have closed.
 pub async fn serve_with_shutdown(

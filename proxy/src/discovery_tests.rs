@@ -41,6 +41,7 @@ fn snapshot(upstream: SocketAddr) -> Snapshot {
             priority: 0,
         }],
         replicas: vec![replicas::Model {
+            readiness_path: None,
             service_id: "service".into(),
             id: "upstream".into(),
             ip: None,

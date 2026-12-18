@@ -55,7 +55,7 @@ pub(super) struct RouteInput {
     strip_path: bool,
     /// Forward the client's `Host` instead of the replica's authority.
     #[serde(default)]
-    preserve_host: bool,
+    preserve_host: Option<bool>,
     /// Proxy port-group names the route accepts. Omitted means every configured group.
     listeners: Option<Vec<String>>,
     /// A leading part of `path_prefix` to remove instead of all of it (Kong strips the part
@@ -68,6 +68,10 @@ pub(super) struct RouteInput {
 }
 
 impl RouteInput {
+    pub(super) fn omits_preserve_host(&self) -> bool {
+        self.preserve_host.is_none()
+    }
+
     fn validate(&self) -> Result<()> {
         name(&self.name)?;
         if let Some(host) = &self.host {
@@ -168,7 +172,7 @@ impl RouteInput {
             caller_group_id: self.caller_group_id,
             strip_path: self.strip_path,
             strip_prefix: self.strip_prefix,
-            preserve_host: self.preserve_host,
+            preserve_host: self.preserve_host.unwrap_or(true),
             listeners: self.listeners.unwrap_or_default(),
             replica_groups: self
                 .replica_groups

@@ -24,6 +24,7 @@ pub fn service() -> services::Model {
 /// A `current` replica of the fixture service at an unroutable documentation URL.
 pub fn replica() -> replicas::Model {
     replicas::Model {
+        readiness_path: None,
         service_id: "service".into(),
         id: "replica".into(),
         ip: None,

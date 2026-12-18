@@ -4,7 +4,7 @@ use crate::{
     http,
     pipeline::RequestPipeline,
     routing::{Router, Snapshot},
-    upstream::{dns::AddressBook, tls::UpstreamTls},
+    upstream::{dns::AddressBook, readiness::Observations, tls::UpstreamTls},
 };
 use futures_util::{StreamExt, stream::FuturesUnordered};
 use std::{io, net::TcpListener as StdListener, num::NonZeroUsize, rc::Rc, sync::Arc, thread};
@@ -20,6 +20,8 @@ use vanguard_connection::listener::ConnectionBudget;
 /// Immutable settings every worker shares.
 #[derive(Clone)]
 pub struct WorkerSettings {
+    /// Development-only diagnostics for local debugging.
+    pub development: bool,
     /// Trust for `https` and `grpcs` replicas.
     pub upstream_tls: Arc<UpstreamTls>,
     /// Proxies whose `X-Forwarded-For` names the client (`VANGUARD_TRUSTED_IPS`).
@@ -34,6 +36,7 @@ pub struct WorkerSettings {
 pub struct Updates {
     pub snapshots: watch::Receiver<Arc<Snapshot>>,
     pub addresses: watch::Receiver<Arc<AddressBook>>,
+    pub readiness: watch::Receiver<Arc<Observations>>,
 }
 
 /// One proxy listener's socket and transport metadata.
@@ -150,7 +153,8 @@ fn run(
         let pipeline = Rc::new(
             RequestPipeline::new(router.clone())
                 .map_err(io::Error::other)?
-                .with_trusted_proxies(settings.trusted_proxies),
+                .with_trusted_proxies(settings.trusted_proxies)
+                .with_development(settings.development),
         );
         log::debug!(event = "proxy.worker_started", worker = thread::current().name().unwrap_or("proxy"), connection_limit = limit; "proxy worker started");
         // Both listeners count against the worker's one share of the instance limit.

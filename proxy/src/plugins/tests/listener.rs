@@ -47,6 +47,7 @@ fn snapshot(live: SocketAddr, dead: SocketAddr) -> Result<Snapshot, Box<dyn Erro
             ..crate::fixtures::service()
         });
         rows.replicas.push(replicas::Model {
+            readiness_path: None,
             service_id: service.into(),
             id: format!("{service}-replica"),
             ip: None,
@@ -400,6 +401,7 @@ fn office_snapshot(web: SocketAddr, rpc: SocketAddr) -> Result<Snapshot, Box<dyn
             ..crate::fixtures::service()
         });
         rows.replicas.push(replicas::Model {
+            readiness_path: None,
             service_id: service.into(),
             id: format!("{service}-replica"),
             ip: None,

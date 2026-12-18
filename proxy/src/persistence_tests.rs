@@ -81,6 +81,7 @@ impl Fixture {
                     destination: ReplicaDestination::url(url),
                     weight: 1,
                     groups: vec!["g".into()],
+                    readiness_path: None,
                 },
             )
             .await?)

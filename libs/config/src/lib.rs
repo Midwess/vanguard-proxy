@@ -16,6 +16,37 @@ pub use proxy::{DEFAULT_MAX_CONNECTIONS, MAX_CONNECTIONS_VAR, ProxyConfig, Proxy
 pub use tls::{CertificateFiles, TlsListenerConfig, TlsSettings};
 pub use trusted_proxies::{TRUSTED_IPS_VAR, TrustedProxies};
 
+/// Whether development-only mutable rules and diagnostic proxy responses are enabled.
+pub fn development_enabled() -> io::Result<bool> {
+    let value = match env::var("VANGUARD_DEVELOPMENT_MODE") {
+        Ok(value) => {
+            if let Ok(legacy) = env::var("VANGUARD_DEVELOPMENT")
+                && legacy != value
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "VANGUARD_DEVELOPMENT and VANGUARD_DEVELOPMENT_MODE disagree",
+                ));
+            }
+            value
+        }
+        Err(VarError::NotPresent) => match env::var("VANGUARD_DEVELOPMENT") {
+            Ok(value) => value,
+            Err(VarError::NotPresent) => "false".to_owned(),
+            Err(error) => return Err(io::Error::other(error)),
+        },
+        Err(error) => return Err(io::Error::other(error)),
+    };
+    match value.as_str() {
+        "false" => Ok(false),
+        "true" => Ok(true),
+        _ => Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "VANGUARD_DEVELOPMENT_MODE must be true or false",
+        )),
+    }
+}
+
 /// PostgreSQL connection settings. The default matches the local Compose service.
 pub struct DatabaseConfig {
     url: String,

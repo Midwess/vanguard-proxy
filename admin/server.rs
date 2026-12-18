@@ -12,7 +12,7 @@ use actix_web::{
     middleware::{ErrorHandlerResponse, ErrorHandlers},
     web,
 };
-use std::{io, rc::Rc, sync::Arc, time::Duration};
+use std::{io, net::SocketAddr, rc::Rc, sync::Arc, time::Duration};
 use tokio::{net::TcpListener, sync::Notify};
 use tokio_util::sync::CancellationToken;
 use vanguard_config::{DatabaseConfig, ManagedTlsConfig};
@@ -20,15 +20,61 @@ use vanguard_connection::listener;
 
 const MAX_CONNECTIONS: usize = 32;
 
+/// Identity and listener metadata returned with startup registrations.
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct GatewayDetails {
+    pub id: String,
+    pub endpoints: Vec<GatewayEndpoint>,
+    pub development: bool,
+}
+
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct GatewayEndpoint {
+    pub group: String,
+    pub address: String,
+    pub tls: bool,
+}
+
+/// What this gateway last observed when probing the registered destination.
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct ReadinessObservation {
+    pub ready: bool,
+    pub address: Option<SocketAddr>,
+    pub reason: Option<&'static str>,
+    pub checked_at_ms: u64,
+}
+
+pub type ReadinessLookup =
+    Rc<dyn Fn(&vanguard_postgres::replicas::ReadinessProbe) -> Option<ReadinessObservation>>;
+
 /// Serves the private admin listener on the caller's Tokio `LocalSet`. Managed TLS
 /// maintenance runs alongside when `VANGUARD_TLS_DOMAINS` lists domains; invalid managed
 /// TLS settings stop the admin from starting.
 pub async fn serve(socket: TcpListener, stop: CancellationToken) -> io::Result<()> {
+    serve_with_gateway(
+        socket,
+        stop,
+        GatewayDetails {
+            id: vanguard_postgres::new_id(),
+            endpoints: Vec::new(),
+            development: vanguard_config::development_enabled()?,
+        },
+        None,
+    )
+    .await
+}
+
+pub async fn serve_with_gateway(
+    socket: TcpListener,
+    stop: CancellationToken,
+    details: GatewayDetails,
+    readiness: Option<ReadinessLookup>,
+) -> io::Result<()> {
     let database =
         DatabaseConfig::from_env().map_err(|_| io::Error::other("invalid DATABASE_URL"))?;
     let managed =
         ManagedTlsConfig::from_env()?.map(|config| (config, acme::MaintenanceOptions::default()));
-    serve_with(socket, stop, &database, managed).await
+    serve_admin(socket, stop, &database, managed, details, readiness).await
 }
 
 /// [`serve`] with explicit settings, for tests.
@@ -37,6 +83,39 @@ pub async fn serve_with(
     stop: CancellationToken,
     database: &DatabaseConfig,
     managed: Option<(ManagedTlsConfig, acme::MaintenanceOptions)>,
+) -> io::Result<()> {
+    serve_with_details(
+        socket,
+        stop,
+        database,
+        managed,
+        GatewayDetails {
+            id: ulid::Ulid::generate().to_string(),
+            endpoints: Vec::new(),
+            development: false,
+        },
+    )
+    .await
+}
+
+/// Serves admin with the gateway identity and advertised proxy endpoints.
+pub async fn serve_with_details(
+    socket: TcpListener,
+    stop: CancellationToken,
+    database: &DatabaseConfig,
+    managed: Option<(ManagedTlsConfig, acme::MaintenanceOptions)>,
+    details: GatewayDetails,
+) -> io::Result<()> {
+    serve_admin(socket, stop, database, managed, details, None).await
+}
+
+async fn serve_admin(
+    socket: TcpListener,
+    stop: CancellationToken,
+    database: &DatabaseConfig,
+    managed: Option<(ManagedTlsConfig, acme::MaintenanceOptions)>,
+    details: GatewayDetails,
+    readiness: Option<ReadinessLookup>,
 ) -> io::Result<()> {
     let addr = socket.local_addr()?;
     let shutdown = stop.clone();
@@ -57,7 +136,12 @@ pub async fn serve_with(
         _ => None,
     };
     let app = App::new()
-        .app_data(web::Data::new(controllers::AdminState::new(db)))
+        .app_data(web::Data::new(controllers::AdminState {
+            db,
+            development: details.development,
+            gateway_details: details,
+            readiness,
+        }))
         .configure(|config| {
             controllers::configure(config);
             if let Some(wake) = &wake {

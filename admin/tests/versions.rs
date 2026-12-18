@@ -8,7 +8,7 @@ use hyper::{Method, StatusCode, header};
 use sea_orm::{ColumnTrait, EntityTrait, PaginatorTrait, QueryFilter, Set};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
-use support::{Admin, TestResult, unique, with_admin};
+use support::{Admin, TestResult, unique, with_admin, with_admin_settings};
 use vanguard_postgres::{
     models::{
         caller_groups, replica_group_memberships, replica_groups, replicas, routes,
@@ -62,17 +62,51 @@ async fn register(
         .register(service, replica, version, rules, &["default"])
         .await;
     assert_eq!(status, StatusCode::OK, "{replica} {version}: {body}");
-    // Every registration answers the gateway's public keys (`signing_keys.rs` checks them);
-    // the rest of the body is compared exactly.
+    // Every registration answers the gateway's metadata and its public keys. Compare the
+    // status fields independently of the serving process's identity.
     let mut body = body;
-    let keys = body
-        .as_object_mut()
-        .and_then(|body| body.remove("signing_keys"));
+    let fields = body.as_object_mut().expect("registration object");
+    fields.remove("gateway");
+    fields.remove("readiness");
+    let keys = fields.remove("signing_keys");
     assert!(
         matches!(&keys, Some(Value::Array(keys)) if !keys.is_empty()),
         "{replica} {version}: {keys:?}"
     );
     body
+}
+
+#[tokio::test]
+#[ignore = "requires a migrated PostgreSQL instance; set DATABASE_URL"]
+async fn development_replaces_current_rules_without_bumping_the_service_version() -> TestResult {
+    with_admin_settings(true, async |admin| {
+        let service = unique("development-orders");
+        register(admin, &service, "web-a:0", "1.0.0", v1()).await;
+        register(admin, &service, "web-b:0", "1.0.0", v1()).await;
+        let before = admin.revision().await;
+        let replacement = json!({"routes": [route("billing", "/billing", json!({}))]});
+        let body = register(admin, &service, "web-a:0", "1.0.0", replacement.clone()).await;
+        assert_eq!(body["status"], "current");
+        assert_eq!(current_version(admin, &service).await, "1.0.0");
+        assert_eq!(route_names(admin, &service).await, ["billing"]);
+        assert_eq!(status_of(admin, &service, "web-b:0").await, "conflict");
+        assert_eq!(admin.revision().await, before + 1);
+
+        let body = register(admin, &service, "web-b:0", "1.0.0", replacement).await;
+        assert_eq!(body["status"], "current");
+        let before_invalid = admin.revision().await;
+        let missing_group = vanguard_postgres::new_id();
+        let invalid = json!({"routes": [route("orders", "/orders", json!({
+            "caller_group_id": missing_group
+        }))]});
+        let (status, body) = admin
+            .register(&service, "web-a:0", "1.0.0", invalid, &["default"])
+            .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert_eq!(route_names(admin, &service).await, ["billing"]);
+        assert_eq!(admin.revision().await, before_invalid);
+    })
+    .await
 }
 
 async fn get(admin: &Admin, path: &str) -> Value {
@@ -961,6 +995,7 @@ async fn migrated_service(name: &str) -> Result<(), sea_orm::DbErr> {
         groups: Set(vec!["primary".into()]),
         rules_hash: Set(hash.as_str().to_owned()),
         status: Set("current".into()),
+        readiness_path: Set(None),
     })
     .exec(&db)
     .await?;

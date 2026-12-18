@@ -104,6 +104,8 @@ export type ReplicaDefinition = ReplicaDestination & {
   weight?: number;
   /** Each must be declared by a route or a provided middleware in the registered rules. */
   groups: string[];
+  /** Optional HTTP readiness path. gRPC replicas must use the standard health path. */
+  readiness_path?: string;
 };
 
 /** `name`, served at `/_vanguard/middleware/{name}` with the default timeout. */
@@ -140,6 +142,31 @@ export interface GatewayPublicKey {
   created_at: string;
 }
 
+export interface GatewayDetails {
+  id: string;
+  endpoints: GatewayEndpoint[];
+  development: boolean;
+}
+
+export interface GatewayEndpoint {
+  group: string;
+  address: string;
+  tls: boolean;
+}
+
+export interface Readiness {
+  state: string;
+  path?: string;
+  address?: string;
+  reason?: string;
+  checked_at_ms?: number;
+}
+
+export interface ReplicaEndpoint {
+  url: string;
+  ip?: string;
+}
+
 /** What admin recorded for one startup registration. Build a `HelloVerifier` from it. */
 export interface Registration {
   status: ReplicaStatus;
@@ -151,6 +178,9 @@ export interface Registration {
   reason?: string;
   /** The gateway's public signing keys, as `GET /signing-keys` lists them. */
   signing_keys: GatewayPublicKey[];
+  gateway?: GatewayDetails;
+  readiness?: Readiness;
+  endpoint?: ReplicaEndpoint;
   /** The registered service (filled by `register`). */
   service: string;
   /** The replica ID of the client that registered (filled by `register`). */
@@ -185,6 +215,8 @@ export interface ReplicaRegistration {
   port: number | null;
   protocol: Protocol | null;
   detect_ip: boolean;
+  readiness_path?: string | null;
+  readiness?: Readiness;
   [field: string]: unknown;
 }
 
@@ -258,12 +290,28 @@ export class AdminClient {
     if (!validVersion(version)) {
       throw new VanguardError('invalid_version', `invalid service version: ${version}`);
     }
-    const body = await this.#call(
-      'PUT',
-      `/services/${encodeURIComponent(service)}/replicas/${encodeURIComponent(this.replicaId)}`,
-      { version, rules, replica },
-    );
-    const registration = parseRegistration(body);
+    const fields = { service, version, replica_id: this.replicaId };
+    this.#logger.debug('registering a replica with Vanguard', {
+      event: 'sdk.registering',
+      ...fields,
+    });
+    let registration: Registration;
+    try {
+      const body = await this.#call(
+        'PUT',
+        `/services/${encodeURIComponent(service)}/replicas/${encodeURIComponent(this.replicaId)}`,
+        { version, rules, replica },
+      );
+      registration = parseRegistration(body);
+    } catch (error) {
+      this.#logger.warn('could not register a replica with Vanguard', {
+        event: 'sdk.registration_failed',
+        ...fields,
+        kind: error instanceof VanguardError ? error.kind : 'invalid_request',
+        status: error instanceof VanguardError ? error.status : undefined,
+      });
+      throw error;
+    }
     registration.service = service;
     registration.replica_id = this.replicaId;
     registration.provided_middleware = (rules.provided_middleware ?? []).map(
@@ -280,6 +328,12 @@ export class AdminClient {
       throw new VanguardError('response', 'unexpected admin response: no key list');
     }
     return body.data.map(parseKey);
+  }
+
+  /** Returns this admin listener's gateway identity and advertised proxy endpoints. */
+  async gateway(): Promise<GatewayDetails> {
+    const body = await this.#call('GET', '/gateway');
+    return parseGateway(body);
   }
 
   /** The service and its current version's routes, or `null` when it is not registered. */
@@ -337,6 +391,10 @@ export class AdminClient {
       `/replicas/${encodeURIComponent(this.replicaId)}`,
     );
     if (status === 204) {
+      this.#logger.info('deregistered the replica from Vanguard', {
+        event: 'sdk.deregistered',
+        replica_id: this.replicaId,
+      });
       return true;
     }
     if (status === 404) {
@@ -387,7 +445,23 @@ export class AdminClient {
 
   #logRegistration(registration: Registration): void {
     const { service, version } = registration;
-    const fields = { event: 'sdk.registered', service, version, status: registration.status };
+    const fields = {
+      event: 'sdk.registered',
+      service,
+      version,
+      replica_id: registration.replica_id,
+      status: registration.status,
+      current_version: registration.current_version,
+      gateway_id: registration.gateway?.id,
+      readiness: registration.readiness?.state,
+    };
+    if (registration.readiness !== undefined && registration.readiness.state !== 'ready') {
+      this.#logger.warn('registered replica is not ready according to Vanguard', {
+        ...fields,
+        event: 'sdk.replica_unready',
+        reason: registration.readiness.reason,
+      });
+    }
     switch (registration.status) {
       case 'current':
         this.#logger.info(`registered ${service} ${version}, the current version`, fields);
@@ -435,7 +509,59 @@ function parseRegistration(body: unknown): Registration {
   if (typeof body.reason === 'string') {
     registration.reason = body.reason;
   }
+  if (body.gateway !== undefined) registration.gateway = parseGateway(body.gateway);
+  if (body.readiness !== undefined) registration.readiness = parseReadiness(body.readiness);
+  if (body.endpoint !== undefined) registration.endpoint = parseReplicaEndpoint(body.endpoint);
   return registration;
+}
+
+function parseGateway(value: unknown): GatewayDetails {
+  if (!isObject(value) || typeof value.id !== 'string' || typeof value.development !== 'boolean') {
+    throw new VanguardError('response', 'unexpected admin response: gateway');
+  }
+  if (!Array.isArray(value.endpoints)) {
+    throw new VanguardError('response', 'unexpected admin response: gateway endpoints');
+  }
+  return {
+    id: value.id,
+    development: value.development,
+    endpoints: value.endpoints.map(parseGatewayEndpoint),
+  };
+}
+
+function parseGatewayEndpoint(value: unknown): GatewayEndpoint {
+  if (
+    !isObject(value) ||
+    typeof value.group !== 'string' ||
+    typeof value.address !== 'string' ||
+    typeof value.tls !== 'boolean'
+  ) {
+    throw new VanguardError('response', 'unexpected admin response: gateway endpoint');
+  }
+  return { group: value.group, address: value.address, tls: value.tls };
+}
+
+function parseReadiness(value: unknown): Readiness {
+  if (!isObject(value) || typeof value.state !== 'string') {
+    throw new VanguardError('response', 'unexpected admin response: readiness');
+  }
+  return {
+    state: value.state,
+    ...(typeof value.path === 'string' ? { path: value.path } : {}),
+    ...(typeof value.address === 'string' ? { address: value.address } : {}),
+    ...(typeof value.reason === 'string' ? { reason: value.reason } : {}),
+    ...(typeof value.checked_at_ms === 'number' ? { checked_at_ms: value.checked_at_ms } : {}),
+  };
+}
+
+function parseReplicaEndpoint(value: unknown): ReplicaEndpoint {
+  if (!isObject(value) || typeof value.url !== 'string') {
+    throw new VanguardError('response', 'unexpected admin response: endpoint');
+  }
+  return {
+    url: value.url,
+    ...(typeof value.ip === 'string' ? { ip: value.ip } : {}),
+  };
 }
 
 function parseKey(key: unknown): GatewayPublicKey {

@@ -5,7 +5,7 @@ mod snapshot;
 #[cfg(test)]
 mod tests;
 
-use crate::upstream::dns::AddressBook;
+use crate::upstream::{dns::AddressBook, health::Health};
 use sec::{Res, World};
 use std::{cell::RefCell, rc::Rc, sync::Arc, thread};
 use tokio_util::sync::CancellationToken;
@@ -65,9 +65,18 @@ impl Router {
         let crate::worker::Updates {
             mut snapshots,
             mut addresses,
+            mut readiness,
         } = updates;
         let active = self.snapshot();
         let mut follow_addresses = true;
+        let mut follow_readiness = true;
+        let health = self
+            .world()
+            .resource::<RefCell<Health>>()
+            .expect("router registers upstream health");
+        health
+            .borrow_mut()
+            .update_readiness(readiness.borrow_and_update().clone());
         loop {
             tokio::select! {
                 biased;
@@ -85,6 +94,13 @@ impl Router {
                     }
                     let book = Arc::clone(&addresses.borrow_and_update());
                     self.replace_addresses(book);
+                }
+                update = readiness.changed(), if follow_readiness => {
+                    if update.is_err() {
+                        follow_readiness = false;
+                        continue;
+                    }
+                    health.borrow_mut().update_readiness(readiness.borrow_and_update().clone());
                 }
             }
         }

@@ -1,5 +1,5 @@
 /**
- * Where the SDK reports what it did: registrations, refused connections and callbacks,
+ * Where the SDK reports registrations, proxy discovery, refused connections and callbacks,
  * and failed key refetches. Every message has a stable `event` field, like the Rust SDK's
  * log records (`sdk.hello_rejected`, `sdk.request_refused`, ...).
  */

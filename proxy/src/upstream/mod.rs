@@ -10,6 +10,8 @@ pub(crate) mod headers;
 pub(crate) mod health;
 pub(crate) mod pool;
 pub(crate) mod preamble;
+pub(crate) mod readiness;
+pub(crate) mod readiness_probe;
 pub(crate) mod reserved_path;
 #[cfg(test)]
 pub(crate) mod testing;

@@ -192,6 +192,7 @@ fn snapshot(upstream: SocketAddr) -> Snapshot {
         priority: 0,
     };
     let replica = |service: &str, id: &str, scheme: &str| replicas::Model {
+        readiness_path: None,
         service_id: service.into(),
         id: id.into(),
         ip: None,

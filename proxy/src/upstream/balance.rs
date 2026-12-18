@@ -201,6 +201,7 @@ mod tests {
                 });
             }
             rows.replicas.push(replicas::Model {
+                readiness_path: None,
                 service_id: "service".into(),
                 id: id.into(),
                 ip: None,
@@ -384,6 +385,7 @@ mod tests {
         };
         for &(id, weight) in replicas {
             rows.replicas.push(replicas::Model {
+                readiness_path: None,
                 id: id.into(),
                 url: "http://10.0.0.1:80/".into(),
                 weight,

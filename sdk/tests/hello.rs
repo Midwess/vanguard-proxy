@@ -390,14 +390,17 @@ async fn a_bogus_generation_does_not_delay_a_real_rotation() {
 async fn shutdown_stops_accepting_and_returns_once_connections_close() {
     let signer = TestSigner::rfc8032();
     let admin = SigningAdmin::start(vec![signer.published()]).await;
-    let listener = VanguardListener::bind("127.0.0.1:0", orders(&admin).await)
-        .await
-        .unwrap();
-    let addr = listener.local_addr();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
     let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
-    let served = tokio::spawn(vanguard_sdk::serve_with_shutdown(listener, app(), async {
-        let _ = stopped.await;
-    }));
+    let served = tokio::spawn(vanguard_sdk::serve_on_with_shutdown(
+        listener,
+        orders(&admin).await,
+        app(),
+        async {
+            let _ = stopped.await;
+        },
+    ));
     get_http1(vanguard_connection(&signer, addr).await)
         .await
         .unwrap();
@@ -405,6 +408,7 @@ async fn shutdown_stops_accepting_and_returns_once_connections_close() {
     tokio::time::timeout(Duration::from_secs(5), served)
         .await
         .expect("shutdown completes")
+        .unwrap()
         .unwrap();
     assert!(
         TcpStream::connect(addr).await.is_err(),

@@ -117,6 +117,7 @@ async fn replica(
         tx,
         service_id,
         ReplicaRegistration {
+            readiness_path: None,
             id,
             address: ReplicaAddress::from_registration(
                 "192.0.2.10".parse()?,

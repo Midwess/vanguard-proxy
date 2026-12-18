@@ -164,7 +164,14 @@ pub struct Replica {
     /// The client-chosen replica ID: the same app instance has the same ID in every service.
     pub id: Box<str>,
     pub weight: u32,
+    pub readiness: Option<Box<ReplicaReadiness>>,
     pub destination: Destination,
+}
+
+#[derive(Debug)]
+pub struct ReplicaReadiness {
+    pub probe: vanguard_postgres::replicas::ReadinessProbe,
+    pub service: usize,
 }
 
 /// A replica's position in its snapshot. Only valid with the snapshot that issued it.

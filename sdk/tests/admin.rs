@@ -102,6 +102,7 @@ fn replica(url: &str) -> ReplicaDefinition {
         destination: ReplicaDestination::url(url),
         weight: 1,
         groups: vec!["primary".into()],
+        readiness_path: None,
     }
 }
 

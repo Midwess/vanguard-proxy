@@ -53,6 +53,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         destination: ReplicaDestination::url(format!("http://{addr}/")),
         weight: 1,
         groups: vec!["default".into()],
+        readiness_path: None,
     };
     let registration = admin
         .register(

@@ -210,6 +210,7 @@ async fn serve_admin_and_proxy() -> Result<(), Box<dyn Error>> {
             priority: 0,
         });
         rows.replicas.push(replicas::Model {
+            readiness_path: None,
             service_id: service.clone(),
             id: service.clone(),
             ip: None,

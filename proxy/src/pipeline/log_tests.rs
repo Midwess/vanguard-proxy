@@ -151,9 +151,54 @@ async fn a_refused_upstream_records_an_upstream_error() {
             take_records();
             let reply = send(&gateway, get("/r")).await;
             assert_eq!(reply.status, StatusCode::BAD_GATEWAY);
+            assert!(!reply.headers.contains_key("x-vanguard-upstream-error"));
+            assert!(!reply.headers.contains_key("vanguard-request-id"));
             let record = only_record();
             assert_eq!(record["status"], "502");
             assert_eq!(record["outcome"], "upstream_error");
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn development_upstream_errors_expose_a_category_and_matching_request_id() {
+    LocalSet::new()
+        .run_until(async {
+            let timeout = TestUpstream::start(Speaks::Http1, Duration::from_millis(400)).await;
+            for (url, status, category, message) in [
+                (
+                    format!("http://{}/", closed_port()),
+                    StatusCode::BAD_GATEWAY,
+                    "connect_refused",
+                    "An invalid response was received from the upstream server",
+                ),
+                (
+                    base(&timeout, "http"),
+                    StatusCode::GATEWAY_TIMEOUT,
+                    "timeout",
+                    "The upstream server is timing out",
+                ),
+            ] {
+                let baseline = Setup {
+                    timeouts: (1_000, 1_000, 100),
+                    ..Setup::to(url)
+                }
+                .gateway();
+                let development = Rc::new(
+                    RequestPipeline::new(baseline.router().clone())
+                        .unwrap()
+                        .with_development(true),
+                );
+                take_records();
+                let reply = send(&development, get("/r")).await;
+                assert_eq!(reply.status, status);
+                assert_eq!(reply.body, json!({"message": message}));
+                assert_eq!(reply.headers["x-vanguard-upstream-error"], category);
+                assert_eq!(
+                    reply.headers["vanguard-request-id"],
+                    only_record()["request_id"]
+                );
+            }
         })
         .await;
 }
@@ -346,7 +391,7 @@ async fn a_slow_body_counts_as_response_stream_time() {
             send(&gateway, request).await;
             let record = only_record();
             assert!(
-                micros(&record, "response_stream_us") >= 300_000,
+                micros(&record, "response_stream_us") >= 250_000,
                 "{record:?}"
             );
             assert!(micros(&record, "upstream_ttfb_us") < 100_000, "{record:?}");

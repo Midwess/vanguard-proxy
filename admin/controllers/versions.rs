@@ -289,6 +289,19 @@ fn stored_rules(row: &service_versions::Model) -> Result<ServiceRules> {
     serde_json::from_value(row.rules.clone()).map_err(|_| Error::Storage)
 }
 
+/// Loads a stored version's rules while a registration transaction holds the service lock.
+#[allow(dead_code)]
+pub(super) async fn rules_of(
+    tx: &DatabaseTransaction,
+    service_id: &str,
+    version: &ServiceVersion,
+) -> Result<Option<ServiceRules>> {
+    stored_row(tx, service_id, version)
+        .await?
+        .map(|row| stored_rules(&row))
+        .transpose()
+}
+
 /// The outcome of one startup registration.
 pub(super) struct Registered {
     pub(super) status: ReplicaStatus,
@@ -299,6 +312,7 @@ pub(super) struct Registered {
     pub(super) moved_from: Option<Option<ServiceVersion>>,
     /// Why the version was rejected as a whole, when it was.
     pub(super) rejected: Option<String>,
+    rules_replaced: bool,
 }
 
 impl Registered {
@@ -327,6 +341,9 @@ impl Registered {
             let from = from.as_ref().map(ServiceVersion::as_str);
             log::info!(event = "admin.current_version_changed", service = service, from = from.as_deref(), to = current.as_deref(); "current version changed");
         }
+        if self.rules_replaced {
+            log::warn!(event = "admin.version_rules_replaced", service = service, version = version.as_str(); "development mode replaced the stored rules for an existing version");
+        }
         log::info!(event = "admin.replica_registered", service = service, replica = replica, version = version.as_str(), status = self.status.as_str(), current_version = current.as_deref(); "replica registered");
     }
 }
@@ -342,6 +359,7 @@ pub(super) async fn register(
     rules: &ServiceRules,
     hash: &RulesHash,
     replica: ReplicaRegistration<'_>,
+    development: bool,
 ) -> Result<Registered> {
     let current = service
         .current_version
@@ -350,7 +368,32 @@ pub(super) async fn register(
         .transpose()?;
     let replica_id = replica.id;
     let mut rejected = None;
-    if stored_row(tx, &service.id, &version).await?.is_none() {
+    let existing = stored_row(tx, &service.id, &version).await?;
+    let mut rules_replaced = false;
+    if let Some(row) = &existing
+        && development
+        && !row.withdrawn
+        && row.rules_hash != hash.as_str()
+    {
+        if let Err(reason) = rules::check_global_state(tx, &service.id, rules).await? {
+            return Err(Error::Rejected(reason));
+        }
+        service_versions::Entity::update_many()
+            .col_expr(
+                service_versions::Column::Rules,
+                Expr::value(serde_json::to_value(rules).map_err(|_| Error::Storage)?),
+            )
+            .col_expr(
+                service_versions::Column::RulesHash,
+                Expr::value(hash.as_str()),
+            )
+            .filter(service_versions::Column::ServiceId.eq(&service.id))
+            .filter(service_versions::Column::Version.eq(version.as_str()))
+            .exec(tx)
+            .await?;
+        rules_replaced = true;
+    }
+    if existing.is_none() {
         // Only a version that can become current is checked against global state; a lower
         // one cannot become current on its own.
         let check = if current.as_ref().is_none_or(|current| &version > current) {
@@ -390,7 +433,11 @@ pub(super) async fn register(
             Some(current)
         }
         _ => {
-            store::rebuild_memberships(tx, &service_id, Some(replica_id)).await?;
+            if rules_replaced && current.as_ref() == Some(&version) {
+                apply(tx, service, &version, rules).await?;
+            } else {
+                store::rebuild_memberships(tx, &service_id, Some(replica_id)).await?;
+            }
             None
         }
     };
@@ -410,6 +457,7 @@ pub(super) async fn register(
         current_version: next,
         moved_from,
         rejected,
+        rules_replaced,
     })
 }
 

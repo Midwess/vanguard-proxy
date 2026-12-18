@@ -5,6 +5,7 @@
 //! answer. Unhealthy addresses are probed over TCP, and two consecutive successful probes
 //! restore them. State is per worker and survives configuration reloads.
 
+use super::readiness::Observations;
 use futures_util::future::join_all;
 use std::{cell::RefCell, collections::HashMap, net::SocketAddr, time::Duration};
 use tokio::{net::TcpStream, time::timeout};
@@ -27,14 +28,23 @@ enum AddressHealth {
 #[derive(Default)]
 pub struct Health {
     addresses: HashMap<SocketAddr, AddressHealth>,
+    readiness_required: std::collections::HashSet<SocketAddr>,
+    readiness_ready: std::collections::HashSet<SocketAddr>,
 }
 
 impl Health {
     pub fn is_healthy(&self, address: SocketAddr) -> bool {
-        !matches!(
-            self.addresses.get(&address),
-            Some(AddressHealth::Unhealthy { .. })
-        )
+        (!self.readiness_required.contains(&address) || self.readiness_ready.contains(&address))
+            && !matches!(
+                self.addresses.get(&address),
+                Some(AddressHealth::Unhealthy { .. })
+            )
+    }
+
+    pub fn update_readiness(&mut self, observations: std::sync::Arc<Observations>) {
+        let (required, ready) = observations.address_sets();
+        self.readiness_required = required;
+        self.readiness_ready = ready;
     }
 
     pub fn record_failure(&mut self, address: SocketAddr) {

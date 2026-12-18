@@ -218,6 +218,11 @@ pub async fn with_admin_tls(
 
 /// Serves the admin API on an ephemeral port for the duration of `test`.
 pub async fn with_admin(test: impl AsyncFnOnce(&Admin)) -> TestResult {
+    with_admin_settings(false, test).await
+}
+
+/// Serves admin with an explicit development flag without changing the test process environment.
+pub async fn with_admin_settings(development: bool, test: impl AsyncFnOnce(&Admin)) -> TestResult {
     env::var("DATABASE_URL")?;
     let _turn = REVISION.lock().await;
     let listener = TcpListener::bind("127.0.0.1:0").await?;
@@ -225,9 +230,26 @@ pub async fn with_admin(test: impl AsyncFnOnce(&Admin)) -> TestResult {
         addr: listener.local_addr()?,
     };
     let stop = CancellationToken::new();
+    let serving_stop = stop.clone();
     LocalSet::new()
         .run_until(async {
-            let serving = tokio::task::spawn_local(vanguard_admin::serve(listener, stop.clone()));
+            let serving = tokio::task::spawn_local(async move {
+                if development {
+                    vanguard_admin::serve_with_gateway(
+                        listener,
+                        serving_stop,
+                        vanguard_admin::GatewayDetails {
+                            id: vanguard_postgres::new_id(),
+                            endpoints: Vec::new(),
+                            development,
+                        },
+                        None,
+                    )
+                    .await
+                } else {
+                    vanguard_admin::serve(listener, serving_stop).await
+                }
+            });
             test(&admin).await;
             stop.cancel();
             serving.await.expect("admin task")?;

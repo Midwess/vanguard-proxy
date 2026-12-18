@@ -145,6 +145,8 @@ struct Shared {
     /// Set by the one caller refreshing. Acquired with compare-exchange and released by
     /// `Refreshing::drop`, also when that caller is cancelled.
     refreshing: AtomicBool,
+    /// Set while selections use the configured fallback. Shared by directory clones.
+    using_fallback: AtomicBool,
     // Milliseconds since `epoch`. Each is an independent value: `Relaxed`.
     refresh_at: AtomicU64,
     last_attempt: AtomicU64,
@@ -207,6 +209,7 @@ impl ProxyDirectory {
                 options,
                 view,
                 refreshing: AtomicBool::new(false),
+                using_fallback: AtomicBool::new(false),
                 refresh_at: AtomicU64::new(0),
                 last_attempt: AtomicU64::new(0),
                 failures: AtomicU32::new(0),
@@ -230,9 +233,12 @@ impl ProxyDirectory {
         self.refresh_if_due().await;
         let view = self.shared.view.borrow().clone();
         let now = self.shared.now();
-        view.and_then(|view| view.choose(now, tried))
-            .or_else(|| self.fallback())
-            .ok_or(DiscoveryError::NoInstance)
+        if let Some(target) = view.and_then(|view| view.choose(now, tried)) {
+            self.selected_discovered_proxy();
+            log::debug!(event = "sdk.proxy_found", id = target.id.as_deref(), region = target.region.as_deref(), authority = target.authority.as_str(); "selected a live proxy instance");
+            return Ok(target);
+        }
+        self.fallback().ok_or(DiscoveryError::NoInstance)
     }
 
     /// Every instance in the best tier that has any, for clients that balance over a set,
@@ -244,10 +250,12 @@ impl ProxyDirectory {
             .as_ref()
             .and_then(|view| view.tiers.first().map(|tier| (view, tier)))
         {
-            Some((view, tier)) => tier
-                .iter()
-                .map(|&index| view.instances[index].target.clone())
-                .collect(),
+            Some((view, tier)) => {
+                self.selected_discovered_proxy();
+                tier.iter()
+                    .map(|&index| view.instances[index].target.clone())
+                    .collect()
+            }
             None => self.fallback().into_iter().collect(),
         }
     }
@@ -257,34 +265,52 @@ impl ProxyDirectory {
     pub fn report_failure(&self, target: &ProxyTarget) {
         let shared = &self.shared;
         let now = shared.now();
-        if let (Some(id), Some(view)) = (&target.id, shared.view.borrow().as_ref())
-            && let Some(entry) = view
-                .instances
-                .iter()
-                .find(|entry| entry.target.id.as_ref() == Some(id))
-        {
-            entry
-                .skip_until
-                .store(now + millis(shared.options.skip_for), Ordering::Relaxed);
-        }
+        let skip_ms = millis(shared.options.skip_for);
+        let newly_skipped = target.id.as_ref().is_some_and(|id| {
+            let view = shared.view.borrow();
+            view.as_ref()
+                .and_then(|view| {
+                    view.instances
+                        .iter()
+                        .find(|entry| entry.target.id.as_ref() == Some(id))
+                })
+                .is_some_and(|entry| entry.skip_until.swap(now + skip_ms, Ordering::Relaxed) <= now)
+        });
         let earliest =
             shared.last_attempt.load(Ordering::Relaxed) + millis(shared.options.retry_spacing);
         shared
             .refresh_at
             .fetch_min(earliest.max(now), Ordering::Relaxed);
+        if newly_skipped {
+            log::warn!(event = "sdk.proxy_connect_failed", id = target.id.as_deref(), region = target.region.as_deref(), skip_ms = skip_ms; "could not connect to a Vanguard proxy and marked it temporarily unavailable");
+        } else {
+            log::debug!(event = "sdk.proxy_connect_failed", id = target.id.as_deref(); "could not connect to a Vanguard proxy");
+        }
     }
 
     fn fallback(&self) -> Option<ProxyTarget> {
-        self.shared
-            .options
-            .fallback
-            .as_ref()
-            .map(|authority| ProxyTarget {
-                id: None,
-                region: None,
-                authority: authority.clone(),
-                https_authority: None,
-            })
+        let Some(authority) = &self.shared.options.fallback else {
+            log::debug!(event = "sdk.proxy_unavailable"; "no usable proxy instance or configured fallback");
+            return None;
+        };
+        let using_fallback = &self.shared.using_fallback;
+        if !using_fallback.load(Ordering::Relaxed) && !using_fallback.swap(true, Ordering::Relaxed)
+        {
+            log::warn!(event = "sdk.proxy_fallback"; "using the configured Vanguard proxy fallback");
+        }
+        Some(ProxyTarget {
+            id: None,
+            region: None,
+            authority: authority.clone(),
+            https_authority: None,
+        })
+    }
+
+    fn selected_discovered_proxy(&self) {
+        let using_fallback = &self.shared.using_fallback;
+        if using_fallback.load(Ordering::Relaxed) && using_fallback.swap(false, Ordering::Relaxed) {
+            log::info!(event = "sdk.proxy_fallback_recovered"; "resumed using discovered Vanguard proxy instances");
+        }
     }
 
     async fn refresh_if_due(&self) {
@@ -309,11 +335,18 @@ impl ProxyDirectory {
         shared.last_attempt.store(now, Ordering::Relaxed);
         let previous = shared.view.borrow().clone();
         let tag = previous.as_ref().and_then(|view| view.tag.clone());
-        match timeout(shared.options.fetch_timeout, shared.fetch(tag.as_deref())).await {
-            Ok(Ok(fetched)) => {
+        let fetched = timeout(shared.options.fetch_timeout, shared.fetch(tag.as_deref()))
+            .await
+            .unwrap_or(Err("timeout"));
+        match fetched {
+            Ok(fetched) => {
                 if let Fetched::Changed { tag, listing } = fetched {
+                    let instances = listing.data.len();
                     let view = View::new(tag, listing, &shared.options, previous.as_deref());
                     shared.view.send_replace(Some(Arc::new(view)));
+                    log::info!(event = "sdk.proxy_list_refreshed", instances = instances; "refreshed the live proxy instance list");
+                } else {
+                    log::debug!(event = "sdk.proxy_list_unchanged"; "the live proxy instance list is unchanged");
                 }
                 shared.failures.store(0, Ordering::Relaxed);
                 let interval = shared
@@ -324,7 +357,7 @@ impl ProxyDirectory {
                     .refresh_at
                     .store(now + millis(interval), Ordering::Relaxed);
             }
-            Ok(Err(())) | Err(_) => {
+            Err(kind) => {
                 let failures = shared.failures.fetch_add(1, Ordering::Relaxed).min(16);
                 let backoff = shared
                     .options
@@ -334,6 +367,7 @@ impl ProxyDirectory {
                 shared
                     .refresh_at
                     .store(now + millis(backoff), Ordering::Relaxed);
+                log::warn!(event = "sdk.proxy_list_refresh_failed", kind = kind, cached_instances = previous.as_ref().map_or(0, |view| view.instances.len()), retry_in_ms = millis(backoff); "could not refresh the live proxy instance list");
             }
         }
     }
@@ -344,13 +378,19 @@ impl Shared {
         millis(self.epoch.elapsed())
     }
 
-    async fn fetch(&self, tag: Option<&str>) -> Result<Fetched, ()> {
+    async fn fetch(&self, tag: Option<&str>) -> Result<Fetched, &'static str> {
         let mut request = Request::get(&self.instances_url);
         if let Some(tag) = tag {
             request = request.header(IF_NONE_MATCH, tag);
         }
-        let request = request.body(Full::new(Bytes::new())).map_err(drop)?;
-        let response = self.client.request(request).await.map_err(drop)?;
+        let request = request
+            .body(Full::new(Bytes::new()))
+            .map_err(|_| "invalid_request")?;
+        let response = self
+            .client
+            .request(request)
+            .await
+            .map_err(|_| "transport")?;
         match response.status() {
             StatusCode::NOT_MODIFIED => Ok(Fetched::Unchanged),
             StatusCode::OK => {
@@ -363,12 +403,12 @@ impl Shared {
                     .into_body()
                     .collect()
                     .await
-                    .map_err(drop)?
+                    .map_err(|_| "transport")?
                     .to_bytes();
-                let listing = serde_json::from_slice(&body).map_err(drop)?;
+                let listing = serde_json::from_slice(&body).map_err(|_| "invalid_listing")?;
                 Ok(Fetched::Changed { tag, listing })
             }
-            _ => Err(()),
+            _ => Err("unexpected_status"),
         }
     }
 }

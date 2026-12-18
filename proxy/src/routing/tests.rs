@@ -295,6 +295,7 @@ mod tiers {
 
     fn replica(id: &str, ip: Option<&str>, url: &str, weight: i32) -> replicas::Model {
         replicas::Model {
+            readiness_path: None,
             service_id: "service".into(),
             id: id.into(),
             ip: ip.map(|ip| ip.parse().unwrap()),
@@ -789,6 +790,7 @@ mod middleware {
         rows.replicas[1].groups = vec!["backup".into()];
         rows.replicas
             .push(vanguard_postgres::models::replicas::Model {
+                readiness_path: None,
                 service_id: "identity".into(),
                 id: "c".into(),
                 url: "http://10.0.0.3:80/".into(),

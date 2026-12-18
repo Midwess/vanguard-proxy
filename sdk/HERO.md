@@ -178,15 +178,15 @@ Axum:
 
 ```rust
 use axum::{Extension, http::HeaderMap, routing::get};
-use vanguard_sdk::{ConnectionHello, HelloVerifier, VanguardListener};
+use vanguard_sdk::{ConnectionHello, HelloVerifier};
 
 let registration = admin.register("orders", env!("CARGO_PKG_VERSION"), &rules, &replica).await?;
 let verifier = HelloVerifier::new(&admin, &registration)?;
 let app = Router::new().route("/orders/{id}", get(order));
 // Health checks and metrics on another listener: they do not come through Vanguard.
 tokio::spawn(axum::serve(health_listener, health));
-let listener = VanguardListener::bind("[::]:8080", verifier).await?;
-vanguard_sdk::serve(listener, app).await;
+let listener = tokio::net::TcpListener::bind("[::]:8080").await?;
+vanguard_sdk::serve_on(listener, verifier, app).await?;
 
 async fn order(Extension(hello): Extension<ConnectionHello>, headers: HeaderMap) { /* … */ }
 ```

@@ -14,6 +14,7 @@
 
 import { isObject } from './admin.js';
 import { formatEndpoint, parseIp } from './ip.js';
+import { consoleLogger, type Logger } from './log.js';
 
 export type DiscoveryErrorKind =
   | 'invalid_admin_url'
@@ -39,6 +40,8 @@ export class DiscoveryError extends Error {
 
 /** How the directory chooses and refreshes proxy instances. Times are in milliseconds. */
 export interface DirectoryOptions {
+  /** Structured logger for discovery decisions. */
+  logger?: Logger;
   /** This client's region: `VANGUARD_REGION`, else `RAILWAY_REPLICA_REGION`. */
   region?: string | undefined;
   /** Regions to try, in order, when this client's region has no live instance. */
@@ -59,7 +62,7 @@ export interface DirectoryOptions {
   fetch?: typeof fetch;
 }
 
-type Settings = Required<Omit<DirectoryOptions, 'region' | 'fallback'>> &
+type Settings = Required<Omit<DirectoryOptions, 'region' | 'fallback' | 'logger'>> &
   Pick<DirectoryOptions, 'region' | 'fallback'>;
 
 /** Reads `VANGUARD_REGION` (else `RAILWAY_REPLICA_REGION`), `VANGUARD_REGION_ORDER` and `VANGUARD_PROXY_FALLBACK`. */
@@ -123,11 +126,13 @@ export class ProxyDirectory {
   readonly options: Readonly<Settings>;
   readonly #instancesUrl: string;
   readonly #fetch: typeof fetch;
+  readonly #logger: Logger;
   #view: View | undefined;
   #refreshing: Promise<void> | undefined;
   #refreshAt = 0;
   #lastAttempt = 0;
   #failures = 0;
+  #usingFallback = false;
 
   /** A directory over the admin API at `adminUrl`, such as `http://vanguard-admin:8001`. */
   constructor(adminUrl: string, options: DirectoryOptions = {}) {
@@ -143,6 +148,7 @@ export class ProxyDirectory {
     }
     this.#instancesUrl = `${base}/proxy-instances`;
     this.#fetch = options.fetch ?? globalThis.fetch.bind(globalThis);
+    this.#logger = options.logger ?? consoleLogger;
     this.options = Object.freeze({
       region: options.region,
       regionOrder: options.regionOrder ?? [],
@@ -165,7 +171,17 @@ export class ProxyDirectory {
   async pickExcept(tried: readonly string[]): Promise<ProxyTarget> {
     await this.#refreshIfDue();
     const chosen = this.#view && choose(this.#view, performance.now(), tried);
-    const target = chosen ?? this.#fallback();
+    if (chosen) {
+      this.#selectedDiscoveredProxy();
+      this.#logger.debug('selected a live proxy instance', {
+        event: 'sdk.proxy_found',
+        id: chosen.id,
+        region: chosen.region,
+        authority: chosen.authority,
+      });
+      return chosen;
+    }
+    const target = this.#fallback();
     if (!target) {
       throw new DiscoveryError(
         'no_instance',
@@ -181,6 +197,7 @@ export class ProxyDirectory {
     const view = this.#view;
     const tier = view?.tiers[0];
     if (view && tier) {
+      this.#selectedDiscoveredProxy();
       return tier.flatMap((index) => {
         const entry = view.instances[index];
         return entry ? [entry.target] : [];
@@ -196,21 +213,51 @@ export class ProxyDirectory {
    */
   reportFailure(target: ProxyTarget): void {
     const now = performance.now();
-    if (target.id !== undefined) {
-      const entry = this.#view?.instances.find((candidate) => candidate.target.id === target.id);
-      if (entry) {
-        entry.skipUntil = now + this.options.skipForMs;
-      }
-    }
+    const entry = this.#view?.instances.find((candidate) => candidate.target.id === target.id);
+    const newlySkipped = entry !== undefined && entry.skipUntil <= now;
+    const skipMs = this.options.skipForMs;
+    if (entry) entry.skipUntil = now + skipMs;
     const earliest = this.#lastAttempt + this.options.retrySpacingMs;
     this.#refreshAt = Math.min(this.#refreshAt, Math.max(earliest, now));
+    const fields = { event: 'sdk.proxy_connect_failed', id: target.id };
+    if (newlySkipped) {
+      this.#logger.warn(
+        'could not connect to a Vanguard proxy and marked it temporarily unavailable',
+        {
+          ...fields,
+          region: target.region,
+          skip_ms: skipMs,
+        },
+      );
+    } else {
+      this.#logger.debug('could not connect to a Vanguard proxy', fields);
+    }
   }
 
   #fallback(): ProxyTarget | undefined {
     const authority = this.options.fallback;
-    return authority === undefined
-      ? undefined
-      : { id: undefined, region: undefined, authority, httpsAuthority: undefined };
+    if (authority === undefined) {
+      this.#logger.debug('no usable proxy instance or configured fallback', {
+        event: 'sdk.proxy_unavailable',
+      });
+      return undefined;
+    }
+    if (!this.#usingFallback) {
+      this.#usingFallback = true;
+      this.#logger.warn('using the configured Vanguard proxy fallback', {
+        event: 'sdk.proxy_fallback',
+      });
+    }
+    return { id: undefined, region: undefined, authority, httpsAuthority: undefined };
+  }
+
+  #selectedDiscoveredProxy(): void {
+    if (this.#usingFallback) {
+      this.#usingFallback = false;
+      this.#logger.info('resumed using discovered Vanguard proxy instances', {
+        event: 'sdk.proxy_fallback_recovered',
+      });
+    }
   }
 
   async #refreshIfDue(): Promise<void> {
@@ -234,15 +281,17 @@ export class ProxyDirectory {
   async #refresh(): Promise<void> {
     const now = performance.now();
     this.#lastAttempt = now;
+    let changed: View | undefined;
     try {
       const fetched = await this.#fetchListing(this.#view?.tag);
       if (fetched) {
-        this.#view = buildView(fetched.tag, fetched.listing, this.options, this.#view);
+        changed = buildView(fetched.tag, fetched.listing, this.options, this.#view);
+        this.#view = changed;
       }
       this.#failures = 0;
       const interval = this.options.refreshIntervalMs * (0.9 + 0.2 * Math.random());
       this.#refreshAt = now + interval;
-    } catch {
+    } catch (error) {
       const failures = Math.min(this.#failures, 16);
       this.#failures += 1;
       const backoff = Math.min(
@@ -250,6 +299,30 @@ export class ProxyDirectory {
         this.options.maxBackoffMs,
       );
       this.#refreshAt = now + backoff;
+      const kind =
+        error instanceof ListingError
+          ? error.kind
+          : error instanceof Error && error.name === 'TimeoutError'
+            ? 'timeout'
+            : 'transport';
+      this.#logger.warn('could not refresh the live proxy instance list', {
+        event: 'sdk.proxy_list_refresh_failed',
+        kind,
+        status: error instanceof ListingError ? error.status : undefined,
+        cached_instances: this.#view?.instances.length ?? 0,
+        retry_in_ms: backoff,
+      });
+      return;
+    }
+    if (changed) {
+      this.#logger.info('refreshed the live proxy instance list', {
+        event: 'sdk.proxy_list_refreshed',
+        instances: changed.instances.length,
+      });
+    } else {
+      this.#logger.debug('the live proxy instance list is unchanged', {
+        event: 'sdk.proxy_list_unchanged',
+      });
     }
   }
 
@@ -267,11 +340,14 @@ export class ProxyDirectory {
     }
     if (response.status !== 200) {
       await response.body?.cancel();
-      throw new Error(`proxy instances answered ${response.status}`);
+      throw new ListingError('unexpected_status', response.status);
     }
-    const body: unknown = await response.json();
+    const body: unknown = await response.json().catch((error: unknown) => {
+      if (error instanceof SyntaxError) throw new ListingError('invalid_listing');
+      throw error;
+    });
     if (!isObject(body) || !Array.isArray(body.data)) {
-      throw new Error('unexpected proxy instance listing');
+      throw new ListingError('invalid_listing');
     }
     const listing = body.data.map((item: unknown): Listed => {
       if (
@@ -282,7 +358,7 @@ export class ProxyDirectory {
         !parseIp(item.address) ||
         typeof item.http_port !== 'number'
       ) {
-        throw new Error('unexpected proxy instance');
+        throw new ListingError('invalid_listing');
       }
       return {
         id: item.id,
@@ -293,6 +369,15 @@ export class ProxyDirectory {
       };
     });
     return { tag: response.headers.get('etag') ?? undefined, listing };
+  }
+}
+
+class ListingError extends Error {
+  constructor(
+    readonly kind: 'unexpected_status' | 'invalid_listing',
+    readonly status?: number,
+  ) {
+    super(kind);
   }
 }
 

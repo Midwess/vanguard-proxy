@@ -36,6 +36,10 @@
       "types": "./dist/deno/index.d.ts",
       "default": "./dist/deno/index.js"
     },
+    "./vite": {
+      "types": "./dist/vite.d.ts",
+      "default": "./dist/vite.js"
+    },
     "./package.json": "./package.json"
   },
   "files": [

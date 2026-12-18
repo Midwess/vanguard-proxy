@@ -198,6 +198,7 @@ pub async fn sdk_registration(
         destination: vanguard_sdk::ReplicaDestination::url("http://127.0.0.1:9/"),
         weight: 1,
         groups: vec!["default".into()],
+        readiness_path: None,
     };
     let registration = admin
         .register(service, version, &rules, &definition)

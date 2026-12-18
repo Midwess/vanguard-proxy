@@ -113,6 +113,7 @@ async fn gateway(
             priority: 0,
         }],
         replicas: vec![replicas::Model {
+            readiness_path: None,
             service_id: "service".into(),
             id: "replica".into(),
             ip: None,

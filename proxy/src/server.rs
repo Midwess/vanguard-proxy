@@ -103,6 +103,12 @@ fn serve_from_env() -> io::Result<()> {
             let addresses =
                 AddressBook::refresh(&AddressBook::default(), &snapshot, &SystemResolver).await;
             let gateway = Gateway::bind(&config).await?;
+            let gateway_id = uuid::Uuid::new_v4().to_string();
+            let gateway_details = vanguard_admin::GatewayDetails {
+                id: gateway_id,
+                endpoints: gateway.endpoints()?,
+                development: vanguard_config::development_enabled()?,
+            };
             let registry = Registry::prepare(
                 &instance,
                 &database,
@@ -112,7 +118,13 @@ fn serve_from_env() -> io::Result<()> {
             .await;
             gateway
                 .register(registry)
-                .serve(snapshot, addresses, Some(reload), shutdown_signal())
+                .serve_with_details(
+                    snapshot,
+                    addresses,
+                    Some(reload),
+                    gateway_details,
+                    shutdown_signal(),
+                )
                 .await
         })
 }
@@ -186,14 +198,14 @@ impl Gateway {
         {
             configured_ports[0].addr = config.proxy_addr;
         }
-        if config.tls.listener.is_some() && !configured_ports.iter().any(|port| port.tls) {
-            if let Some(listener) = &config.tls.listener {
-                configured_ports.push(vanguard_config::ProxyPort::new(
-                    listener.addr,
-                    "public",
-                    true,
-                ));
-            }
+        if !configured_ports.iter().any(|port| port.tls)
+            && let Some(listener) = &config.tls.listener
+        {
+            configured_ports.push(vanguard_config::ProxyPort::new(
+                listener.addr,
+                "public",
+                true,
+            ));
         }
         let mut proxy = Vec::new();
         let mut https_sockets = Vec::new();
@@ -280,12 +292,51 @@ impl Gateway {
         self.admin.as_ref().map(TcpListener::local_addr).transpose()
     }
 
+    fn endpoints(&self) -> io::Result<Vec<vanguard_admin::GatewayEndpoint>> {
+        let mut endpoints = Vec::new();
+        for (socket, group) in &self.proxy {
+            endpoints.push(vanguard_admin::GatewayEndpoint {
+                group: group.to_string(),
+                address: socket.local_addr()?.to_string(),
+                tls: false,
+            });
+        }
+        if let Some(https) = &self.https {
+            for (socket, group) in &https.sockets {
+                endpoints.push(vanguard_admin::GatewayEndpoint {
+                    group: group.to_string(),
+                    address: socket.local_addr()?.to_string(),
+                    tls: true,
+                });
+            }
+        }
+        Ok(endpoints)
+    }
+
     /// Keeps admin and database I/O on the supervisor while workers own proxy connections.
+    #[allow(dead_code)]
     async fn serve(
+        self,
+        snapshot: Snapshot,
+        addresses: AddressBook,
+        reload: Option<Reload>,
+        shutdown: impl Future<Output = io::Result<()>>,
+    ) -> io::Result<()> {
+        let details = vanguard_admin::GatewayDetails {
+            id: uuid::Uuid::new_v4().to_string(),
+            endpoints: self.endpoints()?,
+            development: false,
+        };
+        self.serve_with_details(snapshot, addresses, reload, details, shutdown)
+            .await
+    }
+
+    async fn serve_with_details(
         mut self,
         snapshot: Snapshot,
         addresses: AddressBook,
         reload: Option<Reload>,
+        gateway_details: vanguard_admin::GatewayDetails,
         shutdown: impl Future<Output = io::Result<()>>,
     ) -> io::Result<()> {
         let proxy = self.proxy_addr()?;
@@ -374,18 +425,25 @@ impl Gateway {
                 let resolving = snapshots.subscribe();
                 let rate_limits = snapshots.subscribe();
                 let certificate_snapshots = snapshots.subscribe();
+                let readiness_snapshots = snapshots.subscribe();
+                let readiness_addresses = address_book.subscribe();
+                let (readiness_updates, readiness_view) =
+                    watch::channel(Arc::new(crate::upstream::readiness::Observations::default()));
+                let readiness_for_admin = readiness_updates.subscribe();
                 let mut workers = worker::Workers::default();
                 if let Err(error) = workers.start(
                     https.expect("proxy listeners"),
                     worker::WorkerSettings {
-                        upstream_tls: self.upstream_tls,
+                        upstream_tls: Arc::clone(&self.upstream_tls),
                         trusted_proxies: self.trusted_proxies,
                         max_connections: self.max_connections,
+                        development: gateway_details.development,
                     },
                     self.workers,
                     worker::Updates {
                         snapshots: updates,
                         addresses: address_updates,
+                        readiness: readiness_view,
                     },
                     &stop,
                 ) {
@@ -394,11 +452,21 @@ impl Gateway {
                     return Err(error);
                 }
                 let mut listeners = pin!(async {
-                    let (workers, admin, (), (), (), (), ()) = tokio::join!(
+                    let (workers, admin, (), (), (), (), (), ()) = tokio::join!(
                         workers.wait(&stop),
                         async {
                             let result = match self.admin {
-                                Some(admin) => vanguard_admin::serve(admin, stop.clone()).await,
+                                Some(admin) => {
+                                    vanguard_admin::serve_with_gateway(
+                                        admin,
+                                        stop.clone(),
+                                        gateway_details.clone(),
+                                        Some(std::rc::Rc::new(move |probe| {
+                                            readiness_for_admin.borrow().report(probe)
+                                        })),
+                                    )
+                                    .await
+                                }
                                 None => Ok(()),
                             };
                             if result.is_err() {
@@ -406,6 +474,13 @@ impl Gateway {
                             }
                             result
                         },
+                        crate::upstream::readiness::run(
+                            readiness_snapshots,
+                            readiness_addresses,
+                            readiness_updates,
+                            Arc::clone(&self.upstream_tls),
+                            stop.clone(),
+                        ),
                         async {
                             if let Some(reload) = reload {
                                 reload.run(snapshots, stop.clone()).await;

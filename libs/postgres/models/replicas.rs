@@ -17,6 +17,7 @@ pub struct Model {
     pub groups: Vec<String>,
     pub rules_hash: String,
     pub status: String,
+    pub readiness_path: Option<String>,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]

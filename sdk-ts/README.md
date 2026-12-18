@@ -156,6 +156,36 @@ own tests use plain `node:http`. Koa: `serve(verifier, app.callback(), opts)`. H
 gRPC and other h2c servers: `serveH2c(verifier, handler, opts)` with `node:http2`'s
 compatibility API, or attach a `VanguardListener` yourself (below).
 
+### Vite and SvelteKit development
+
+The optional Node.js plugin uses Vite's HTTP server and keeps its direct listener on
+loopback. Register the plugin's port as an `http` replica port. Build `verifier` from
+that registration.
+
+```ts
+import { defineConfig } from 'vite';
+import { AdminClient, HelloVerifier, replicaUrl } from '@midwess/vanguard-sdk';
+import { vanguardVite } from '@midwess/vanguard-sdk/vite';
+
+export default defineConfig(async () => {
+  const admin = new AdminClient('http://vanguard-admin:8001', process.env.RAILWAY_REPLICA_ID!);
+  const registration = await admin.register('orders', '1.8.0', {
+    routes: [{ name: 'orders', path_prefix: '/orders', replica_groups: [{ name: 'default', priority: 0 }] }],
+  }, { ...replicaUrl('http://10.0.0.9:8080'), groups: ['default'] });
+  const verifier = new HelloVerifier(admin, registration);
+  return {
+    plugins: [vanguardVite(verifier, { port: 8080 })],
+    server: { allowedHosts: ['app.example.test'] },
+  };
+});
+```
+
+Use the hostname through which Vanguard serves the app in `allowedHosts`. The verified
+port accepts HTTP and HMR WebSocket upgrades through the same Vite server. For SvelteKit,
+include `vanguardVite` alongside `sveltekit()` and use an app-owned health route such
+as `GET /healthz` as the registered readiness path. Set the plugin's `host` when Vanguard
+connects from another machine or container.
+
 ### Bun
 
 ```ts

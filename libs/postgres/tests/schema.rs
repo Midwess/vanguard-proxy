@@ -113,6 +113,7 @@ async fn replica_registration_replaces_the_address_and_memberships() -> Result<(
             &tx,
             &service_id,
             ReplicaRegistration {
+                readiness_path: None,
                 id,
                 address: ReplicaAddress::from_registration(
                     ip,
@@ -177,6 +178,7 @@ async fn replica_registration_replaces_the_address_and_memberships() -> Result<(
         &tx,
         &service_id,
         ReplicaRegistration {
+            readiness_path: None,
             id,
             address: ReplicaAddress::from_registration(second, Some(false), Some(url), None, None)?,
             weight: 1,
@@ -284,6 +286,7 @@ async fn register_at(
         tx,
         service_id,
         ReplicaRegistration {
+            readiness_path: None,
             id,
             address: ReplicaAddress::from_registration(
                 "192.0.2.10".parse()?,

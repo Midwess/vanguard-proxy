@@ -48,6 +48,14 @@ pub(super) struct RulesInput {
 }
 
 impl RulesInput {
+    pub(super) fn omitted_preserve_hosts(&self) -> HashSet<String> {
+        self.routes
+            .iter()
+            .filter(|route| route.omits_preserve_host())
+            .map(|route| route.name.clone())
+            .collect()
+    }
+
     /// Validates every field, applies the defaults (a route without `listeners` gets
     /// `["proxy"]`), and returns the normalized document that is stored and hashed.
     pub(super) fn into_rules(self) -> Result<ServiceRules> {

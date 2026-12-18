@@ -335,6 +335,7 @@ async fn grpc_status_trailers_cross_the_tls_listener_unchanged() -> TestResult {
                     priority: 0,
                 }],
                 replicas: vec![replicas::Model {
+                    readiness_path: None,
                     service_id: "service".into(),
                     id: "replica".into(),
                     ip: None,

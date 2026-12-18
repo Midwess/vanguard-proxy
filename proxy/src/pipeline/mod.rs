@@ -29,7 +29,7 @@ use crate::{
     upstream::{
         forward::{self, ForwardError},
         headers::{
-            GatewayFacts, is_websocket_upgrade, remove_connection_options,
+            GatewayFacts, REQUEST_ID, is_websocket_upgrade, remove_connection_options,
             remove_gateway_and_internal_headers, remove_hop_by_hop, remove_internal_headers,
             set_websocket_upgrade,
         },
@@ -39,12 +39,12 @@ use crate::{
     },
 };
 use exchange::{
-    Answer, LocalReply, LocalResponse, MatchedRoute, Outcome, PluginState, RequestHead, RequestIds,
-    RequestTimings, ResponseHead, Termination, UpstreamRewrite, UpstreamTarget,
+    Answer, LocalReply, LocalResponse, MatchedRoute, Outcome, PluginState, RequestHead, RequestId,
+    RequestIds, RequestTimings, ResponseHead, Termination, UpstreamRewrite, UpstreamTarget,
 };
 use futures_util::FutureExt;
 use http_body_util::Full;
-use hyper::{Method, Request, Response, StatusCode, http::request};
+use hyper::{Method, Request, Response, StatusCode, header::HeaderValue, http::request};
 use sec::{Components, Orchestrator};
 use std::{cell::RefCell, mem, net::SocketAddr, rc::Rc, sync::Arc, time::Instant};
 use vanguard_config::TrustedProxies;
@@ -102,6 +102,7 @@ pub struct RequestPipeline {
     ids: RequestIds,
     /// Shared by every worker; empty unless `VANGUARD_TRUSTED_IPS` is set.
     trusted_proxies: Arc<TrustedProxies>,
+    development: bool,
 }
 
 impl RequestPipeline {
@@ -118,6 +119,7 @@ impl RequestPipeline {
             router,
             ids: RequestIds::new(),
             trusted_proxies: Arc::default(),
+            development: false,
         }
     }
 
@@ -125,6 +127,13 @@ impl RequestPipeline {
     pub fn with_trusted_proxies(self, trusted_proxies: Arc<TrustedProxies>) -> Self {
         Self {
             trusted_proxies,
+            ..self
+        }
+    }
+
+    pub fn with_development(self, development: bool) -> Self {
+        Self {
+            development,
             ..self
         }
     }
@@ -205,6 +214,7 @@ impl RequestPipeline {
             }
         }
         let mut upgrade = None;
+        let mut diagnostic = None;
         let (answer, (head, body)) = match reply {
             Some(reply) => (Answer::Gateway, local(reply)),
             None => match self.forward(exchange, body).await {
@@ -223,7 +233,19 @@ impl RequestPipeline {
                         .ok()
                         .and_then(|matched| Some(matched.get()?.matched().route_id.to_owned()))
                         .unwrap_or_default();
-                    (answer_for(&error), local(forward_error(error, &route)))
+                    let request_id = exchange.read::<RequestHead>().ok().map(|head| head.id);
+                    let answer = answer_for(&error);
+                    let category = error.category();
+                    let reply = forward_error(error, &route, request_id, self.development);
+                    if self.development
+                        && matches!(
+                            reply.status,
+                            StatusCode::BAD_GATEWAY | StatusCode::GATEWAY_TIMEOUT
+                        )
+                    {
+                        diagnostic = Some((category, request_id));
+                    }
+                    (answer, local(reply))
                 }
             },
         };
@@ -241,6 +263,17 @@ impl RequestPipeline {
         // Strip internal fields after the Response phase on upstream and local replies.
         // Completion handles response trailers.
         remove_internal_headers(&mut headers);
+        if let Some((category, request_id)) = diagnostic {
+            headers.insert(
+                "x-vanguard-upstream-error",
+                HeaderValue::from_static(category),
+            );
+            if let Some(request_id) = request_id {
+                let value = HeaderValue::from_str(&request_id.to_string())
+                    .expect("a request ID contains only ASCII hex digits");
+                headers.insert(REQUEST_ID, value);
+            }
+        }
         if let Ok(mut timings) = exchange.write::<RequestTimings>() {
             timings.responded(Instant::now());
         }
@@ -541,7 +574,12 @@ fn answer_for(error: &ForwardError) -> Answer {
 }
 
 /// Kong's local responses for upstream failures.
-fn forward_error(error: ForwardError, route_id: &str) -> LocalReply {
+fn forward_error(
+    error: ForwardError,
+    route_id: &str,
+    request_id: Option<RequestId>,
+    development: bool,
+) -> LocalReply {
     let (status, message) = match &error {
         ForwardError::Timeout => (
             StatusCode::GATEWAY_TIMEOUT,
@@ -566,8 +604,14 @@ fn forward_error(error: ForwardError, route_id: &str) -> LocalReply {
         }
         ForwardError::NoSigningKey => return no_signing_key(),
     };
-    if let Some(suppressed) = crate::repeats::admit("proxy.upstream_failed", route_id) {
-        ::log::warn!(event = "proxy.upstream_failed", route_id = route_id, status = status.as_u16(), category = error.category(), suppressed = suppressed, error:% = error; "upstream request failed");
+    let suppressed = if development {
+        Some(0)
+    } else {
+        crate::repeats::admit("proxy.upstream_failed", route_id)
+    };
+    if let Some(suppressed) = suppressed {
+        let request_id = request_id.as_ref().map(::log::kv::Value::from_display);
+        ::log::warn!(event = "proxy.upstream_failed", request_id = request_id, route_id = route_id, status = status.as_u16(), category = error.category(), suppressed = suppressed, error:% = error; "upstream request failed");
     }
     let mut local = LocalResponse::default();
     local.message(status, message);
