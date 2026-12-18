@@ -98,6 +98,7 @@ fn serve_from_env() -> io::Result<()> {
                 .collect::<std::collections::BTreeSet<_>>()
                 .into_iter()
                 .collect::<Vec<_>>();
+            let (snapshot, reload) = Reload::start_with_groups(&database, &groups).await?;
             // Resolve replica host names before serving so the first requests can use them.
             let addresses =
                 AddressBook::refresh(&AddressBook::default(), &snapshot, &SystemResolver).await;
