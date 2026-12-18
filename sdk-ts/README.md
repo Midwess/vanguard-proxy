@@ -84,7 +84,7 @@ const registration = await admin.register(
         name: 'orders',
         path_prefix: '/orders',
         replica_groups: [{ name: 'default', priority: 0 }],
-        // listeners: ['proxy', 'proxy_tls'] for a public route; internal only by default
+        // listeners: ['public'] to restrict this route to a configured proxy group
       },
     ],
   },
@@ -123,7 +123,7 @@ app.get('/orders/:id', (req, res) => {
     clientIp: facts.clientIp,    // vanguard-client-ip
     requestId: facts.requestId,  // vanguard-request-id, Vanguard's request_id
     route: facts.route,          // vanguard-route
-    listener: facts.listener,    // vanguard-listener: 'proxy' or 'proxy_tls'
+    listener: facts.listener,    // vanguard-listener: the configured proxy port group
   });
 });
 

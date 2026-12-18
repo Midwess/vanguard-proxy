@@ -5,39 +5,59 @@ use ipnetwork::IpNetwork;
 use std::{
     io,
     net::{IpAddr, SocketAddr},
+    sync::Arc,
 };
 
 /// The proxy listener a connection arrived on.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(dead_code)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Listener {
     /// Cleartext HTTP/1.1 and h2c (`VANGUARD_PROXY_ADDR`).
     Proxy,
     /// TLS-terminated HTTP/1.1 and HTTP/2.
     ProxyTls,
+    /// A configured proxy group, with its transport mode.
+    Group { name: Arc<str>, tls: bool },
 }
 
 impl Listener {
     /// The listener named in a route's `listeners` column.
+    #[allow(dead_code)]
     pub fn parse(name: &str) -> Option<Self> {
         match name {
             "proxy" => Some(Listener::Proxy),
             "proxy_tls" => Some(Listener::ProxyTls),
+            name if !name.is_empty() => Some(Listener::Group {
+                name: Arc::from(name),
+                tls: false,
+            }),
             _ => None,
         }
     }
 
     /// The name used in route `listeners` and in the `vanguard-listener` header.
-    pub fn as_str(self) -> &'static str {
+    pub fn as_str(&self) -> &str {
         match self {
             Listener::Proxy => "proxy",
             Listener::ProxyTls => "proxy_tls",
+            Listener::Group { name, .. } => name,
         }
     }
 
-    pub(super) fn bit(self) -> u8 {
+    #[allow(dead_code)]
+    pub fn is_tls(&self) -> bool {
         match self {
-            Listener::Proxy => 1,
-            Listener::ProxyTls => 2,
+            Listener::Proxy => false,
+            Listener::ProxyTls => true,
+            Listener::Group { tls, .. } => *tls,
+        }
+    }
+
+    pub fn accepts_group(&self, configured: &str) -> bool {
+        match self {
+            Listener::Proxy => configured == "proxy" || configured == "internal",
+            Listener::ProxyTls => configured == "proxy_tls" || configured == "public",
+            Listener::Group { name, .. } => name.as_ref() == configured,
         }
     }
 }

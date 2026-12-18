@@ -397,7 +397,10 @@ async fn layers_may_edit_internal_headers() {
     let early = middleware::from_fn(|_: Request, _: Next| async {
         (
             StatusCode::UNAUTHORIZED,
-            [("x-internal-reason", "expired"), ("www-authenticate", "Bearer")],
+            [
+                ("x-internal-reason", "expired"),
+                ("www-authenticate", "Bearer"),
+            ],
             "",
         )
             .into_response()

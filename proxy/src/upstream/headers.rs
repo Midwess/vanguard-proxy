@@ -78,7 +78,7 @@ fn retain_public_header(name: &HeaderName, value: &mut HeaderValue) -> bool {
 }
 
 /// What Vanguard tells a replica about each forwarded request.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub struct GatewayFacts<'a> {
     pub client_ip: IpAddr,
     pub request_id: RequestId,
@@ -103,7 +103,7 @@ pub fn set_gateway_headers(
     headers.insert(CLIENT_IP, formatted(&mut buffer, &facts.client_ip)?);
     headers.insert(REQUEST_ID, formatted(&mut buffer, &facts.request_id)?);
     headers.insert(ROUTE, HeaderValue::from_str(facts.route)?);
-    headers.insert(LISTENER, HeaderValue::from_static(facts.listener.as_str()));
+    headers.insert(LISTENER, HeaderValue::from_str(facts.listener.as_str())?);
     Ok(())
 }
 
@@ -417,7 +417,7 @@ mod gateway_header_tests {
             route: "orders-read",
             listener: Listener::ProxyTls,
         };
-        set_gateway_headers(&mut headers, facts).unwrap();
+        set_gateway_headers(&mut headers, facts.clone()).unwrap();
         fn values(headers: &HeaderMap, name: HeaderName) -> Vec<String> {
             headers
                 .get_all(name)

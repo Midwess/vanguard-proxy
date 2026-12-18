@@ -1,4 +1,4 @@
-use crate::{TlsSettings, TrustedProxies};
+use crate::{TlsListenerConfig, TlsSettings, TrustedProxies};
 use std::{
     env::{self, VarError},
     io,
@@ -6,6 +6,24 @@ use std::{
     num::NonZeroUsize,
     thread,
 };
+
+/// One client-facing proxy socket. Group names are the visibility boundary used by routes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProxyPort {
+    pub addr: SocketAddr,
+    pub group: String,
+    pub tls: bool,
+}
+
+impl ProxyPort {
+    pub fn new(addr: SocketAddr, group: impl Into<String>, tls: bool) -> Self {
+        Self {
+            addr,
+            group: group.into(),
+            tls,
+        }
+    }
+}
 
 const MAX_PROXY_WORKERS: usize = 32;
 const PROXY_WORKERS_VAR: &str = "VANGUARD_PROXY_WORKERS";
@@ -17,6 +35,9 @@ const MAX_MAX_CONNECTIONS: usize = 1 << 20;
 
 /// Listener addresses, worker count, TLS settings, and trusted proxies.
 pub struct ProxyConfig {
+    /// Client-facing proxy sockets from `PORTS`.
+    pub ports: Vec<ProxyPort>,
+    /// First cleartext proxy address, retained for callers that only need one socket.
     pub proxy_addr: SocketAddr,
     pub admin_addr: Option<SocketAddr>,
     /// `VANGUARD_PROXY_WORKERS`: one worker per available CPU, at most 32, unless set.
@@ -37,6 +58,11 @@ pub struct ProxyConfig {
 impl Default for ProxyConfig {
     fn default() -> Self {
         Self {
+            ports: vec![ProxyPort {
+                addr: SocketAddr::from(([127, 0, 0, 1], 8000)),
+                group: "internal".to_owned(),
+                tls: false,
+            }],
             proxy_addr: SocketAddr::from(([127, 0, 0, 1], 8000)),
             admin_addr: Some(([127, 0, 0, 1], 8001).into()),
             proxy_workers: NonZeroUsize::MIN,
@@ -49,7 +75,7 @@ impl Default for ProxyConfig {
 }
 
 impl ProxyConfig {
-    /// Reads bind addresses, the admin toggle, `VANGUARD_PROXY_WORKERS`,
+    /// Reads `PORTS`, bind addresses, the admin toggle, `VANGUARD_PROXY_WORKERS`,
     /// `VANGUARD_MAX_CONNECTIONS`, the TLS settings ([`TlsSettings::from_env`]), and
     /// `VANGUARD_TRUSTED_IPS` ([`TrustedProxies::from_env`]).
     pub fn from_env() -> io::Result<Self> {
@@ -74,8 +100,31 @@ impl ProxyConfig {
         };
         let (proxy_workers, max_connections) =
             capacity_from(|name| env::var(name), thread::available_parallelism)?;
+        let proxy_bind = bind_addr("VANGUARD_PROXY_ADDR", defaults.proxy_addr)?;
+        let ports = ports_from_env(proxy_bind)?;
+        let proxy_addr = ports
+            .iter()
+            .find(|port| !port.tls)
+            .map(|port| port.addr)
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "PORTS must include a cleartext proxy port",
+                )
+            })?;
+        let mut tls = TlsSettings::from_env()?;
+        if tls.listener.is_none()
+            && let Some(port) = ports.iter().find(|port| port.tls)
+        {
+            tls.listener = Some(TlsListenerConfig {
+                addr: port.addr,
+                default_certificate: None,
+                certificates: Vec::new(),
+            });
+        }
         Ok(Self {
-            proxy_addr: bind_addr("VANGUARD_PROXY_ADDR", defaults.proxy_addr)?,
+            ports,
+            proxy_addr,
             admin_addr,
             proxy_workers,
             max_connections,
@@ -83,10 +132,97 @@ impl ProxyConfig {
                 env::var(MAX_CONNECTIONS_VAR),
                 Err(VarError::NotPresent)
             ),
-            tls: TlsSettings::from_env()?,
+            tls,
             trusted_proxies: TrustedProxies::from_env()?,
         })
     }
+}
+
+fn ports_from_env(default_proxy: SocketAddr) -> io::Result<Vec<ProxyPort>> {
+    let Ok(value) = env::var("PORTS") else {
+        return Ok(vec![ProxyPort {
+            addr: bind_addr("VANGUARD_PROXY_ADDR", default_proxy)?,
+            group: "internal".to_owned(),
+            tls: false,
+        }]);
+    };
+    let mut ports = ports_from_env_value(&value)?;
+    for port in &mut ports {
+        port.addr.set_ip(default_proxy.ip());
+    }
+    Ok(ports)
+}
+
+fn ports_from_env_value(value: &str) -> io::Result<Vec<ProxyPort>> {
+    let mut ports = Vec::new();
+    for record in value
+        .split(';')
+        .map(str::trim)
+        .filter(|record| !record.is_empty())
+    {
+        let fields: Vec<_> = record.split_whitespace().collect();
+        if fields.len() != 3 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "PORTS records must be '<port> <group> <cleartext|tls>' separated by semicolons",
+            ));
+        }
+        let port = fields[0]
+            .parse::<u16>()
+            .ok()
+            .filter(|port| *port != 0)
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "PORTS contains an invalid port",
+                )
+            })?;
+        if fields[1].is_empty()
+            || !fields[1]
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || b"._-".contains(&byte))
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "PORTS contains an invalid group name",
+            ));
+        }
+        let tls = match fields[2] {
+            "cleartext" | "notls" | "plain" | "false" => false,
+            "tls" => true,
+            _ => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "PORTS must use cleartext or tls",
+                ));
+            }
+        };
+        ports.push(ProxyPort {
+            addr: SocketAddr::from(([127, 0, 0, 1], port)),
+            group: fields[1].to_owned(),
+            tls,
+        });
+    }
+    if ports.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "PORTS must contain at least one port",
+        ));
+    }
+    let mut seen = std::collections::HashSet::new();
+    if ports.iter().any(|port| !seen.insert(port.addr.port())) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "PORTS contains a duplicate record",
+        ));
+    }
+    if ports.iter().any(|port| port.addr.port() == 8001) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "PORTS cannot use the admin port 8001",
+        ));
+    }
+    Ok(ports)
 }
 
 /// The worker count and the instance's connection limit. Every worker serves at least one
@@ -324,5 +460,33 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+    }
+
+    #[test]
+    fn parses_semicolon_separated_port_groups() {
+        let ports =
+            ports_from_env_value("8000 internal cleartext; 8080 public cleartext; 8443 public tls")
+                .unwrap();
+        assert_eq!(
+            ports,
+            [
+                ProxyPort::new(([127, 0, 0, 1], 8000).into(), "internal", false),
+                ProxyPort::new(([127, 0, 0, 1], 8080).into(), "public", false),
+                ProxyPort::new(([127, 0, 0, 1], 8443).into(), "public", true),
+            ]
+        );
+    }
+
+    #[test]
+    fn rejects_the_admin_port_and_malformed_port_groups() {
+        for value in [
+            "8001 public cleartext",
+            "8000 internal",
+            "8000 internal ssl",
+            "0 internal cleartext",
+            "8000 bad/group cleartext",
+        ] {
+            assert!(ports_from_env_value(value).is_err(), "{value}");
+        }
     }
 }

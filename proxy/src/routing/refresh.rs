@@ -11,10 +11,19 @@ const RECHECK: Duration = Duration::from_secs(5);
 pub struct Reload {
     reader: Reader,
     changes: Option<Changes>,
+    groups: Box<[String]>,
 }
 
 impl Reload {
+    #[allow(dead_code)]
     pub async fn start(config: &DatabaseConfig) -> io::Result<(Snapshot, Self)> {
+        Self::start_with_groups(config, &["proxy".to_owned(), "proxy_tls".to_owned()]).await
+    }
+
+    pub async fn start_with_groups(
+        config: &DatabaseConfig,
+        groups: &[String],
+    ) -> io::Result<(Snapshot, Self)> {
         let reader = Reader::connect(config)
             .await
             .map_err(|_| io::Error::other("could not open the proxy configuration database"))?;
@@ -22,9 +31,16 @@ impl Reload {
         let changes = subscribe(&reader).await;
         let rows = reader.load(None).await.map_err(|_| io::Error::other("could not read proxy configuration; check PostgreSQL connectivity and migrations"))?
             .ok_or_else(|| io::Error::other("missing initial proxy configuration"))?;
-        let snapshot = Snapshot::compile(rows)?;
+        let snapshot = Snapshot::compile_with_groups(rows, groups)?;
         loaded(&snapshot);
-        Ok((snapshot, Self { reader, changes }))
+        Ok((
+            snapshot,
+            Self {
+                reader,
+                changes,
+                groups: groups.to_vec().into_boxed_slice(),
+            },
+        ))
     }
 
     pub async fn run(mut self, snapshots: watch::Sender<Arc<Snapshot>>, stop: CancellationToken) {
@@ -75,7 +91,7 @@ impl Reload {
         match self.reader.load(Some(revision)).await {
             Ok(Some(rows)) => {
                 let candidate = rows.revision;
-                match Snapshot::compile(rows) {
+                match Snapshot::compile_with_groups(rows, &self.groups) {
                     Ok(snapshot) => return Some(snapshot),
                     Err(error) => {
                         log::warn!(event = "routing.config_rejected", revision = candidate, error:% = error; "using last valid routing configuration")

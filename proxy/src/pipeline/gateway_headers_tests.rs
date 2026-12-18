@@ -510,7 +510,11 @@ mod internal {
                         true,
                         StatusCode::BAD_GATEWAY,
                     ),
-                    (base(&upstream, "http"), false, StatusCode::SERVICE_UNAVAILABLE),
+                    (
+                        base(&upstream, "http"),
+                        false,
+                        StatusCode::SERVICE_UNAVAILABLE,
+                    ),
                 ];
                 for (url, with_replica, status) in cases {
                     let gateway = Setup {

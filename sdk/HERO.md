@@ -27,7 +27,7 @@ let rules = ServiceRules {
         name: "orders-grpc".into(),
         path_prefix: Some("/orders.v1.Orders/".into()),
         // Hero's default, `is_public = true`. Without listeners a route is internal only.
-        listeners: vec![Listener::Proxy, Listener::ProxyTls],
+        listeners: vec![Listener::Group("public".into())],
         replica_groups: vec![ReplicaGroupDefinition { name: "default".into(), priority: 0 }],
         ..RouteDefinition::default()
     }],
@@ -79,7 +79,7 @@ The gateway and `vanguard-sdk` 0.2 are released together; SDK 0.1 clients are no
 
 1. Back up the database, then run the migrations and deploy the gateway, every instance. The migrations store each existing service's routes, replica groups, plugins, and limits as version `0.0.0`, make it current, keep routing unchanged (including routes that accept every listener), and generate the gateway signing key. Grant the proxy's and admin's database roles `SELECT` on `signing_keys` (Connection Hello).
 2. Then deploy each app with SDK 0.2. Its first registration of a version above `0.0.0` becomes current and replaces the migrated rules, and instances still on `0.0.0` become `outdated`. An app served from a `VanguardListener` before every gateway instance is on the new release closes the connections an old instance opens without a hello.
-3. Before that deploy, map `is_public` as below: every public route must list `Listener::ProxyTls`, because a route registered without listeners is internal only.
+3. Before that deploy, map `is_public` to the configured proxy port-group names. A route without listeners accepts every configured group.
 
 The gateway image now starts one proxy worker per CPU the container gets (at most 32) instead of one. A container without a CPU quota gets every host CPU, so set `VANGUARD_PROXY_WORKERS` on the gateway service to the cores it should use. `VANGUARD_PROXY_WORKERS=1` keeps the single-core memory footprint, and is the setting for exact per-instance `rate-limiting` limits: with `policy: local` each worker counts on its own, so an instance allows up to `workers × limit` per window, and the gateway logs `plugin.rate_limiting_per_worker` once for each such plugin while more than one worker runs. Hero configures no `rate-limiting` today.
 
@@ -113,9 +113,9 @@ The gateway image now starts one proxy worker per CPU the container gets (at mos
 | `headers` | `headers`, with exact values. A request matches when each listed header has one of its values. |
 | `strip_path` | `strip_path` (removes `path_prefix`; see `strip_prefix` above for captures). |
 | `preserve_host` | `preserve_host`. |
-| `is_public = false` | `listeners: vec![Listener::Proxy]`, or an empty list, the default: the internal cleartext listener (`8000`) only. Hero adds `net.dst.port == 8000` to the Kong expression for the same effect. |
-| `is_public = true` (Hero's default) | `listeners: vec![Listener::Proxy, Listener::ProxyTls]`. A route registered without listeners is internal only, so every public route must list `ProxyTls` (`8443`). |
-| `protocols` | Vanguard chooses the protocol from the request itself: HTTP/1.1 and HTTP/2 on both listeners, TLS on `8443`. `["https", "grpcs"]` corresponds to `listeners: vec![Listener::ProxyTls]`. |
+| `is_public = false` | `listeners: vec![Listener::Group("internal".into())]`, when the deployment defines an `internal` group. |
+| `is_public = true` (Hero's default) | `listeners: vec![Listener::Group("public".into())]`, when the deployment defines a `public` group. |
+| `protocols` | Vanguard chooses the protocol from the request's port group. A group configured with `tls` terminates TLS and supports HTTP/1.1 and HTTP/2. |
 | `enable_grpc_web` | Not supported: Vanguard has no gRPC-Web plugin. |
 | `request_buffering`, `response_buffering` | Not needed: Vanguard always streams request and response bodies. |
 
@@ -211,7 +211,7 @@ tonic::transport::Server::builder()
 - **Build the verifier from the startup registration.** It knows the service, the registered version, the replica ID and Vanguard's public keys from the registration response. A hello signed with a key generation newer than any it knows makes it fetch `GET /signing-keys`; hellos that arrive during the fetch wait for it, so a rotation costs one fetch. An older or retired generation is never fetched, and a generation a fetch did not bring (any peer can name one) is not fetched again for 30 s, without delaying a real rotation. An instance that serves two services on one listener (a consumer and a middleware provider, say) adds the second with `verifier.with_registration(&other)`.
 - **What a connection must carry.** Before any HTTP: a PROXY v2 header (at most 1,024 bytes, within 3 s by default, `with_timeout` to change it) whose one `0xE0` TLV names a known key generation, this replica ID and one of the registered `service@version`s, whose source is the TCP peer and whose destination is the address the connection arrived at, signed within 30 s of the app's clock, with a signature that verifies. Anything else gets the refusal and no HTTP answer, and is logged as `sdk.hello_rejected` (a wrong service version or replica at error level, a peer that closed without sending anything at debug, the rest at warn).
 - **Serve health checks on another listener.** Railway health checks, metrics scrapers and anything else that does not come through Vanguard cannot send a hello. For TLS replicas (`https`, `grpcs`) the hello comes before the TLS ClientHello: take the listener's `VerifiedStream::into_inner()` and run the TLS handshake on it.
-- **Per-request facts are headers Vanguard sets.** Every forward carries `vanguard-client-ip` (the client IP Vanguard resolved), `vanguard-request-id` (its `request_id`; log it to join app logs with the gateway's), `vanguard-route` (the route name) and `vanguard-listener` (`proxy` or `proxy_tls`). Vanguard removes every `vanguard-*` header a client sends before anything else runs, a plugin's value is replaced, and an approval may not set or remove one, so on a verified connection these are Vanguard's.
+- **Per-request facts are headers Vanguard sets.** Every forward carries `vanguard-client-ip` (the client IP Vanguard resolved), `vanguard-request-id` (its `request_id`; log it to join app logs with the gateway's), `vanguard-route` (the route name) and `vanguard-listener` (the configured proxy port group). Vanguard removes every `vanguard-*` header a client sends before anything else runs, a plugin's value is replaced, and an approval may not set or remove one, so on a verified connection these are Vanguard's.
 - **Trust identity headers by route.** Rules are immutable per version, and `vanguard-route` names the route under the version the connection's hello names, so the app knows which middleware chain ran. A header such as `x-user-id` that the route's chain sets is Vanguard's (`set` replaces every client value, and a client cannot remove it through `Connection`); on a route whose chain does not set it, it is client input.
 - **What it does not cover.** Nothing is encrypted, and requests are not signed one by one: an attacker on the private network path who can both read and inject packets can change or add requests on a verified connection. Run TLS to the replica (`https`, `grpcs`) where that matters. The deployment rule still applies.
 - **Address translation.** The hello names the addresses Vanguard's socket saw. A NAT or port mapping between Vanguard and the app (Docker published ports, a sidecar proxy) makes the source or destination differ from what the app sees, and every connection is refused. Railway's private network connects replicas directly.

@@ -94,7 +94,7 @@ pub struct UpstreamRewrite {
 
 /// The TCP connection a request arrived on: its peer address and the listener that
 /// accepted it. The peer is the client IP only when it is not a trusted proxy.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub struct Client {
     pub peer: IpAddr,
     pub listener: Listener,

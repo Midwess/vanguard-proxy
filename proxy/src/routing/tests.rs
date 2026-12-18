@@ -578,6 +578,51 @@ mod listeners {
     fn an_unknown_listener_rejects_the_snapshot() {
         assert!(restricted(&["public"]).is_err());
     }
+
+    #[test]
+    fn configured_groups_match_their_named_ports() {
+        let mut only = route("only", "only", 0);
+        only.path_prefix = Some("/x".into());
+        only.listeners = vec!["public".into()];
+        let snapshot = Arc::new(
+            Snapshot::compile_with_groups(
+                SnapshotRows {
+                    revision: 1,
+                    services: vec![service()],
+                    routes: vec![only],
+                    signing_key: Some(crate::fixtures::signing_key_row()),
+                    ..Default::default()
+                },
+                &["internal".to_owned(), "public".to_owned()],
+            )
+            .unwrap(),
+        );
+        let (head, ()) = Request::builder().uri("/x").body(()).unwrap().into_parts();
+        assert!(
+            snapshot
+                .select(
+                    &head,
+                    "192.0.2.1".parse().unwrap(),
+                    Listener::Group {
+                        name: "public".into(),
+                        tls: true,
+                    }
+                )
+                .is_some()
+        );
+        assert!(
+            snapshot
+                .select(
+                    &head,
+                    "192.0.2.1".parse().unwrap(),
+                    Listener::Group {
+                        name: "internal".into(),
+                        tls: false,
+                    }
+                )
+                .is_none()
+        );
+    }
 }
 
 mod middleware {

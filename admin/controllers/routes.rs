@@ -56,8 +56,7 @@ pub(super) struct RouteInput {
     /// Forward the client's `Host` instead of the replica's authority.
     #[serde(default)]
     preserve_host: bool,
-    /// Listeners the route accepts. Omitted means the internal listener only
-    /// (`["proxy"]`); a public route lists `proxy_tls`. Never empty.
+    /// Proxy port-group names the route accepts. Omitted means every configured group.
     listeners: Option<Vec<String>>,
     /// A leading part of `path_prefix` to remove instead of all of it (Kong strips the part
     /// of a regex path before its capture group).
@@ -67,11 +66,6 @@ pub(super) struct RouteInput {
     #[serde(default)]
     middleware: Option<Vec<String>>,
 }
-
-/// Listener names a route can be restricted to.
-const LISTENERS: [&str; 2] = ["proxy", "proxy_tls"];
-/// The listeners of a route that names none: the internal, cleartext listener.
-const DEFAULT_LISTENERS: [&str; 1] = ["proxy"];
 
 impl RouteInput {
     fn validate(&self) -> Result<()> {
@@ -124,14 +118,18 @@ impl RouteInput {
         if let Some(listeners) = &self.listeners {
             if listeners.is_empty() {
                 return Err(Error::BadRequest(
-                    "listeners must not be empty; omit it for the internal listener",
+                    "listeners must not be empty; omit it to accept every proxy group",
                 ));
             }
-            if listeners
-                .iter()
-                .any(|listener| !LISTENERS.contains(&listener.as_str()))
-            {
-                return Err(Error::BadRequest("listeners must be proxy or proxy_tls"));
+            if listeners.iter().any(|listener| {
+                listener.is_empty()
+                    || !listener
+                        .bytes()
+                        .all(|byte| byte.is_ascii_alphanumeric() || b"._-".contains(&byte))
+            }) {
+                return Err(Error::BadRequest(
+                    "listeners must be valid proxy port-group names",
+                ));
             }
             unique(listeners.iter(), "duplicate listener")?;
         }
@@ -157,8 +155,7 @@ impl RouteInput {
         replica_groups::validate_list(&self.replica_groups)
     }
 
-    /// Validates the route and applies its defaults, including the `["proxy"]` listener
-    /// default, before the rules are normalized and hashed.
+    /// Validates the route and applies its defaults before the rules are normalized and hashed.
     pub(super) fn into_rule(self) -> Result<RouteRule> {
         self.validate()?;
         Ok(RouteRule {
@@ -172,9 +169,7 @@ impl RouteInput {
             strip_path: self.strip_path,
             strip_prefix: self.strip_prefix,
             preserve_host: self.preserve_host,
-            listeners: self
-                .listeners
-                .unwrap_or_else(|| DEFAULT_LISTENERS.map(str::to_owned).to_vec()),
+            listeners: self.listeners.unwrap_or_default(),
             replica_groups: self
                 .replica_groups
                 .into_iter()

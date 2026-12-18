@@ -361,8 +361,7 @@ pub struct RouteDefinition {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub strip_prefix: Option<String>,
     pub preserve_host: bool,
-    /// Listeners the route accepts. Empty means the internal listener only; list
-    /// `ProxyTls` for a public route.
+    /// Proxy port-group names the route accepts. Empty means every configured group.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub listeners: Vec<Listener>,
     /// The route's own middleware chain. `None` inherits the service's chain;
@@ -371,13 +370,40 @@ pub struct RouteDefinition {
     pub middleware: Option<Vec<String>>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Listener {
     /// Cleartext HTTP/1.1 and h2c (`8000`), for internal callers.
     Proxy,
     /// TLS (`8443`), the public listener.
     ProxyTls,
+    /// A configured proxy port group, such as `internal` or `public`.
+    Group(String),
+}
+
+impl Serialize for Listener {
+    fn serialize<S: serde::Serializer>(
+        &self,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
+        match self {
+            Self::Proxy => serializer.serialize_str("proxy"),
+            Self::ProxyTls => serializer.serialize_str("proxy_tls"),
+            Self::Group(name) => serializer.serialize_str(name),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for Listener {
+    fn deserialize<D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Self, D::Error> {
+        let name = String::deserialize(deserializer)?;
+        Ok(match name.as_str() {
+            "proxy" => Self::Proxy,
+            "proxy_tls" => Self::ProxyTls,
+            _ => Self::Group(name),
+        })
+    }
 }
 
 #[derive(Clone, Debug, Serialize)]

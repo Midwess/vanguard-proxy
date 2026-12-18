@@ -48,7 +48,7 @@
 //!
 //! Vanguard sets these request headers on every forward, after removing any `vanguard-*`
 //! header a client sent: `vanguard-client-ip`, `vanguard-request-id` (its `request_id`,
-//! for joining logs), `vanguard-route` and `vanguard-listener` (`proxy` or `proxy_tls`).
+//! for joining logs), `vanguard-route` and `vanguard-listener` (the configured proxy port-group name).
 //! Headers middleware set, such as `x-user-id`, replace the client's values. See [`hello`]
 //! for the preamble's format and what it proves, and [`server`] for the listener and tonic
 //! servers (`VanguardListener::incoming`, feature `tonic-server`).

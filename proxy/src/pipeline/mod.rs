@@ -359,7 +359,7 @@ impl RequestPipeline {
                     client_ip: head.client_ip(),
                     request_id: head.id,
                     route: route.matched().route,
-                    listener: head.listener,
+                    listener: head.listener.clone(),
                 },
                 Err(_) => return Err(ForwardError::InvalidTarget),
             };

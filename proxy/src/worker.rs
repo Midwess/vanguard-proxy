@@ -36,16 +36,20 @@ pub struct Updates {
     pub addresses: watch::Receiver<Arc<AddressBook>>,
 }
 
-/// The HTTPS listener's socket and the TLS configuration its connections use.
-pub struct HttpsListener {
+/// One proxy listener's socket and transport metadata.
+pub struct ProxyListener {
     pub socket: StdListener,
-    pub configs: watch::Receiver<Arc<rustls::ServerConfig>>,
+    pub group: Box<str>,
+    pub tls: bool,
+    pub configs: Option<watch::Receiver<Arc<rustls::ServerConfig>>>,
 }
 
-impl HttpsListener {
+impl ProxyListener {
     fn try_clone(&self) -> io::Result<Self> {
         Ok(Self {
             socket: self.socket.try_clone()?,
+            group: self.group.clone(),
+            tls: self.tls,
             configs: self.configs.clone(),
         })
     }
@@ -59,8 +63,7 @@ pub struct Workers {
 impl Workers {
     pub fn start(
         &mut self,
-        socket: StdListener,
-        https: Option<HttpsListener>,
+        listeners: Vec<ProxyListener>,
         settings: WorkerSettings,
         count: usize,
         updates: Updates,
@@ -74,8 +77,10 @@ impl Workers {
             ));
         }
         for index in 0..count {
-            let socket = socket.try_clone()?;
-            let https = https.as_ref().map(HttpsListener::try_clone).transpose()?;
+            let listeners = listeners
+                .iter()
+                .map(ProxyListener::try_clone)
+                .collect::<io::Result<Vec<_>>>()?;
             let settings = settings.clone();
             let updates = updates.clone();
             let stop = stop.clone();
@@ -84,7 +89,7 @@ impl Workers {
             thread::Builder::new()
                 .name(format!("vanguard-proxy-{index}"))
                 .spawn(move || {
-                    let result = run(socket, https, settings, updates, stop, limit);
+                    let result = run(listeners, settings, updates, stop, limit);
                     let _ = done.send(result);
                 })?;
             self.exits.push(result);
@@ -118,8 +123,7 @@ fn worker_share(limit: usize, count: usize, index: usize) -> usize {
 }
 
 fn run(
-    socket: StdListener,
-    https: Option<HttpsListener>,
+    listeners: Vec<ProxyListener>,
     settings: WorkerSettings,
     mut updates: Updates,
     stop: CancellationToken,
@@ -129,11 +133,17 @@ fn run(
         .enable_all()
         .build()?;
     LocalSet::new().block_on(&runtime, async {
-        let socket = TcpListener::from_std(socket)?;
-        let https = match https {
-            Some(https) => Some((TcpListener::from_std(https.socket)?, https.configs)),
-            None => None,
-        };
+        let listeners = listeners
+            .into_iter()
+            .map(|listener| {
+                Ok::<_, io::Error>((
+                    listener.group,
+                    listener.tls,
+                    TcpListener::from_std(listener.socket)?,
+                    listener.configs,
+                ))
+            })
+            .collect::<io::Result<Vec<_>>>()?;
         let router = Router::new(Arc::clone(&updates.snapshots.borrow_and_update()));
         router.replace_addresses(Arc::clone(&updates.addresses.borrow_and_update()));
         router.replace_upstream_tls(settings.upstream_tls);
@@ -145,28 +155,23 @@ fn run(
         log::debug!(event = "proxy.worker_started", worker = thread::current().name().unwrap_or("proxy"), connection_limit = limit; "proxy worker started");
         // Both listeners count against the worker's one share of the instance limit.
         let budget = ConnectionBudget::new(limit);
-        let cleartext = http::serve(
-            socket,
-            stop.clone(),
-            Rc::clone(&pipeline),
-            Rc::clone(&budget),
-            http::Transport::Cleartext,
-        );
-        let tls_stop = stop.clone();
-        let tls = async move {
-            match https {
-                Some((socket, configs)) => {
-                    let transport = http::Transport::Tls(configs);
-                    http::serve(socket, tls_stop, pipeline, budget, transport).await
-                }
-                None => Ok(()),
+        let serves = listeners.into_iter().map(|(group, tls, socket, configs)| {
+            let stop = stop.clone();
+            let pipeline = Rc::clone(&pipeline);
+            let budget = Rc::clone(&budget);
+            async move {
+                let transport = if tls {
+                    http::Transport::Tls(configs.expect("TLS listener has a configuration"))
+                } else {
+                    http::Transport::Cleartext
+                };
+                http::serve(socket, stop, pipeline, budget, group, transport).await
             }
+        });
+        let serve = async move {
+            futures_util::future::try_join_all(serves).await.map(|_| ())
         };
-        let serve = async {
-            let (cleartext, tls) = tokio::join!(cleartext, tls);
-            cleartext.and(tls)
-        };
-        let follow = router.follow(updates, stop);
+        let follow = router.follow(updates, stop.clone());
         let maintain = crate::upstream::maintain(router.world());
         tokio::pin!(serve);
         tokio::select! {
