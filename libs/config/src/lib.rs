@@ -1,6 +1,9 @@
 //! Configuration shared by the gateway and development tools.
 
-use std::env::{self, VarError};
+use std::{
+    env::{self, VarError},
+    io,
+};
 
 mod instance;
 mod managed_tls;
@@ -27,6 +30,30 @@ impl DatabaseConfig {
     /// Uses the proxy reader URL, falling back to `DATABASE_URL` for local development.
     pub fn for_proxy() -> Result<Self, VarError> {
         Self::from_var("VANGUARD_PROXY_DATABASE_URL", Self::from_env)
+    }
+
+    /// Defaults to migrating on admin-enabled instances using the schema owner's URL.
+    pub fn for_startup_migrations(admin_enabled: bool) -> io::Result<Option<Self>> {
+        let enabled = match env::var("VANGUARD_AUTO_MIGRATE").as_deref() {
+            Ok("true") => true,
+            Ok("false") => false,
+            Err(VarError::NotPresent) => admin_enabled,
+            _ => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "VANGUARD_AUTO_MIGRATE must be true or false",
+                ));
+            }
+        };
+        enabled
+            .then(|| Self::from_var("VANGUARD_MIGRATION_DATABASE_URL", Self::from_env))
+            .transpose()
+            .map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "invalid migration database configuration",
+                )
+            })
     }
 
     fn from_var(

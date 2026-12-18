@@ -96,11 +96,11 @@ jobs:
           DATABASE_URL: postgres://vanguard:vanguard@127.0.0.1:5432/vanguard
         run: |
           docker pull --quiet "$IMAGE_REF"
-          docker run --rm --network host -e DATABASE_URL "$IMAGE_REF" /usr/local/bin/migrate up
           docker run -d --name gateway --network host -e DATABASE_URL "$IMAGE_REF"
           trap 'docker logs gateway' EXIT
           curl -fsS --retry 30 --retry-delay 1 --retry-all-errors http://127.0.0.1:8001/healthz
           echo
+          curl -fsS http://127.0.0.1:8001/signing-keys | jq -e '.data | length == 1'
           status=$(curl -s -o /dev/null -w '%{http_code}' 'http://[::1]:8000/')
           test "$status" = 404 || { echo "proxy answered $status, expected 404"; exit 1; }
           docker stats --no-stream --format 'gateway memory (cgroup, idle): {{.MemUsage}}' gateway

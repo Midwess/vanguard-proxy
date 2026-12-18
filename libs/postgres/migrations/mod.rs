@@ -1,4 +1,27 @@
+use sea_orm::{
+    AccessMode, ConnectionTrait, DatabaseConnection, DbErr, IsolationLevel, TransactionTrait,
+    sea_query::{Func, Query},
+};
 use sea_orm_migration::prelude::*;
+
+/// Serializes migration discovery and application across gateway instances.
+pub async fn apply_pending(db: &DatabaseConnection) -> Result<(), DbErr> {
+    let transaction = db
+        .begin_with_config(
+            Some(IsolationLevel::ReadCommitted),
+            Some(AccessMode::ReadWrite),
+        )
+        .await?;
+    transaction
+        .execute(
+            &Query::select()
+                .expr(Func::cust("pg_advisory_xact_lock").arg(i64::from_be_bytes(*b"VANGUARD")))
+                .to_owned(),
+        )
+        .await?;
+    Migrator::up(&transaction, None).await?;
+    transaction.commit().await
+}
 
 mod m20261214_000001_create_gateway_config;
 mod m20261215_000001_add_config_revision;

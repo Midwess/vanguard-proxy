@@ -68,10 +68,29 @@ fn serve_from_env() -> io::Result<()> {
     let instance = InstanceConfig::from_env()?;
     let database = DatabaseConfig::for_proxy()
         .map_err(|_| io::Error::other("invalid proxy database configuration"))?;
+    let migrations = DatabaseConfig::for_startup_migrations(config.admin_addr.is_some())?;
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?
         .block_on(async {
+            if let Some(migrations) = migrations {
+                let connection =
+                    vanguard_postgres::connect(&migrations)
+                        .await
+                        .map_err(|error| {
+                            io::Error::other(format!(
+                                "could not connect to PostgreSQL for startup migrations: {error}"
+                            ))
+                        })?;
+                vanguard_postgres::migrations::apply_pending(&connection)
+                    .await
+                    .map_err(|error| {
+                        io::Error::other(format!(
+                            "could not apply PostgreSQL startup migrations: {error}"
+                        ))
+                    })?;
+                log::info!(event = "database.migrated"; "PostgreSQL migrations are up to date");
+            }
             let groups = config
                 .ports
                 .iter()
@@ -79,7 +98,6 @@ fn serve_from_env() -> io::Result<()> {
                 .collect::<std::collections::BTreeSet<_>>()
                 .into_iter()
                 .collect::<Vec<_>>();
-            let (snapshot, reload) = Reload::start_with_groups(&database, &groups).await?;
             // Resolve replica host names before serving so the first requests can use them.
             let addresses =
                 AddressBook::refresh(&AddressBook::default(), &snapshot, &SystemResolver).await;

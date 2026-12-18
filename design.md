@@ -133,7 +133,11 @@ Middleware is declared in service rules, so there is no middleware endpoint: the
 
 ### Local PostgreSQL
 
-Run `mocker compose up -d --wait postgres`, then `cargo run -p vanguard-postgres --bin migrate -- up`. The local Compose service and Rust configuration default to `postgres://admin:shh@127.0.0.1:5432/vanguard_proxy`. To use another host port, set `POSTGRES_PORT` when starting Mocker and set `DATABASE_URL` to the matching URL before running migrations.
+Run `mocker compose up -d --wait postgres`, then `cargo run`. The local Compose service and Rust configuration default to `postgres://admin:shh@127.0.0.1:5432/vanguard_proxy`. Set `POSTGRES_PORT` when starting Mocker and `DATABASE_URL` when starting the gateway to use a different host port.
+
+Admin-enabled gateway instances apply pending SeaORM migrations before loading routing or opening listeners. Startup and `migrate up` take the same PostgreSQL transaction lock so two instances cannot apply the same migration concurrently. Startup stops if a migration fails. The migration connection uses `VANGUARD_MIGRATION_DATABASE_URL`, falling back to `DATABASE_URL`; it needs schema-owner privileges. The proxy reader still uses `VANGUARD_PROXY_DATABASE_URL` when configured.
+
+Proxy-only instances skip migrations by default. Set `VANGUARD_AUTO_MIGRATE=true` to enable them there, or `false` to manage migrations separately. For a manual deployment, run `cargo run -p vanguard-postgres --bin migrate -- up` or use `/usr/local/bin/migrate up` from the image before starting the gateway.
 
 Migration sources live in `libs/postgres/migrations/`. After applying schema changes locally, regenerate the entities with SeaORM CLI 2.0.4:
 
