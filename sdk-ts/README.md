@@ -2,7 +2,7 @@
 
 The TypeScript SDK for [Vanguard](https://github.com/Midwess/vanguard-proxy), a lightweight
 gateway for internal services. It does what the Rust crate `vanguard-sdk` does, with the same
-wire contract and the same version (0.2.0):
+wire contract and the same version (0.2.1):
 
 - **Register** a service version's rules and this instance's replica with the admin API, and
   deregister on shutdown.

@@ -1,6 +1,6 @@
 {
   "name": "@midwess/vanguard-sdk",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "Registers versioned service rules and replicas with Vanguard, accepts only Vanguard's hello-verified connections, serves named middleware callbacks, and calls services through the gateway.",
   "license": "MIT",
   "repository": {
