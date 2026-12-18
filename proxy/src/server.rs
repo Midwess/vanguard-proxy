@@ -72,7 +72,14 @@ fn serve_from_env() -> io::Result<()> {
         .enable_all()
         .build()?
         .block_on(async {
-            let (snapshot, reload) = Reload::start(&database).await?;
+            let groups = config
+                .ports
+                .iter()
+                .map(|port| port.group.clone())
+                .collect::<std::collections::BTreeSet<_>>()
+                .into_iter()
+                .collect::<Vec<_>>();
+            let (snapshot, reload) = Reload::start_with_groups(&database, &groups).await?;
             // Resolve replica host names before serving so the first requests can use them.
             let addresses =
                 AddressBook::refresh(&AddressBook::default(), &snapshot, &SystemResolver).await;
@@ -119,7 +126,7 @@ fn open_file_limit(config: &mut ProxyConfig) -> io::Result<()> {
 
 /// Every listener is bound before any begins serving requests.
 struct Gateway {
-    proxy: StdListener,
+    proxy: Vec<(StdListener, Box<str>)>,
     admin: Option<TcpListener>,
     https: Option<Https>,
     /// Trust for `https` and `grpcs` replicas, shared by every worker.
@@ -136,7 +143,7 @@ struct Gateway {
 /// The bound HTTPS socket, the TLS configuration built from validated certificates, and
 /// what reloads them.
 struct Https {
-    socket: StdListener,
+    sockets: Vec<(StdListener, Box<str>)>,
     config: Arc<rustls::ServerConfig>,
     settings: vanguard_config::TlsListenerConfig,
     reloads: tls::ReloadTriggers,
@@ -151,13 +158,47 @@ impl Gateway {
             )?))?),
             None => None,
         };
+        let mut configured_ports = config.ports.clone();
+        // Keep direct test and embedding callers that construct ProxyConfig with only
+        // `proxy_addr` working while the environment-driven path uses `PORTS`.
+        if configured_ports.len() == 1
+            && configured_ports[0].addr == SocketAddr::from(([127, 0, 0, 1], 8000))
+            && config.proxy_addr != configured_ports[0].addr
+        {
+            configured_ports[0].addr = config.proxy_addr;
+        }
+        if config.tls.listener.is_some() && !configured_ports.iter().any(|port| port.tls) {
+            if let Some(listener) = &config.tls.listener {
+                configured_ports.push(vanguard_config::ProxyPort::new(
+                    listener.addr,
+                    "public",
+                    true,
+                ));
+            }
+        }
+        let mut proxy = Vec::new();
+        let mut https_sockets = Vec::new();
+        for port in &configured_ports {
+            let socket = bind("proxy", port.addr).await?.into_std()?;
+            if port.tls {
+                https_sockets.push((socket, port.group.clone().into_boxed_str()));
+            } else {
+                proxy.push((socket, port.group.clone().into_boxed_str()));
+            }
+        }
         let https = match (tls_config, &config.tls.listener) {
-            (Some(config), Some(https)) => Some(Https {
-                socket: bind("https", https.addr).await?.into_std()?,
+            (Some(config), Some(https)) if !https_sockets.is_empty() => Some(Https {
+                sockets: https_sockets,
                 config,
                 settings: https.clone(),
                 reloads: tls::ReloadTriggers::Hangup,
             }),
+            (None, _) if !https_sockets.is_empty() => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "PORTS contains TLS ports but TLS is disabled",
+                ));
+            }
             _ => None,
         };
         let upstream_tls = Arc::new(upstream::tls::UpstreamTls::new(
@@ -167,7 +208,7 @@ impl Gateway {
             https,
             upstream_tls,
             trusted_proxies: Arc::new(config.trusted_proxies.clone()),
-            proxy: bind("proxy", config.proxy_addr).await?.into_std()?,
+            proxy,
             admin: match config.admin_addr {
                 Some(addr) => Some(bind("admin", addr).await?),
                 None => None,
@@ -185,7 +226,16 @@ impl Gateway {
     }
 
     fn proxy_addr(&self) -> io::Result<SocketAddr> {
-        self.proxy.local_addr()
+        self.proxy
+            .first()
+            .map(|(socket, _)| socket.local_addr())
+            .transpose()?
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "PORTS must include a cleartext proxy port",
+                )
+            })
     }
 
     /// Reloads certificates on these requests instead of `SIGHUP`.
@@ -203,7 +253,7 @@ impl Gateway {
     fn https_addr(&self) -> io::Result<Option<SocketAddr>> {
         self.https
             .as_ref()
-            .map(|https| https.socket.local_addr())
+            .and_then(|https| https.sockets.first().map(|(socket, _)| socket.local_addr()))
             .transpose()
     }
 
@@ -213,7 +263,7 @@ impl Gateway {
 
     /// Keeps admin and database I/O on the supervisor while workers own proxy connections.
     async fn serve(
-        self,
+        mut self,
         snapshot: Snapshot,
         addresses: AddressBook,
         reload: Option<Reload>,
@@ -235,9 +285,10 @@ impl Gateway {
         }
         log_trusted_proxies(&self.trusted_proxies);
         // Workers read the TLS configuration per connection; reloads replace it here.
-        let (certificate_reloads, https) = match self.https {
+        let cleartext = std::mem::take(&mut self.proxy);
+        let (certificate_reloads, https) = match self.https.take() {
             Some(Https {
-                socket,
+                sockets,
                 config,
                 settings,
                 reloads,
@@ -253,13 +304,41 @@ impl Gateway {
                     )?))?
                 };
                 let (configs, receiver) = watch::channel(config);
-                let https = worker::HttpsListener {
-                    socket,
-                    configs: receiver,
-                };
-                (Some((settings, configs, reloads)), Some(https))
+                let proxy_listeners = cleartext
+                    .into_iter()
+                    .map(|(socket, group)| worker::ProxyListener {
+                        socket,
+                        group,
+                        tls: false,
+                        configs: None,
+                    })
+                    .chain(
+                        sockets
+                            .into_iter()
+                            .map(|(socket, group)| worker::ProxyListener {
+                                socket,
+                                group: group.clone(),
+                                tls: true,
+                                configs: Some(receiver.clone()),
+                            }),
+                    )
+                    .collect::<Vec<_>>();
+                (Some((settings, configs, reloads)), Some(proxy_listeners))
             }
-            None => (None, None),
+            None => (
+                None,
+                Some(
+                    cleartext
+                        .into_iter()
+                        .map(|(socket, group)| worker::ProxyListener {
+                            socket,
+                            group,
+                            tls: false,
+                            configs: None,
+                        })
+                        .collect(),
+                ),
+            ),
         };
 
         LocalSet::new()
@@ -278,8 +357,7 @@ impl Gateway {
                 let certificate_snapshots = snapshots.subscribe();
                 let mut workers = worker::Workers::default();
                 if let Err(error) = workers.start(
-                    self.proxy,
-                    https,
+                    https.expect("proxy listeners"),
                     worker::WorkerSettings {
                         upstream_tls: self.upstream_tls,
                         trusted_proxies: self.trusted_proxies,

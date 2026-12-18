@@ -62,6 +62,6 @@ COPY --from=builder /build/target/release/vanguard-proxy /build/target/release/m
 # single-core footprint and exact per-instance local rate limits.
 ENV VANGUARD_PROXY_ADDR="[::]:8000" \
     VANGUARD_ADMIN_ADDR="[::]:8001" \
-    VANGUARD_TLS_ADDR="[::]:8443"
+    PORTS="8000 internal cleartext"
 EXPOSE 8000 8001 8443
 CMD ["/usr/local/bin/vanguard-proxy"]

@@ -24,7 +24,7 @@ export interface GatewayFacts {
   readonly requestId: string | undefined;
   /** The name of the route that matched. */
   readonly route: string | undefined;
-  /** `proxy` (cleartext, internal) or `proxy_tls` (public). */
+  /** The configured proxy port-group name used for this request. */
   readonly listener: string | undefined;
 }
 

@@ -15,7 +15,7 @@ import { validReplicaId, validVersion } from './validate.js';
 export const REPLICA_ID_HEADER = 'vanguard-replica-id';
 
 /** Listeners a route accepts: `proxy` (cleartext, internal) and `proxy_tls` (public). */
-export type Listener = 'proxy' | 'proxy_tls';
+export type Listener = string;
 
 /** How Vanguard talks to a replica. `http` is HTTP/1.1; `grpc` is HTTP/2 without TLS (h2c). */
 export type Protocol = 'http' | 'https' | 'grpc' | 'grpcs';
@@ -49,7 +49,7 @@ export interface RouteDefinition {
   strip_path?: boolean;
   strip_prefix?: string;
   preserve_host?: boolean;
-  /** Absent means the internal listener only (`["proxy"]`); list `proxy_tls` for a public route. */
+  /** Absent means every configured proxy group. */
   listeners?: Listener[];
   /**
    * The route's own middleware chain. Absent inherits the service's chain; `[]` turns

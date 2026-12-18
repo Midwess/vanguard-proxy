@@ -16,7 +16,7 @@ pub async fn select(
     mut local: Mut<'_, LocalResponse>,
 ) -> sec::Result<Flow> {
     let snapshot = active.borrow();
-    match snapshot.select(&head.parts, head.client_ip(), head.listener) {
+    match snapshot.select(&head.parts, head.client_ip(), head.listener.clone()) {
         Some(route) => {
             matched.set(route);
             Ok(Flow::Continue)

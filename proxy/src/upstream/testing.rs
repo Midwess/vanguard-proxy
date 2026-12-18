@@ -208,7 +208,11 @@ async fn describe(request: Request<hyper::body::Incoming>) -> Response<Described
             .headers_mut()
             .insert(hyper::header::SET_COOKIE, cookie.clone());
     }
-    append_wanted(response.headers_mut(), &head.headers, "x-want-response-header");
+    append_wanted(
+        response.headers_mut(),
+        &head.headers,
+        "x-want-response-header",
+    );
     if let Some(option) = head
         .headers
         .get("x-want-connection-option")

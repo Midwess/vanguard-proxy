@@ -29,14 +29,15 @@ pub struct TlsListenerConfig {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct TlsSettings {
-    /// `None` unless `VANGUARD_TLS_ENABLED=true`.
+    /// Certificate files and SNI entries, when configured. A TLS port can also use only
+    /// managed certificates from PostgreSQL, so this may be populated by proxy config.
     pub listener: Option<TlsListenerConfig>,
     /// Extra certificate authorities for verifying `https` and `grpcs` replicas.
     pub upstream_ca_bundle: Option<PathBuf>,
 }
 
 impl TlsSettings {
-    /// Reads `VANGUARD_TLS_ENABLED`, `VANGUARD_TLS_ADDR`, `VANGUARD_TLS_CERT`,
+    /// Reads `VANGUARD_TLS_ADDR`, `VANGUARD_TLS_CERT`,
     /// `VANGUARD_TLS_KEY`, `VANGUARD_TLS_SNI_CERTS`, and `VANGUARD_UPSTREAM_CA_BUNDLE`.
     pub fn from_env() -> io::Result<Self> {
         Self::from_lookup(|name| env::var(name))
@@ -48,21 +49,11 @@ impl TlsSettings {
             Err(VarError::NotPresent) => Ok(None),
             Err(error) => Err(invalid(format!("{name}: {error}"))),
         };
-        let enabled = match optional("VANGUARD_TLS_ENABLED")?.as_deref() {
-            None | Some("false") => false,
-            Some("true") => true,
-            Some(_) => return Err(invalid("VANGUARD_TLS_ENABLED must be true or false")),
-        };
         let chain = optional("VANGUARD_TLS_CERT")?;
         let key = optional("VANGUARD_TLS_KEY")?;
         let sni = optional("VANGUARD_TLS_SNI_CERTS")?;
         let upstream_ca_bundle = optional("VANGUARD_UPSTREAM_CA_BUNDLE")?.map(PathBuf::from);
-        if !enabled {
-            if chain.is_some() || key.is_some() || sni.is_some() {
-                return Err(invalid(
-                    "certificates are configured but VANGUARD_TLS_ENABLED is not true",
-                ));
-            }
+        if chain.is_none() && key.is_none() && sni.is_none() {
             return Ok(Self {
                 listener: None,
                 upstream_ca_bundle,
@@ -154,22 +145,18 @@ mod tests {
     }
 
     #[test]
-    fn the_default_certificate_is_optional_but_complete() {
-        // Managed certificates from PostgreSQL may be the only certificates.
-        let settings = read(&[("VANGUARD_TLS_ENABLED", "true")]).unwrap();
-        assert_eq!(settings.listener.unwrap().default_certificate, None);
-        let error = read(&[
-            ("VANGUARD_TLS_ENABLED", "true"),
-            ("VANGUARD_TLS_CERT", "/certs/default/tls.crt"),
-        ])
-        .unwrap_err();
+    fn certificate_files_are_optional_until_a_tls_port_is_configured() {
+        // A TLS port in ProxyConfig creates the listener config so managed certificates
+        // from PostgreSQL may be the only certificates.
+        let settings = read(&[]).unwrap();
+        assert_eq!(settings.listener, None);
+        let error = read(&[("VANGUARD_TLS_CERT", "/certs/default/tls.crt")]).unwrap_err();
         assert!(error.to_string().contains("VANGUARD_TLS_KEY"), "{error}");
     }
 
     #[test]
     fn reads_the_listener_and_its_certificates() {
         let settings = read(&[
-            ("VANGUARD_TLS_ENABLED", "true"),
             ("VANGUARD_TLS_CERT", "/certs/default/tls.crt"),
             ("VANGUARD_TLS_KEY", "/certs/default/tls.key"),
             (
@@ -201,7 +188,6 @@ mod tests {
     #[test]
     fn the_bind_address_can_be_overridden() {
         let settings = read(&[
-            ("VANGUARD_TLS_ENABLED", "true"),
             ("VANGUARD_TLS_ADDR", "0.0.0.0:443"),
             ("VANGUARD_TLS_CERT", "a.crt"),
             ("VANGUARD_TLS_KEY", "a.key"),
@@ -216,23 +202,15 @@ mod tests {
     #[test]
     fn rejects_malformed_settings() {
         for vars in [
-            vec![("VANGUARD_TLS_ENABLED", "yes")],
             vec![
-                ("VANGUARD_TLS_ENABLED", "true"),
                 ("VANGUARD_TLS_ADDR", "8443"),
                 ("VANGUARD_TLS_CERT", "a.crt"),
                 ("VANGUARD_TLS_KEY", "a.key"),
             ],
             vec![
-                ("VANGUARD_TLS_ENABLED", "true"),
                 ("VANGUARD_TLS_CERT", "a.crt"),
                 ("VANGUARD_TLS_KEY", "a.key"),
                 ("VANGUARD_TLS_SNI_CERTS", "only-a-chain.crt"),
-            ],
-            // Certificates without the listener enabled are a configuration mistake.
-            vec![
-                ("VANGUARD_TLS_CERT", "a.crt"),
-                ("VANGUARD_TLS_KEY", "a.key"),
             ],
         ] {
             assert!(read(&vars).is_err(), "{vars:?} was accepted");

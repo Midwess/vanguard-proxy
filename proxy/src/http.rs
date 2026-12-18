@@ -44,17 +44,20 @@ pub async fn serve(
     stop: CancellationToken,
     pipeline: Rc<RequestPipeline>,
     budget: Rc<ConnectionBudget>,
+    group: Box<str>,
     transport: Transport,
 ) -> io::Result<()> {
     let builder = Rc::new(builder());
     let shutdown = stop.clone();
     let transport = Rc::new(transport);
+    let group: Arc<str> = group.into();
 
     listener::serve(socket, stop, budget, move |stream, peer| {
         let builder = Rc::clone(&builder);
         let shutdown = shutdown.clone();
         let pipeline = Rc::clone(&pipeline);
         let transport = Rc::clone(&transport);
+        let group = Arc::clone(&group);
         async move {
             // Counted from accept until close, TLS handshake included.
             let _open = crate::memory::OpenConnection::open();
@@ -65,7 +68,7 @@ pub async fn serve(
             match &*transport {
                 Transport::Cleartext => {
                     let io = TokioIo::new(stream);
-                    connection(&builder, io, &pipeline, peer, Listener::Proxy, shutdown).await;
+                    connection(&builder, io, &pipeline, peer, listener_for(&group, false), shutdown).await;
                 }
                 Transport::Tls(configs) => {
                     let acceptor = TlsAcceptor::from(Arc::clone(&configs.borrow()));
@@ -83,12 +86,23 @@ pub async fn serve(
                             }
                         };
                     let io = TokioIo::new(stream);
-                    connection(&builder, io, &pipeline, peer, Listener::ProxyTls, shutdown).await;
+                    connection(&builder, io, &pipeline, peer, listener_for(&group, true), shutdown).await;
                 }
             }
         }
     })
     .await
+}
+
+fn listener_for(group: &str, tls: bool) -> Listener {
+    match (group, tls) {
+        ("internal", false) => Listener::Proxy,
+        ("public", true) => Listener::ProxyTls,
+        _ => Listener::Group {
+            name: Arc::from(group),
+            tls,
+        },
+    }
 }
 
 fn builder() -> auto::Builder<LocalExecutor> {
@@ -127,7 +141,7 @@ async fn connection<I>(
             req,
             Client {
                 peer: peer.ip(),
-                listener,
+                listener: listener.clone(),
             },
         );
         let tunnel = Rc::clone(&tunnel);

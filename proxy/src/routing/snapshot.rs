@@ -66,8 +66,8 @@ struct Route {
     /// `path_prefix` with `strip_path`, or `strip_prefix`.
     strip: Option<String>,
     preserve_host: bool,
-    /// Bits of the listeners the route accepts.
-    listeners: u8,
+    /// Group names of the listeners the route accepts. Empty means every configured group.
+    listeners: Box<[Box<str>]>,
     /// The named middleware called before forwarding, in order.
     middleware: MiddlewareChain,
 }
@@ -123,7 +123,23 @@ impl SelectedRoute {
 }
 
 impl Snapshot {
-    pub fn compile(mut rows: SnapshotRows) -> io::Result<Self> {
+    #[allow(dead_code)]
+    pub fn compile(rows: SnapshotRows) -> io::Result<Self> {
+        Self::compile_with_groups(rows, &["proxy".to_owned(), "proxy_tls".to_owned()])
+    }
+
+    pub fn compile_with_groups(mut rows: SnapshotRows, groups: &[String]) -> io::Result<Self> {
+        for route in &rows.routes {
+            if route
+                .listeners
+                .iter()
+                .any(|listener| !groups.iter().any(|group| group == listener))
+            {
+                return Err(invalid(
+                    "route names a proxy port group that is not configured",
+                ));
+            }
+        }
         let service_indices: HashMap<_, _> = rows
             .services
             .iter()
@@ -372,7 +388,12 @@ impl Snapshot {
             .find(|(network, _)| network.contains(client_ip))
             .map(|(_, group)| *group);
         let index = self.routes.iter().position(|route| {
-            route.listeners & listener.bit() != 0 && route.matches(request, host, caller_group)
+            (route.listeners.is_empty()
+                || route
+                    .listeners
+                    .iter()
+                    .any(|group| listener.accepts_group(group)))
+                && route.matches(request, host, caller_group)
         })?;
         Some(SelectedRoute {
             snapshot: Arc::clone(self),
@@ -443,16 +464,11 @@ impl Route {
             (None, true) => route.path_prefix.clone(),
             (None, false) => None,
         };
-        // An empty list accepts every listener.
-        let listeners = if route.listeners.is_empty() {
-            u8::MAX
-        } else {
-            route.listeners.iter().try_fold(0, |bits, name| {
-                Listener::parse(name)
-                    .map(|listener| bits | listener.bit())
-                    .ok_or_else(|| invalid("invalid route listener"))
-            })?
-        };
+        let listeners = route
+            .listeners
+            .iter()
+            .map(|name| name.as_str().into())
+            .collect::<Box<[_]>>();
         let methods = route
             .methods
             .iter()

@@ -292,12 +292,9 @@ mod tests {
     }
 
     #[test]
-    fn omitted_listeners_are_the_internal_listener() {
+    fn omitted_listeners_accept_every_configured_group() {
         let omitted = rules(route(json!({}))).unwrap();
-        let explicit = rules(route(json!({"listeners": ["proxy"]}))).unwrap();
-        assert_eq!(omitted.routes[0].listeners, ["proxy"]);
-        assert_eq!(omitted, explicit);
-        assert_eq!(omitted.hash(), explicit.hash());
+        assert!(omitted.routes[0].listeners.is_empty());
     }
 
     #[test]
@@ -306,19 +303,22 @@ mod tests {
         let b = rules(route(json!({"listeners": ["proxy", "proxy_tls"]}))).unwrap();
         assert_eq!(a.routes[0].listeners, ["proxy", "proxy_tls"]);
         assert_eq!(a.hash(), b.hash());
-        let internal = rules(route(json!({}))).unwrap();
+        let internal = rules(route(json!({"listeners": ["internal"]}))).unwrap();
         assert_ne!(a.hash(), internal.hash());
     }
 
     #[test]
-    fn listeners_must_be_a_non_empty_set_of_known_names() {
+    fn listeners_must_be_a_non_empty_set_of_group_names() {
         assert_eq!(
             message(rules(route(json!({"listeners": []})))),
-            "listeners must not be empty; omit it for the internal listener"
+            "listeners must not be empty; omit it to accept every proxy group"
         );
         assert_eq!(
-            message(rules(route(json!({"listeners": ["public"]})))),
-            "listeners must be proxy or proxy_tls"
+            rules(route(json!({"listeners": ["public"]})))
+                .unwrap()
+                .routes[0]
+                .listeners,
+            ["public"]
         );
         assert_eq!(
             message(rules(route(json!({"listeners": ["proxy", "proxy"]})))),
@@ -622,7 +622,7 @@ mod tests {
         ]}))
         .unwrap();
         let second = rules(json!({"routes": [
-            {"name": "refunds", "listeners": ["proxy"]},
+            {"name": "refunds"},
             {"name": "checkout", "host": "orders.example", "headers": {"x-tenant": ["a", "b"]},
              "methods": ["GET", "POST"], "replica_groups": [{"name": "a"}, {"name": "b"}]},
         ]}))

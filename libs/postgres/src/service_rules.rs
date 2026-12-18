@@ -48,9 +48,7 @@ pub struct RouteRule {
     pub strip_path: bool,
     pub strip_prefix: Option<String>,
     pub preserve_host: bool,
-    /// Sorted and deduplicated. Never empty in a registered version: admin turns an
-    /// omitted list into `["proxy"]`. Only the `0.0.0` backfill stores `[]`, which still
-    /// accepts every listener.
+    /// Sorted and deduplicated. Empty accepts every configured proxy port group.
     pub listeners: Vec<String>,
     pub replica_groups: Vec<ReplicaGroupRule>,
     pub plugins: Vec<PluginRule>,
