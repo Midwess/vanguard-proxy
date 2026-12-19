@@ -7,6 +7,7 @@ use vanguard_config::DatabaseConfig;
 
 pub mod instances;
 pub mod managed_tls;
+pub mod migration_command;
 #[path = "../migrations/mod.rs"]
 pub mod migrations;
 #[path = "../models/mod.rs"]

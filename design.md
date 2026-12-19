@@ -63,23 +63,17 @@ The admin issues and renews certificates for the domains in `VANGUARD_TLS_DOMAIN
   - Per idle client connection: 12.4 KB HTTP/1.1, 19.0 KB HTTPS (HTTP/1.1 over TLS), 25.3 KB h2c, at 4,096 open connections and a little less with fewer. Most of it is Hyper's and h2's fixed buffers (8 KiB read and 8 KiB write for HTTP/1.1; 16 KiB write, 8 KiB read and 4 KiB HPACK for HTTP/2) and rustls's state, of which only the touched pages are resident.
   - A request in flight adds the pipeline's state (about 18.6 KB, allocated per request) and its buffers until it completes.
   - So the default 1,024 connections, all idle, measured 20.5 MB (HTTP/1.1), 27.6 MB (HTTPS) and 35.1 MB (h2c) with one worker, within the 50 MB peak; 4,096 measured 60, 87 and 113 MB. After 4,096 connections close, jemalloc's live bytes are back to about 1 MB at once and about 11 MB of allocator metadata and unpurged pages stays resident.
-- **Allocator:** `#[hero::main(memory = "lean")]` ([midwess-hero](https://crates.io/crates/midwess-hero) 1.7) installs jemalloc for the gateway binary, and so for the admin it serves.
-  - The lean profile uses one arena shared by every worker, small per-thread caches, and freed pages returned after 1 s by a background thread. That thread is not used on macOS.
-  - It also turns transparent huge pages off on Linux before the first allocation.
-  - The stripped macOS arm64 release binary grew from 7,727,680 to 8,224,272 bytes.
-  - The results above were measured with glibc as the global allocator; re-measure them with jemalloc before relying on them. The idle `malloc_trim` task now reaches only memory that C code allocates with glibc.
+- **Allocator:** The container uses musl's system allocator for the proxy and admin. The figures above are historical glibc and jemalloc measurements.
 - **Measurement:** Measure the Vanguard release process, including its runtime, allocator, routing state, and PostgreSQL and middleware client pools. Exclude the separate PostgreSQL and middleware processes. Use process RSS and the OS-reported peak RSS where available. Dropping Rust allocations does not prove RSS fell; verify reclamation on the deployment target.
 
 ## Container Image
 
 [`Dockerfile`](Dockerfile) builds `midwesshub/vanguard`; [`.github/workflows/release.yml`](.github/workflows/release.yml) publishes it on every push to `master` as `latest` and as the 7-character commit, for `linux/amd64` and `linux/arm64`.
 
-- **Contents:** `vanguard-proxy` (proxy and admin) and `migrate` in `/usr/local/bin`, on distroless `cc-debian13` (glibc, no shell), running as uid 65532. Listeners default to `[::]:8000` (proxy), `[::]:8001` (admin), and `[::]:8443` (HTTPS). Railway runs the start and pre-deploy commands in exec form, so `/usr/local/bin/migrate up` works as a pre-deploy command without a shell.
-- **Build:** the workspace release profile (fat LTO, one codegen unit), with the symbol table stripped. The image defaults to `opt-level` 3 for throughput, overriding the profile's `"s"`; build argument `OPT_LEVEL=s`, or the workflow's manual `opt_level` input, restores the measured memory profile.
-- **CPU:** each architecture builds on a native runner, Rust and C code tuned alike. `linux/amd64` targets `x86-64-v3` (AVX2, BMI2, FMA, MOVBE) and `linux/arm64` targets `neoverse-n1` (Armv8.2 with LSE atomics). A host without those features stops the gateway with SIGILL; build with `AMD64_CPU=x86-64-v2` or `ARM64_CPU=generic` for older hosts. Railway does not publish its CPU models.
-- **Publishing:** each architecture is pushed by digest, started against PostgreSQL (migrations, health, a 404 with no routes, exit 0 on SIGTERM), and only then tagged. Docker Hub credentials come from the organization secrets `DOCKER_HUB_USERNAME` and `DOCKER_HUB_ACCESS_TOKEN`.
+- **Contents** are a single `/usr/local/bin/vanguard-proxy` executable in `scratch`, running as UID/GID `65532:65532`. The binary includes the proxy, admin, migrations, and public TLS trust roots. Mount deployment certificates and private CA bundles when configured. The container runtime supplies DNS configuration.
+- **Build** uses Rust's `x86_64-unknown-linux-musl` and `aarch64-unknown-linux-musl` targets on native runners with portable CPU defaults. It checks that the stripped executable has neither an ELF interpreter nor a shared-library dependency. The image defaults to `opt-level` 3. Use `OPT_LEVEL=s` or the workflow's `opt_level` input for a size-optimized build.
+- **Publishing** pushes each architecture by digest. The workflow checks startup and manual migrations, admin health, unmatched requests, and a signed HTTP request to a replica. PostgreSQL and the replica are reached by service name. The manifest is tagged after both images exit cleanly on SIGTERM. Docker Hub credentials come from the organization secrets `DOCKER_HUB_USERNAME` and `DOCKER_HUB_ACCESS_TOKEN`.
 - **SDK:** the same workflow, in parallel with both image builds, publishes `vanguard-sdk` to crates.io when the version in `sdk/Cargo.toml` is not there yet, using the organization secret `CARGO_REGISTRY_TOKEN`. To release the SDK, raise that version. The package holds only `src/` and `HERO.md`; the tests and example need the workspace's admin crate.
-- **Not measured:** neither the CPU tuning nor `opt-level` 3 has been measured in this image, and the memory results above predate both jemalloc and this image.
 
 ## Service Registration and Storage
 
@@ -138,7 +132,7 @@ Run `mocker compose up -d --wait postgres`, then `cargo run`. The local Compose 
 
 Admin-enabled gateway instances apply pending SeaORM migrations before loading routing or opening listeners. Startup and `migrate up` take the same PostgreSQL transaction lock so two instances cannot apply the same migration concurrently. Startup stops if a migration fails. The migration connection uses `VANGUARD_MIGRATION_DATABASE_URL`, falling back to `DATABASE_URL`; it needs schema-owner privileges. The proxy reader still uses `VANGUARD_PROXY_DATABASE_URL` when configured.
 
-Proxy-only instances skip migrations by default. Set `VANGUARD_AUTO_MIGRATE=true` to enable them there, or `false` to manage migrations separately. For a manual deployment, run `cargo run -p vanguard-postgres --bin migrate -- up` or use `/usr/local/bin/migrate up` from the image before starting the gateway.
+Proxy-only instances skip migrations by default. Set `VANGUARD_AUTO_MIGRATE=true` to enable them there, or `false` to manage migrations separately. For a manual deployment, run `/usr/local/bin/vanguard-proxy migrate up` as the pre-deploy command, or pass `migrate up` as the image's arguments. The same command supports `status` and `down`. In the workspace, `cargo run -p vanguard-postgres --bin migrate -- up` also works.
 
 Migration sources live in `libs/postgres/migrations/`. After applying schema changes locally, regenerate the entities with SeaORM CLI 2.0.4:
 

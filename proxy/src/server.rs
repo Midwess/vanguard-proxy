@@ -17,7 +17,6 @@ mod fixtures;
 mod hello;
 mod http;
 mod logging;
-mod memory;
 mod middleware;
 #[cfg(test)]
 mod persistence_tests;
@@ -48,10 +47,20 @@ use tokio_util::sync::CancellationToken;
 use upstream::dns::{self, AddressBook, SystemResolver};
 use vanguard_config::{DatabaseConfig, InstanceConfig, ProxyConfig};
 
-/// One arena shared by every worker thread, small per-thread caches, and freed pages
-/// returned to the system after a second (Hero's `lean` profile); see `design.md`.
-#[hero::main(memory = "lean")]
 fn main() -> io::Result<()> {
+    let mut args = std::env::args_os().skip(1);
+    match args.next() {
+        Some(command) if command == "migrate" => {
+            return runtime()?.block_on(vanguard_postgres::migration_command::run(args));
+        }
+        None => {}
+        _ => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "usage: vanguard-proxy [migrate [up|down|status]]",
+            ));
+        }
+    }
     logging::setup()?;
     let served = serve_from_env();
     if let Err(error) = &served {
@@ -62,6 +71,12 @@ fn main() -> io::Result<()> {
     served
 }
 
+fn runtime() -> io::Result<tokio::runtime::Runtime> {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+}
+
 fn serve_from_env() -> io::Result<()> {
     let mut config = ProxyConfig::from_env()?;
     open_file_limit(&mut config)?;
@@ -69,64 +84,60 @@ fn serve_from_env() -> io::Result<()> {
     let database = DatabaseConfig::for_proxy()
         .map_err(|_| io::Error::other("invalid proxy database configuration"))?;
     let migrations = DatabaseConfig::for_startup_migrations(config.admin_addr.is_some())?;
-    tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()?
-        .block_on(async {
-            if let Some(migrations) = migrations {
-                let connection =
-                    vanguard_postgres::connect(&migrations)
-                        .await
-                        .map_err(|error| {
-                            io::Error::other(format!(
-                                "could not connect to PostgreSQL for startup migrations: {error}"
-                            ))
-                        })?;
-                vanguard_postgres::migrations::apply_pending(&connection)
-                    .await
-                    .map_err(|error| {
-                        io::Error::other(format!(
-                            "could not apply PostgreSQL startup migrations: {error}"
-                        ))
-                    })?;
-                log::info!(event = "database.migrated"; "PostgreSQL migrations are up to date");
-            }
-            let groups = config
-                .ports
-                .iter()
-                .map(|port| port.group.clone())
-                .collect::<std::collections::BTreeSet<_>>()
-                .into_iter()
-                .collect::<Vec<_>>();
-            let (snapshot, reload) = Reload::start_with_groups(&database, &groups).await?;
-            // Resolve replica host names before serving so the first requests can use them.
-            let addresses =
-                AddressBook::refresh(&AddressBook::default(), &snapshot, &SystemResolver).await;
-            let gateway = Gateway::bind(&config).await?;
-            let gateway_id = uuid::Uuid::new_v4().to_string();
-            let gateway_details = vanguard_admin::GatewayDetails {
-                id: gateway_id,
-                endpoints: gateway.endpoints()?,
-                development: vanguard_config::development_enabled()?,
-            };
-            let registry = Registry::prepare(
-                &instance,
-                &database,
-                gateway.proxy_addr()?,
-                gateway.https_addr()?,
-            )
-            .await;
-            gateway
-                .register(registry)
-                .serve_with_details(
-                    snapshot,
-                    addresses,
-                    Some(reload),
-                    gateway_details,
-                    shutdown_signal(),
-                )
+    runtime()?.block_on(async {
+        if let Some(migrations) = migrations {
+            let connection = vanguard_postgres::connect(&migrations)
                 .await
-        })
+                .map_err(|error| {
+                    io::Error::other(format!(
+                        "could not connect to PostgreSQL for startup migrations: {error}"
+                    ))
+                })?;
+            vanguard_postgres::migrations::apply_pending(&connection)
+                .await
+                .map_err(|error| {
+                    io::Error::other(format!(
+                        "could not apply PostgreSQL startup migrations: {error}"
+                    ))
+                })?;
+            log::info!(event = "database.migrated"; "PostgreSQL migrations are up to date");
+        }
+        let groups = config
+            .ports
+            .iter()
+            .map(|port| port.group.clone())
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .collect::<Vec<_>>();
+        let (snapshot, reload) = Reload::start_with_groups(&database, &groups).await?;
+        // Resolve replica host names before serving so the first requests can use them.
+        let addresses =
+            AddressBook::refresh(&AddressBook::default(), &snapshot, &SystemResolver).await;
+        let gateway = Gateway::bind(&config).await?;
+        let gateway_id = uuid::Uuid::new_v4().to_string();
+        let gateway_details = vanguard_admin::GatewayDetails {
+            id: gateway_id,
+            endpoints: gateway.endpoints()?,
+            development: vanguard_config::development_enabled()?,
+        };
+        let registry = Registry::prepare(
+            &instance,
+            &database,
+            gateway.proxy_addr()?,
+            gateway.https_addr()?,
+        )
+        .await;
+        gateway
+            .register(registry)
+            .serve_with_details(
+                snapshot,
+                addresses,
+                Some(reload),
+                gateway_details,
+                shutdown_signal(),
+            )
+            .await
+    })
 }
 
 /// Raises the open-file limit to what the connection limit needs. When the hard limit
@@ -452,7 +463,7 @@ impl Gateway {
                     return Err(error);
                 }
                 let mut listeners = pin!(async {
-                    let (workers, admin, (), (), (), (), (), ()) = tokio::join!(
+                    let (workers, admin, (), (), (), (), ()) = tokio::join!(
                         workers.wait(&stop),
                         async {
                             let result = match self.admin {
@@ -494,7 +505,6 @@ impl Gateway {
                             self.workers,
                             stop.clone(),
                         ),
-                        memory::release_free_heap(stop.clone()),
                         async {
                             match certificate_reloads {
                                 Some((settings, configs, reloads)) => {

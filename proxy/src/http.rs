@@ -59,8 +59,6 @@ pub async fn serve(
         let transport = Rc::clone(&transport);
         let group = Arc::clone(&group);
         async move {
-            // Counted from accept until close, TLS handshake included.
-            let _open = crate::memory::OpenConnection::open();
             // Small h2 frames and response heads must not wait for delayed ACKs.
             if let Err(error) = stream.set_nodelay(true) {
                 log::debug!(event = "proxy.nodelay_failed", error:% = error; "could not disable Nagle's algorithm");

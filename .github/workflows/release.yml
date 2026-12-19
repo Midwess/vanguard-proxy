@@ -88,22 +88,31 @@ jobs:
           cache-from: type=gha,scope=image-${{ matrix.arch }}
           cache-to: type=gha,mode=max,scope=image-${{ matrix.arch }}
 
-      # Runs the image's own defaults: migrations, both listeners on [::], health, a
-      # 404 from the proxy with no routes, and a clean exit on SIGTERM.
-      - name: Smoke-test the image
+      - name: Smoke-test the scratch image
         env:
           IMAGE_REF: ${{ env.IMAGE }}@${{ steps.build.outputs.digest }}
-          DATABASE_URL: postgres://vanguard:vanguard@127.0.0.1:5432/vanguard
+          TEST_NETWORK: ${{ job.services.postgres.network }}
+          DATABASE_URL: postgres://vanguard:vanguard@postgres:5432/vanguard
         run: |
           docker pull --quiet "$IMAGE_REF"
-          docker run -d --name gateway --network host -e DATABASE_URL "$IMAGE_REF"
-          trap 'docker logs gateway' EXIT
+          trap 'docker logs gateway; if docker inspect replica >/dev/null 2>&1; then docker logs replica; fi' EXIT
+          docker run -d --name gateway --network "$TEST_NETWORK" -e DATABASE_URL \
+            -p 127.0.0.1:8000:8000 -p 127.0.0.1:8001:8001 "$IMAGE_REF"
           curl -fsS --retry 30 --retry-delay 1 --retry-all-errors http://127.0.0.1:8001/healthz
           echo
           curl -fsS http://127.0.0.1:8001/signing-keys | jq -e '.data | length == 1'
-          status=$(curl -s -o /dev/null -w '%{http_code}' 'http://[::1]:8000/')
+          status=$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8000/)
           test "$status" = 404 || { echo "proxy answered $status, expected 404"; exit 1; }
+          docker run --rm --network "$TEST_NETWORK" -e DATABASE_URL "$IMAGE_REF" migrate status \
+            | grep -F 'm20261218_000001_add_replica_readiness Applied'
           docker stats --no-stream --format 'gateway memory (cgroup, idle): {{.MemUsage}}' gateway
+
+          docker run -d --name replica --network "$TEST_NETWORK" \
+            -v "$PWD:/workspace" -w /workspace node:22-alpine sh -ec \
+            'npm ci --prefix sdk-ts && npm run build --prefix sdk-ts && exec node .github/tests/scratch-replica.mjs'
+          test "$(curl -fsS --retry 30 --retry-delay 1 --retry-all-errors \
+            http://127.0.0.1:8000/scratch-smoke)" = 'scratch replica'
+
           docker stop --timeout 10 gateway
           code=$(docker inspect --format '{{.State.ExitCode}}' gateway)
           test "$code" = 0 || { echo "gateway exited with $code"; exit 1; }
